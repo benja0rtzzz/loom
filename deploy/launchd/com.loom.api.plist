@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Sample launchd agent for the Loom read surface (`python -m loom.api`).
+  SAMPLE ONLY — Loom never installs or registers this. Copy it, fill in the
+  placeholder values below (see deploy/launchd/README.md), then install it
+  yourself per the README's manual steps.
+
+  Long-running process: KeepAlive restarts it whenever it exits non-zero
+  (a crash), never on a clean exit, throttled so a crash loop can't spin the
+  host. launchd owns process aliveness here — Loom does not manage services.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.loom.api</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>__UV_BIN__</string>
+        <string>run</string>
+        <string>--offline</string>
+        <string>python</string>
+        <string>-m</string>
+        <string>loom.api</string>
+        <string>__BUNDLE_YAML__</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>__LOOM_REPO__</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <!-- launchd jobs do not inherit a shell environment or PATH; both
+             uv's directory and the usual system dirs must be explicit. -->
+        <key>PATH</key>
+        <string>__UV_BIN_DIR__:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+
+    <key>ThrottleInterval</key>
+    <integer>30</integer>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>StandardOutPath</key>
+    <string>__HOME__/Library/Logs/loom/loom-api.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>__HOME__/Library/Logs/loom/loom-api.err.log</string>
+</dict>
+</plist>

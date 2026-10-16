@@ -1,0 +1,177 @@
+# Loom bundle — FULL fixture: MIGRATION / debt-paydown agent
+#
+# Stress-test shape: a full `Objective` mapping beside the bare-CEL shorthand
+# (`terminal: true` + `deadline` are refused at load until the
+# met/expired/served lifecycle is built). Uses `rolling_window` memory (`summary_buffer` is refused at load
+# until it is built). Also deliberately declares one
+# measure NO objective/condition/notification reads (`rows_migrated_total`) to
+# exercise the advisory `UnusedMeasureWarning` path — captured by the
+# validation script, not rejected. A second adapter (`runner-lifecycle`)
+# exercises `normalize.mode: envelope` with a catalog declaring MORE THAN ONE
+# record type — ported from the personal devloop bundle: no
+# tracked fixture combined that shape before (the reference bundle's own
+# envelope adapter declares exactly one catalog type).
+
+name: legacy-data-migration
+schema_version: v1
+
+# --- goal ----------------------------------------------------------------------
+# Both objectives are invariants: `legacy_rows_cleared` spells the full
+# {condition} mapping, `error_budget` the bare-CEL shorthand. Once the terminal
+# lifecycle ships, `legacy_rows_cleared` gains `terminal: true` +
+# `deadline: 90d` — met retires it, an unmet deadline expires it (DESIGN.md §5).
+goal:
+  objectives:
+    legacy_rows_cleared:
+      condition: "m.rows_remaining <= 0"
+    error_budget: "m.error_rate <= 0.02"      # invariant shorthand (bare CEL)
+  evaluate_every: 1h
+
+# --- measures --------------------------------------------------------------
+measures:
+  rows_remaining:                # min-over-window as a monotonic "still remaining" proxy
+    aggregation: min
+    field: fields.rows_left
+    filter: "type == 'migration_progress'"
+    window: 1h
+    # default unset: a quiet hour -> no_data, not a false "0 remaining"
+  error_rate:
+    aggregation: ratio
+    filter: "type == 'migration_batch' && fields.status == 'error'"
+    of: "type == 'migration_batch'"
+    window: 24h
+    default: 0
+  rows_migrated_total:            # EDGE: declared but unreferenced -> UnusedMeasureWarning
+    aggregation: sum
+    field: fields.rows_migrated
+    filter: "type == 'migration_batch'"
+    # no window -> all-time; kept for reporting/dashboards, not goal-driving
+
+# --- behavior ------------------------------------------------------------------
+behavior:
+  directive: "A debt-paydown agent driving a legacy-data migration to completion."
+  principles:
+    - "Prefer many small verifiable batches over one large risky one."
+    - "Escalate anomalies rather than silently retrying."
+  personality: "methodical, patient"
+
+# --- adapters --------------------------------------------------------------
+# One source, two record shapes -> `type_from` (per-record), not a literal `type`.
+adapters:
+  - name: migration-runner
+    transport: singer
+    ingest:
+      durability: durable
+    auth:
+      type: api_token
+      secret_ref: "vault://migration/runner-token"
+    trigger:
+      mode: poll
+      interval: 1h
+    normalize:
+      mode: declarative
+      type_from: "$.event_type"      # 'migration_progress' | 'migration_batch'
+      timestamp_from: "$.ts"
+      fields:
+        rows_left: { path: "$.rows_left" }
+        status: { path: "$.status" }
+        rows_migrated: { path: "$.rows_migrated" }
+      tags: ["migration"]
+    catalog:
+      migration_progress: { rows_left: integer }
+      migration_batch: { status: string, rows_migrated: integer }
+    options:
+      command: ["tap-migration-runner"]
+
+  # A purpose-built runner-lifecycle tap: a separate process that already emits
+  # Envelopes (ADR 0001 §5), so the gate validates rather
+  # than builds — see NormalizeSpec.mode's `envelope` docstring. Two distinct
+  # record shapes from one adapter, declared under ONE `catalog`, is the trait
+  # this exercises: no tracked fixture paired `envelope` mode with more than one
+  # catalog type before this (see the module docstring above).
+  - name: runner-lifecycle
+    transport: singer
+    ingest:
+      durability: durable
+    auth:
+      type: none
+    trigger:
+      mode: poll
+      interval: 1h
+    normalize:
+      mode: envelope
+    catalog:
+      batch_started: { batch_id: string, started_at: string }
+      batch_finished: { batch_id: string, rows_migrated: integer, status: string }
+    options:
+      command: ["migration-runner-lifecycle"]
+
+# --- memory (RollingWindowMemory) -------------------------------------------
+# The verbatim half of `summary_buffer` (refused at load): the last 30, no summary.
+memory:
+  policy: rolling_window
+  window: 30
+  token_budget: 10000
+
+# --- storage -------------------------------------------------------------------
+storage:
+  backend: sqlite
+  location: local
+  retention:
+    max_bytes: "250MB"
+    raw_window: 45d            # >= the longest measure window (24h) by a wide margin
+    on_full: block             # halt + alert an operator rather than silently compacting
+
+# --- capabilities ------------------------------------------------------------
+capabilities:
+  - method: run_batch
+    risk: mutating
+    approval: auto
+    params_schema:
+      type: object
+      properties:
+        batch_size: { type: integer }
+      required: ["batch_size"]
+    handler: "loom_migration.actions:run_batch"
+  - method: rollback_migration
+    risk: dangerous
+    approval: human
+    condition: "m.error_rate > 0.1"
+    handler: "loom_migration.actions:rollback"
+
+# --- inference -----------------------------------------------------------------
+inference:
+  provider: openai
+  model: "gpt-4.1-mini"
+  location: remote
+  structured_output: prompt_fallback
+
+# --- limits --------------------------------------------------------------------
+limits:
+  max_tokens: 100000
+  max_calls: 500
+  window: 1d
+
+# --- output_schema ---------------------------------------------------------
+output_schema:
+  fields:
+    migration_phase:
+      type: enum
+      values: ["discovery", "backfill", "verification", "cutover", "done"]
+      description: "Which phase of the migration this cycle's work falls into."
+    blocking_issues:
+      type: list
+      item_type: str
+      description: "Anything currently blocking progress toward the deadline."
+  max_retries: 2
+
+# --- notifications -----------------------------------------------------------
+notifications:
+  error_rate_warning:
+    when: "m.error_rate > 0.05"
+    severity: warning
+    cooldown: 6h
+
+# --- observability -------------------------------------------------------------
+observability:
+  stats: false

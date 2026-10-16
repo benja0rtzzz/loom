@@ -1,0 +1,104 @@
+[project]
+name = "loom"
+version = "0.0.0"
+description = "A general-purpose, goal-directed reasoning framework."
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.7",
+    # Maintainer-personal fork pinned by an immutable maintainer-controlled TAG
+    # (ADR 0003 §10; ruling revised 2026-08-01 to tag over SHA -- the
+    # maintainer expects to move the fork branch under upstream review and wants
+    # the pin ref under their own control, not tied to a specific commit; retag
+    # convention: a revised fork branch gets a NEW tag, `loom-pin-v1` itself never
+    # repoints). Stock cel-python 0.5.0 rejects heterogeneous int/uint/double
+    # comparisons in both directions (upstream cloud-custodian/cel-python#114), crashing any
+    # bundle whose CEL condition compares a MeasureSpec.default-backed value
+    # against a differently-typed literal (regression:
+    # tests/test_measures.py
+    # ::test_fleet_bundle_cold_start).
+    # `loom-pin-v2` = v1 plus re2 optional on iOS (ADR 0012 §1); `loom-pin-v1` itself
+    # never repoints, same retag convention. Exit condition unchanged:
+    # cloud-custodian/cel-python#192 merged AND released -> repin to PyPI.
+    # This git pin also blocks Loom's own PyPI publish.
+    "cel-python @ git+https://github.com/benja0rtzzz/cel-python@loom-pin-v2",
+    "pyyaml>=6.0.3",
+    "jsonschema>=4.18",
+    "jsonpath-ng>=1.8.0",
+    "httpx>=0.27",
+    # iOS-only accommodation (ADR 0012 §1): an iOS host never starts `loom.api`'s
+    # server, and no iOS build of uvicorn[standard]'s compiled speed-ups
+    # (uvloop/httptools/watchfiles) exists. Desktop is unaffected -- the
+    # marker only removes the two packages from the iOS resolution.
+    "fastapi>=0.140.0; sys_platform != 'ios'",
+    "uvicorn[standard]>=0.51.0; sys_platform != 'ios'",
+]
+
+[project.optional-dependencies]
+# Local embeddings (LeJEPA proxy stats). Torch-sized on purpose-made-optional:
+# OpenRouter-path deployments must not pay for it. See src/loom/inference/embeddings.py.
+embeddings = [
+    "sentence-transformers>=3.0",
+]
+# In-process `provider: mlx` transport. Apple-Silicon-only, hence
+# the platform marker -- installing is the user's; Loom only activates the
+# declared model. See src/loom/inference/mlx.py.
+mlx = [
+    "mlx-lm>=0.24; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.metadata]
+# Required by hatchling for the cel-python git-ref pin above (a direct
+# reference) to build at all -- packaging-mechanical, not a policy choice.
+allow-direct-references = true
+
+[tool.hatch.build.targets.wheel]
+# src/loom_example: the reference bundle's own capability handlers.
+# src/loom_finance: the finance demo bundle's own capability handler.
+# Both deliberately outside src/loom/ so the core stays domain-neutral; must
+# ship so a bundle's declared "loom_example.actions:..." /
+# "loom_finance.actions:..." handler strings are genuinely importable.
+packages = ["src/loom", "src/loom_example", "src/loom_finance"]
+
+[tool.uv.workspace]
+# Connector packages (connectors/CLAUDE.md): each a member of its own, never a
+# dependency of the core, so a plain `uv sync` installs the core alone and a
+# member's dependencies arrive only through `--package <member>`. `tests` is
+# the suite's own virtual member, `loom-tests`: the one declarer of coverage.
+members = ["connectors/adapters/*", "connectors/providers/*", "tests"]
+
+[tool.uv.sources]
+loom = { workspace = true }
+loom-tap-kit = { workspace = true }
+tap-example = { workspace = true }
+loom-adapter-gmail = { workspace = true }
+loom-bridge-kit = { workspace = true }
+bridge-example = { workspace = true }
+loom-apple-fm = { workspace = true }
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0.3",
+    "pytest-asyncio>=1.0",
+    "hypothesis>=6.100",
+    "httpx2>=2.9.1",
+]
+
+[tool.pytest.ini_options]
+# The core suite only: each connector member runs its own suite through
+# `uv run --offline --package <member> pytest connectors/<kind>/<member>/tests`,
+# since its dependencies are never in the core's environment.
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "real_inference: real-model inference test (requires loom[mlx], model weights, and explicit selection)",
+    # The groups: -m "not tooling and not real_inference" and -m "tooling and not
+    # real_inference" (a second -m replaces addopts' own); budgets in tests/budget.py.
+    "tooling: tests the repo's process tooling (scripts/, .githooks/); required on a test that runs one as a process (tests/tooling.py)",
+]
+addopts = "-m 'not real_inference'"

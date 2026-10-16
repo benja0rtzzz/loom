@@ -1,0 +1,108 @@
+# Loom bundle — DEMO fixture: Finance spending threshold
+#
+# The demo bundle for the v1 release: demonstrates real local inference against
+# a spending threshold with two cumulative transaction batches. Minimal bundle
+# shape (no memory, no agents, only honored fields); alert capability is
+# dangerous-tier with human approval, and writes into the folder Loom supplies
+# (`workspace: true`), so the model fills only the message and never chooses
+# where the file lands. Real local inference with mlx provider and Qwen3-4B-4bit
+# model. Stats on (faithful-stats surface).
+
+name: finance-spending-monitor
+schema_version: v1
+
+# --- goal (ObjectiveSpec) ---------------------------------------------------
+goal:
+  objectives:
+    stay_under_budget: "m.total_spending < 1000"
+  evaluate_every: 5m
+
+# --- measures (MeasureSpec) -------------------------------------------------
+measures:
+  total_spending:
+    aggregation: sum
+    field: fields.amount
+    filter: "type == 'transaction'"
+    window: 24h
+    default: 0
+
+# --- behavior (BehaviorSpec) -------------------------------------------------
+behavior:
+  directive: "A spending monitor that tracks transactions and alerts when budget is exceeded."
+  principles:
+    - "Always alert when spending approaches the threshold."
+    - "Never make financial decisions autonomously."
+  personality: "direct, financial"
+
+# --- adapters (AdapterConfig[]) ---------------------------------------------
+adapters:
+  - name: transaction-inbox
+    transport: native
+    ingest:
+      durability: durable
+    auth:
+      type: none
+    trigger:
+      mode: poll
+      interval: 5m
+    normalize:
+      mode: declarative
+      identity:
+        strategy: natural_key
+        key: ["$.data.id"]
+      timestamp_from: "$.data.timestamp"
+      type: transaction
+      fields:
+        id: { path: "$.data.id" }
+        amount: { path: "$.data.amount" }
+        merchant: { path: "$.data.merchant" }
+        timestamp: { path: "$.data.timestamp" }
+    catalog:
+      transaction: { id: string, amount: number, merchant: string, timestamp: string }
+    options:
+      path: tests/bundles/fixtures/finance-inbox
+      pattern: "*.json"
+      format: "json"
+
+# --- capabilities (Capability[]) --------------------------------------------
+capabilities:
+  - method: write_budget_alert
+    risk: dangerous
+    approval: human
+    params_schema:
+      type: object
+      properties:
+        message: { type: string }
+      required: ["message"]
+      additionalProperties: false
+    handler: "loom_finance.actions:write_alert"
+    workspace: true
+
+# --- inference (InferenceConfig) --------------------------------------------
+inference:
+  provider: mlx
+  model: "~/models/Qwen3-4B-4bit"
+  location: local
+  structured_output: prompt_fallback
+
+# --- limits (Limits) ---------------------------------------------------------
+limits:
+  max_tokens: 8000
+  max_calls: 100
+  window: 1d
+
+# --- output_schema (OutputSchema) --------------------------------------------
+output_schema:
+  fields:
+    budget_status:
+      type: enum
+      values: ["under_budget", "approaching_limit", "exceeded"]
+      description: "Current spending status relative to budget."
+    recommended_action:
+      type: str
+      description: "Action recommended based on spending analysis."
+  max_retries: 1
+
+# --- observability (ObservabilityConfig) ------------------------------------
+observability:
+  stats: true

@@ -1,0 +1,57 @@
+"""Wire-neutral chat types shared by every transport.
+
+The shapes mirror the OpenAI chat-completions vocabulary (the lingua franca of
+the inference seam, DESIGN.md §5) without carrying anything vendor-specific:
+messages in, one completion out. ``Completion.raw`` keeps the transport's full
+response so sufficient statistics survive for later analysis — callers decide
+what to persist; this layer never throws signal away.
+"""
+
+from __future__ import annotations
+
+from enum import Enum
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from ..errors import LoomError
+
+
+class Role(str, Enum):
+    system = "system"
+    user = "user"
+    assistant = "assistant"
+
+
+class Message(BaseModel):
+    """One chat turn, in OpenAI wire shape."""
+
+    role: Role
+    content: str
+
+
+class TokenUsage(BaseModel):
+    """Token accounting when the transport surfaces it (the codex-cli transport
+    does not — that gap is a verified, accepted constraint, not a TODO)."""
+
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None
+
+
+class Completion(BaseModel):
+    """One model reply. ``raw`` is the transport's unreduced response payload."""
+
+    text: str
+    model: str | None = None
+    usage: TokenUsage | None = None
+    raw: dict[str, Any] = Field(default_factory=dict)
+
+
+class InferenceError(LoomError):
+    """Base for everything this package raises."""
+
+
+class TransportError(InferenceError):
+    """The transport failed to produce a completion (HTTP error, bad payload,
+    subprocess failure). Distinct from validation failure, which is retried."""

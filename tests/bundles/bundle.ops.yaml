@@ -1,0 +1,158 @@
+# Loom bundle — FULL fixture: OPS / incident-response agent
+#
+# Stress-test shape: one polled Singer tap (push/stream triggers and `mcp` are
+# refused at load), a cloud (remote) inference provider
+# (`structured_output: native` is refused at load, so it
+# rides `prompt_fallback`),
+# a `notify_slack`-style capability (the opt-in active-push pattern: the model
+# never sends a notification itself, but a capability *can* be the delivery
+# mechanism a NotificationRule's consumer chooses to invoke), and `Limits`
+# with `max_calls`/`max_tokens` as the enforcement ceiling.
+#
+# FRICTION NOTE (see friction log): `Capability` has no `secret_ref` field —
+# only `AdapterConfig.auth` does. `notify_slack` needs its own webhook
+# credential, distinct from any adapter's. There is no schema-native way to
+# attach one to a capability; `handler` is a bare `pkg.module:func` string, so
+# the credential resolution is pushed entirely into that opaque implementation
+# (by convention, e.g. a vault path keyed by capability method name) — untyped,
+# unvalidated, invisible to the schema.
+
+name: ops-incident-response
+schema_version: v1
+
+# --- goal ----------------------------------------------------------------------
+goal:
+  objectives:
+    open_incident_pressure: "m.open_incidents <= 10"
+    sla_breach_containment: "m.sla_breach_ratio < 0.05"
+  evaluate_every: 5m
+
+# --- measures --------------------------------------------------------------
+measures:
+  open_incidents:
+    aggregation: count
+    filter: "type == 'incident' && fields.status != 'resolved'"
+    window: 1h
+    default: 0
+  sla_breach_ratio:
+    aggregation: ratio
+    filter: "type == 'incident' && fields.sla_breached == true"
+    of: "type == 'incident'"
+    window: 24h
+  max_incident_age_min:
+    aggregation: max
+    field: fields.age_min
+    filter: "type == 'incident'"
+    window: 1h
+
+# --- behavior ------------------------------------------------------------------
+behavior:
+  directive: "An on-call co-pilot that triages incidents and pages when SLAs are at risk."
+  principles:
+    - "Page a human before an SLA breaches, not after."
+    - "Never close an incident yourself; recommend closure."
+  personality: "calm, direct"
+
+# --- adapters --------------------------------------------------------------
+adapters:
+  - name: ticket-poll
+    transport: singer
+    ingest:
+      durability: durable
+    auth:
+      type: api_token
+      secret_ref: "vault://ops/jira-token"
+    trigger:
+      mode: poll
+      interval: 5m
+    normalize:
+      mode: declarative
+      identity:
+        strategy: natural_key
+        key: ["$.ticket_id"]
+      timestamp_from: "$.updated_at"
+      type: incident
+      fields:
+        status: { path: "$.status" }
+        sla_breached: { path: "$.sla_breached" }
+        age_min: { path: "$.age_minutes" }
+      tags: ["ops"]
+    catalog:
+      incident: { status: string, sla_breached: boolean, age_min: integer }
+    options:
+      command: ["tap-jira-ops"]
+
+# --- memory ----------------------------------------------------------------
+memory:
+  policy: tiered
+  token_budget: 9000
+  hot: 30
+  embed_cold: false
+
+# --- storage -------------------------------------------------------------------
+storage:
+  backend: sqlite
+  location: local
+  retention:
+    max_bytes: "750MB"
+    on_full: compact           # raw_window left unset -> derived from longest window (24h)
+
+# --- capabilities ------------------------------------------------------------
+capabilities:
+  - method: notify_slack
+    risk: mutating
+    approval: auto             # opt-in active push; low-stakes, no state mutated at the source
+    params_schema:
+      type: object
+      properties:
+        channel: { type: string }
+        text: { type: string }
+      required: ["channel", "text"]
+    condition: "m.sla_breach_ratio > 0.05"
+    handler: "loom_ops.slack:notify_channel"
+  - method: page_oncall
+    risk: dangerous
+    approval: human
+    condition: "m.open_incidents > 25"
+    handler: "loom_ops.pagerduty:page"
+
+# --- inference (cloud) ---------------------------------------------------------
+inference:
+  provider: anthropic
+  model: "claude-sonnet-4-5"
+  location: remote
+  structured_output: prompt_fallback
+
+# --- limits (calls + tokens; no max_cost in v1 -- no price table) -------------
+limits:
+  max_tokens: 150000
+  max_calls: 1000
+  window: 1d
+
+# --- output_schema ---------------------------------------------------------
+output_schema:
+  fields:
+    incident_summary:
+      type: str
+      description: "One-line summary of the highest-priority open incident."
+      required: true
+    action_recommended:
+      type: enum
+      values: ["monitor", "page", "escalate", "close_candidate"]
+      description: "What a human on-call should do next."
+  max_retries: 2
+
+# --- notifications -----------------------------------------------------------
+notifications:
+  sla_breach:
+    when: "m.sla_breach_ratio > 0.1"
+    severity: critical
+    cooldown: 1h
+  incident_backlog:
+    when: "m.open_incidents > 10"
+    severity: warning
+    cooldown: 30m
+
+# --- observability -------------------------------------------------------------
+observability:
+  stats: true

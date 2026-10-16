@@ -1,0 +1,20 @@
+[project]
+name = "loom-apple-fm"
+version = "0.1.0"
+description = "In-app ChatTransport over Apple Foundation Models' C ABI (locality: local). An iPhone-only provider -- see the providers charter; the model itself is exercised only on a paired device, never the Mac (maintainer ruling 2026-10-02)."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "loom",
+]
+
+[dependency-groups]
+# Its own suite runs through `uv run --offline --package <this member> pytest`.
+dev = ["pytest>=8.0"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/loom_apple_fm"]

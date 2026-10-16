@@ -1,0 +1,591 @@
+"""``StorageBackend`` — the persistence interface (ADR 0005, DESIGN.md §7).
+
+One SQLite file per bundle today
+(:class:`~loom.storage.sqlite_backend.SqliteStorageBackend`); the interface
+exists so a backend beyond SQLite can implement the same surface later
+without touching callers. Loom is a *tenant* (CLAUDE.md): every method here
+reads/writes only tables a backend itself creates. Four tables, split into
+the two retention classes ADR 0005 §2 names — see `sqlite_backend.py` for the
+table-by-table breakdown.
+
+Concrete methods are synchronous: SQLite access doesn't earn async
+orchestration.
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Any
+
+from ..audit.ledger import AuditEntry, CheckpointStage, ModelCallTranscript
+from ..contracts.adapter import OnConflict
+from ..contracts.bundle import Bundle, MeasureSpec
+from ..contracts.envelope import Envelope
+from ..contracts.runtime import Notification
+from ..errors import LoomError
+from .records import (
+    CycleRecord,
+    DeliveryRecord,
+    LimitTripRecord,
+    MeasureSample,
+    ObjectiveStatus,
+    RevisionRecord,
+    SkipRecord,
+    StatsFidelity,
+    StatsRow,
+    StatusRecord,
+)
+from .rollup import RollupPlan, RollupState
+
+if TYPE_CHECKING:  # runtime import stays lazy: storage never imports safety at import time
+    from ..safety.measures import MeasureValue
+
+
+class ObservationQueryError(LoomError):
+    """`query_observations` was asked for an unrepresentable query — an unknown
+    `select` column/path, or a non-positive `limit`. Never raised for a data fact
+    (an empty result page is a normal, successful ``ObservationPage([], None)``)."""
+
+
+class StorageFull(LoomError):
+    """The storage circuit breaker (``StorageConfig.retention``) refused a write:
+    disk usage is at/over ``retention.max_bytes`` and ``retention.on_full`` is
+    ``'block'``. Raised by ``write_envelope`` before the write reaches
+    the connection — never after a partial write."""
+
+
+@dataclass(frozen=True)
+class ObservationCursor:
+    """A keyset pagination position: one observation row's ``(timestamp, rowid)`` —
+    ADR 0004 §2's canonical order (envelope ts, ties broken by insertion order/rowid).
+    Round-trips as ``query_observations(..., before=...)``'s ``next_cursor`` from
+    the previous page; opaque beyond that — any wire encoding is the API layer's
+    job ("the projection lives with the consumer")."""
+
+    timestamp: datetime
+    rowid: int
+
+
+# `after=None` means "not using after mode" — symmetric with
+# `before=None`'s "not using before mode" (plain newest-first, no upper
+# bound); it deliberately does NOT mean "ascending from the true start of the
+# log" (there would be no way to tell that apart from "after wasn't passed at
+# all"). A caller that wants every row the log currently holds, oldest-first,
+# passes this instead: a cursor no real row can ever be `<=` (rowid 0 is
+# below SQLite's rowid floor of 1).
+GENESIS_CURSOR = ObservationCursor(timestamp=datetime.min.replace(tzinfo=timezone.utc), rowid=0)
+
+
+@dataclass(frozen=True)
+class ObservationPage:
+    """One page of ``query_observations``: ``rows`` are ``{select-ref: value}``
+    dicts, newest-first, each with exactly the keys named in ``select``.
+    ``next_cursor`` is the ``before`` to pass for the next page, or ``None`` when
+    this page reached the end of the (time/filter-bounded) log — never a
+    dangling cursor to an empty page (the backend peeks one row past ``limit``
+    to tell the two cases apart).
+
+    ``last_cursor`` is the cursor of the FINAL row in ``rows`` under this
+    page's own scan order — populated whenever ``rows`` is non-empty, ``None``
+    for an empty page. Unlike ``next_cursor`` it never signals "is there
+    more": in ``before``-mode (newest-first) it names the *newest* row's own
+    position (e.g. ``limit=1`` with no other bound gives you the current
+    tail, whether or not a second row exists to peek past); in ``after``-mode
+    it coincides with ``next_cursor`` whenever both are set (harmless,
+    intentional overlap — the WS-stream bootstrap consumes exactly
+    this field so it never depends on ``next_cursor``'s peek-only
+    semantics)."""
+
+    rows: list[dict[str, object]]
+    next_cursor: ObservationCursor | None
+    last_cursor: ObservationCursor | None = None
+
+
+@dataclass(frozen=True)
+class CycleCursor:
+    """A keyset pagination position over the cycle listing:
+    one cycle's own representative timestamp (``MIN`` of its
+    ``status_history`` rows' ``updated_at`` — every row a single
+    ``run_cycle`` turn writes shares the one ``now`` it ran with, so ``MIN``
+    is exact, never an approximation) plus its ``cycle_id`` as the tiebreak —
+    mirrors :class:`ObservationCursor`'s own shape. Round-trips as
+    ``query_cycles(..., before=...)``'s ``next_cursor`` from the previous
+    page; opaque beyond that (the API layer's own wire encoding, same
+    convention)."""
+
+    timestamp: datetime
+    cycle_id: str
+
+
+@dataclass(frozen=True)
+class CyclePage:
+    """One page of ``query_cycles``: ``cycles`` are ``(cycle_id, timestamp)``
+    pairs, newest first. ``next_cursor`` is the ``before`` to pass for the
+    next page, or ``None`` once the listing is exhausted — mirrors
+    :class:`ObservationPage`'s own "no more pages" contract (a peeked row
+    past ``limit`` tells the two cases apart)."""
+
+    cycles: list[tuple[str, datetime]]
+    next_cursor: CycleCursor | None
+
+
+@dataclass(frozen=True)
+class AuditWindowUsage:
+    """One rolling-window aggregate over the audit ledger: how many inference
+    calls it recorded and how many tokens they used, over ``[start, end]``
+    (inclusive both ends). ``calls`` counts ``inferred`` rows — one per
+    model-call attempt, whatever its verdict (``success``/``invalid``/
+    ``transport_error``) and whether or not the provider reported usage (ADR
+    0013 §5); proposal-pipeline rows never count. ``tokens`` sums the
+    ``gen_ai.usage.input_tokens`` + ``output_tokens`` those rows report, a
+    missing count adding 0. Feeds ``safety.limits.check_limits`` — the SQL
+    aggregate behind the ``Limits`` circuit breaker (CLAUDE.md "structured
+    data is queried, not loaded wholesale": never a full-ledger scan in Python)."""
+
+    calls: int
+    tokens: int
+
+
+class StorageBackend(ABC):
+    """Per-bundle persistence: observation log, status (+ its append-only
+    history), audit ledger, stats, notifications (+ their per-channel
+    delivery outcomes), limit trips."""
+
+    @abstractmethod
+    def bootstrap(self, bundle: Bundle) -> None:
+        """Create tables if absent and reconcile generated columns against
+        ``bundle.measures`` — add columns for newly-referenced ``fields.<path>``s,
+        drop ones no measure references anymore. Idempotent; safe to call again
+        after a bundle revision changes its measures."""
+
+    # --- observation log -----------------------------------------------------
+    @abstractmethod
+    def write_envelope(
+        self,
+        envelope: Envelope,
+        on_conflict: OnConflict,
+        *,
+        now: datetime | None = None,
+        cycle_id: str | None = None,
+    ) -> None:
+        """Ingest one envelope. ``now`` is the cycle clock retention sweeps run
+        against (``--now`` replays reproduce); ``None`` = wall clock.
+        ``cycle_id`` is the plain, ungated correlator stamped
+        verbatim onto the row — ``None`` when the caller isn't inside any
+        cycle. Passed explicitly by the caller every time, never ambient
+        instance state (ADR 0013 §6: a reused instance — an embedded host, or
+        a release call between cycles — must never leak one write's id onto
+        another). ``Envelope`` itself carries no such field (a contract
+        shape, out of this issue's scope to extend), so it sits here instead."""
+
+    @abstractmethod
+    def get_envelope(self, source: str, id: str) -> Envelope | None: ...
+
+    @abstractmethod
+    def last_observation_at(self) -> datetime | None:
+        """The most recent envelope ``timestamp`` across the whole log, or
+        ``None`` if it is empty. The durable, cross-restart liveness signal
+        `core.loop.run_cycle`'s own docstring flags as the Agent API's job
+        rather than the loop's — `CycleResult.status.liveness`
+        only ever reflects *one cycle's* local `_consume()` view."""
+
+    @abstractmethod
+    def query_observations(
+        self,
+        *,
+        select: list[str],
+        filter: str | None = None,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        before: ObservationCursor | None = None,
+        after: ObservationCursor | None = None,
+        limit: int,
+        cycle_id: str | None = None,
+    ) -> ObservationPage:
+        """The read seam over the observation log: a field/filter-selective page.
+
+        ``select`` — one or more of the closed envelope column vocabulary
+        (``source``/``id``/``type``/``timestamp``/``ingested_at``/
+        ``timestamp_imputed``/``raw_ref``/``tags``/``fields``/``cycle_id``,
+        the last the plain correlator ``write_envelope`` stamps;
+        ``extracted``/``unextracted``)
+        or a ``fields.<path>`` JSON path; an unknown entry raises
+        `ObservationQueryError` before any query runs. ``filter`` is a CEL
+        predicate over the row, honoring ADR 0004 §4's one-decider posture: this
+        method may narrow the SQL scan when a fragment is *provably* a
+        superset (``safety.pushdown.narrow``), but celpy (`storage.rollup.
+        row_matches`) renders every final verdict — never a second CEL→SQL
+        path. ``start``/``end`` bound the envelope ``timestamp``. ``limit``
+        is required (no default) — this method never returns an unbounded
+        set; the maximum it may be is a caller (API-layer) policy, not
+        enforced here. ``cycle_id`` is a plain equality narrow,
+        separate from ``filter``: the CEL row-verdict activation
+        (`storage.rollup.row_matches`) never exposes ``cycle_id`` as a
+        variable, so a caller that wants one cycle's own observations (never
+        a *filtered* subset of them) passes this instead of trying to spell
+        it in CEL.
+
+        ``before``/``after`` are mutually exclusive keyset cursors (passing
+        both raises `ObservationQueryError`) and pick the scan direction:
+
+        - ``before`` — newest-first, strictly older than the
+          cursor; resumes a prior page's ``next_cursor`` for backward
+          (REST) pagination. ``next_cursor`` is ``None`` exactly when this
+          page reached the true end of the (time/filter-bounded) log — a
+          pure "is there a further page" signal a paginator stops on.
+        - ``after`` — oldest-first, strictly newer than the
+          cursor; the primitive a live tail polls with. Its ``next_cursor``
+          is a *resume point*, not a continuation signal: populated
+          whenever this page returned at least one row, even when every
+          currently-available matching row fit in this one page (a poller
+          has no "true end" to reach — it must never lose its place just
+          because nothing new has arrived yet).
+
+        Compacted history (ADR 0004 §12, ADR 0005 §2) is gone from the raw log — this
+        serves only what the log currently holds, never resurrected from
+        rollup statistics."""
+
+    @abstractmethod
+    def query_cycles(self, *, before: CycleCursor | None = None, limit: int) -> CyclePage:
+        """Every distinct ``cycle_id`` that ever wrote a ``status_history``
+        row, newest first by each cycle's own
+        representative timestamp — see `CycleCursor`. ``bundle.goal``
+        requires at least one objective, so every ``run_cycle`` turn writes
+        at least one ``status_history`` row (`write_status`); a quiet cycle
+        is listed exactly like a reasoning one. ``before`` resumes a prior
+        page — keyset, never offset. ``limit`` is
+        required and must be positive."""
+
+    @abstractmethod
+    def describe_rollup(self, measures: dict[str, MeasureSpec]) -> RollupPlan:
+        """The validate-time transparency plan: what a rollup of the observation
+        log must preserve per measure. Pure derivation, no DB access required."""
+
+    @abstractmethod
+    def compact(self, measures: dict[str, MeasureSpec], cutoff: datetime) -> RollupPlan:
+        """Roll rows older than ``cutoff`` up into sufficient statistics per the
+        plan, then delete them. Observation log only — audit/stats are the two
+        append-only classes and neither ever compacts (ADR 0005 §2)."""
+
+    @abstractmethod
+    def rollup_state(self, measures: Sequence[str], *, limit: int) -> list[RollupState]:
+        """The compacted sufficient statistics (`_rollup_state`) for the named
+        measures only, ordered by each measure's position in ``measures`` then
+        group key; at most ``limit`` rows. ``limit`` is required and must be
+        positive (``ValueError`` otherwise) -- never an unbounded read. Rows are
+        returned as stored; no measure value is derived here."""
+
+    @abstractmethod
+    def compute_measures(
+        self, measures: dict[str, MeasureSpec], now: datetime | None = None
+    ) -> dict[str, MeasureValue]:
+        """Every measure -> its ``m.<name>`` value (scalar, ``{group: scalar}``
+        map, or the ``NO_DATA`` sentinel), per the engine in
+        ``loom.safety.measures``: SQL narrows (window + provably-superset
+        pushdown), celpy renders every row verdict, all-time measures fold in the
+        compacted sufficient statistics. ``now`` anchors ``window``/``offset``
+        (defaults to the current UTC instant); a calendar ``period`` also reads
+        its zone off ``now``'s ``ZoneInfo`` tzinfo -- the backend applies a zone
+        the bundle names, a ``timezone: host`` caller anchors ``now`` itself
+        (ADR 0004)."""
+
+    # --- status ----------------------------------------------------------------
+    @abstractmethod
+    def write_status(self, record: StatusRecord, *, cycle_id: str | None = None) -> None:
+        """Upsert one objective's status row — the latest-value projection —
+        and append an immutable row to the per-cycle status history alongside
+        it (ADR 0005 §4): one write, both effects, so the two can never drift
+        apart. ``cycle_id`` is the plain, ungated correlator, passed explicitly
+        by the caller every time — never ambient instance state — and stamped
+        on both rows."""
+
+    @abstractmethod
+    def get_status(self, objective: str) -> StatusRecord | None: ...
+
+    @abstractmethod
+    def list_status(self) -> list[StatusRecord]: ...
+
+    @abstractmethod
+    def query_status_history(
+        self, objective: str | None = None, limit: int | None = None, cycle_id: str | None = None
+    ) -> list[StatusRecord]:
+        """Every status row ever written for ``objective`` (or every
+        objective when omitted), oldest first — the full per-cycle evaluation
+        history `write_status` appends alongside its upsert.
+        `get_status`/`list_status` stay the latest-value view this table has
+        always been; this is the append-only history beside it, never rolled
+        up (ADR 0005 §2). ``cycle_id`` narrows to one cycle's own
+        rows — every objective it evaluated, in write order — AND-composed
+        with ``objective`` when both are given."""
+
+    # --- audit ledger (append-only) ---------------------------------------------
+    @abstractmethod
+    def write_audit(self, entry: AuditEntry) -> int:
+        """Append one ledger row; returns its rowid. ``entry.cycle_id``
+        is written verbatim (ADR 0013 §6), whatever the caller set it to —
+        ``safety.executor.Executor``/``core.loop._LedgeredTransport`` set it
+        explicitly from the id their own caller passed them, never ambient
+        instance state."""
+
+    @abstractmethod
+    def query_audit(
+        self,
+        proposal_id: str | None = None,
+        limit: int | None = None,
+        *,
+        after: int | None = None,
+        cycle_id: str | None = None,
+    ) -> list[AuditEntry]:
+        """Rows ordered by ``id`` ascending (insertion order), optionally narrowed to
+        one ``proposal_id`` and/or capped at ``limit``. ``after`` is a keyset cursor —
+        an ``AuditEntry.id`` — restricting the scan to ``id > after``: the primitive
+        `api.stream`'s live tail polls with (mirrors `query_observations`'s own
+        ``after`` mode; a single autoincrement column needs no cursor dataclass, just
+        the last-seen id). ``None`` (default) means no lower bound. ``cycle_id``
+        narrows to one cycle's own ledger rows, AND-composed with
+        ``proposal_id``/``after`` when given — the primitive a historical "one
+        cycle's stages" read uses, mirroring ``query_observations``'s own
+        dedicated equality narrow (never spelled through a CEL filter)."""
+
+    @abstractmethod
+    def latest_audit_id(self) -> int | None:
+        """The highest ``AuditEntry.id`` currently stored, or ``None`` if the ledger
+        is empty — the bootstrap primitive `api.stream` uses to watermark a live tail
+        at connect time (so it emits only rows written *after* connecting, mirroring
+        `query_observations`'s own ``before=None, limit=1`` peek for the same purpose,
+        which `query_audit` cannot do itself: unlike observations it has no
+        newest-first scan direction)."""
+
+    @abstractmethod
+    def recoverable_proposals(self) -> dict[str, CheckpointStage]:
+        """``{proposal_id: latest_stage}`` for every proposal not yet ``executed``/
+        ``failed`` — what a crash-recovery scan resumes."""
+
+    @abstractmethod
+    def pending_release(self) -> list[str]:
+        """``proposal_id``s parked at the gate (latest row ``validated``/
+        ``outcome=pending``) — the exact-state subset of `recoverable_proposals`
+        the lifecycle surface (`safety/release.py`, ADR 0003 §7) lists and may
+        approve/reject. Sorted for a deterministic listing order."""
+
+    @abstractmethod
+    def audit_window_usage(self, start: datetime, end: datetime) -> AuditWindowUsage:
+        """Inference-call count (``inferred`` rows) + token sum over ``[start,
+        end]`` (inclusive) — the rolling-window aggregate
+        ``safety.limits.check_limits`` reads; see `AuditWindowUsage`."""
+
+    # --- limit trips (append-only) -----------------------------------------------
+    @abstractmethod
+    def write_limit_trip(self, record: LimitTripRecord) -> int:
+        """Append one durable row for a tripped `limits` breaker check; returns
+        its rowid."""
+
+    @abstractmethod
+    def query_limit_trips(self, limit: int | None = None) -> list[LimitTripRecord]:
+        """Every trip ever recorded, oldest first, optionally capped at ``limit``."""
+
+    # --- model-call transcripts (append-only, ADR 0013 §8) -----------------------
+    @abstractmethod
+    def write_transcript(
+        self,
+        ledger_id: int,
+        prompt: list[dict[str, Any]],
+        answer: str | None,
+        *,
+        timestamp: datetime | None = None,
+    ) -> int:
+        """Append one model-call transcript row, keyed to an existing ``inferred``
+        ledger row (``ledger_id`` — the id `write_audit`/`write_model_call`
+        returned for it). ``answer`` is ``None`` for an attempt that never
+        produced a reply (``transport_error``). `core.loop._LedgeredTransport`
+        does not call this directly — see `write_model_call`, which writes the
+        ledger row and its transcript together; this stays for callers that
+        already hold a ``ledger_id`` from a separate `write_audit` call (and
+        for direct test fixtures). Returns the new row's id (kept for symmetry
+        with `write_audit`)."""
+
+    @abstractmethod
+    def get_transcript(self, ledger_id: int) -> ModelCallTranscript | None:
+        """The transcript for one ``inferred`` ledger row, or ``None`` when
+        ``audit.transcripts`` was off (or this row predates it). A single keyed
+        lookup, never a wholesale scan."""
+
+    @abstractmethod
+    def write_model_call(
+        self,
+        entry: AuditEntry,
+        *,
+        prompt: list[dict[str, Any]] | None = None,
+        answer: str | None = None,
+    ) -> int:
+        """Append one ``inferred`` ledger row and, when ``prompt`` is not
+        ``None``, its transcript — in one transaction, committed once
+        (ADR 0013 §8). The two rows are one fact: a `/stream` reader tails
+        the ledger by row id and never revisits one it already read, so two
+        separate commits (the original shape) leave a window where it could
+        observe the ledger row with no transcript and never come back for it.
+        ``prompt=None`` (``bundle.audit.transcripts`` was off) writes only the
+        ledger row, exactly `write_audit`. A failure inserting the transcript
+        rolls back the ledger insert too and re-raises — the same failure mode
+        as the store failing on the ledger write by itself, just widened to
+        cover both rows; a half-written model-call fact is not a legal state.
+        ``entry.checkpoint_stage`` must be ``inferred`` — the only stage a
+        transcript pairs with."""
+
+    # --- stats (append-only, forward-only) ---------------------------------------
+    @abstractmethod
+    def write_stats(
+        self,
+        vector: list[float],
+        fidelity: StatsFidelity,
+        goal_present: bool,
+        objective_status: ObjectiveStatus,
+        *,
+        model: str | None = None,
+        context_ref: str | None = None,
+        cycle_id: str | None = None,
+        timestamp: datetime | None = None,
+    ) -> StatsRow:
+        """Append one raw float32 sample + updated running moments for its
+        ``(fidelity, goal_present, objective_status)`` group. ``goal_present`` (the
+        experimental manipulation) and ``objective_status`` (the measured outcome)
+        are independent columns — ADR 0006. Callers gate this on
+        ``bundle.observability.stats`` — this primitive itself is ungated.
+        ``cycle_id`` is passed explicitly by the caller every time, never
+        ambient instance state."""
+
+    @abstractmethod
+    def query_stats(
+        self,
+        fidelity: StatsFidelity | None = None,
+        goal_present: bool | None = None,
+        objective_status: ObjectiveStatus | None = None,
+        limit: int | None = None,
+    ) -> list[StatsRow]: ...
+
+    # --- notifications (append-only) --------------------------------------------
+    @abstractmethod
+    def write_notification(self, notification: Notification, *, cycle_id: str | None = None) -> int:
+        """Append one fired-and-kept row; returns its rowid. Called post-cooldown
+        (`core.loop._apply_cooldown`'s ``kept`` list) — a
+        suppressed rule never notified anyone, so it never reaches here. No new
+        emission shape: ``notification`` is exactly `contracts.runtime.Notification`,
+        the same ``{rule, severity, text, ts, context}`` `safety.notify.FiredNotification`
+        already defines. ``cycle_id`` sits on this method's own signature,
+        passed explicitly every time — ``Notification`` carries no such field
+        itself."""
+
+    @abstractmethod
+    def query_notifications(
+        self, rule: str | None = None, limit: int | None = None
+    ) -> list[Notification]:
+        """Every fired-and-kept row, oldest first, optionally narrowed to one ``rule``."""
+
+    @abstractmethod
+    def last_notification_times(self) -> dict[str, datetime]:
+        """``{rule: latest fired ts}`` — the persisted cooldown seed. Derived from the
+        latest ``notifications`` row per ``rule`` rather than a second dedicated table
+        (ADR 0005 §7: one fewer place to keep consistent).
+        `core.loop.run_cycle` reads this at cycle start whenever its caller doesn't
+        thread ``last_notified`` itself — the seam that makes cooldown survive a fresh
+        ``python -m loom.core`` process (ADR 0005 §7), since the one-cycle-per-process
+        CLI never threads it in-memory across invocations."""
+
+    # --- notification deliveries (append-only) ------------------------------------
+    @abstractmethod
+    def write_delivery(self, record: DeliveryRecord) -> int:
+        """Append one channel's durable delivery outcome, keyed to the
+        ``notifications`` row it belongs to via ``record.notification_id``
+        (ADR 0010 §1 — a persistence surface that, until now, did not exist:
+        `safety.deliver.deliver_fired` returned outcomes in-memory only).
+        Returns the new row's id."""
+
+    @abstractmethod
+    def query_deliveries(
+        self, notification_id: int | None = None, limit: int | None = None
+    ) -> list[DeliveryRecord]:
+        """Every delivery outcome ever recorded, oldest first, optionally
+        narrowed to one ``notification_id`` and/or capped at ``limit``."""
+
+    # --- cycle records (append-only, ADR 0005 §5) ---------------------------------
+    @abstractmethod
+    def write_cycle_record(
+        self,
+        bundle: Bundle,
+        *,
+        cycle_id: str,
+        started_at: datetime,
+        ended_at: datetime,
+        measures: Mapping[str, MeasureSample],
+        objective_status: Mapping[str, ObjectiveStatus],
+        definition: Mapping[str, Any],
+        error: str | None = None,
+        skips: Sequence[SkipRecord] = (),
+    ) -> int:
+        """Append one `CycleRecord` row plus, exactly once per revision, a
+        `bundle_revisions` row for ``bundle.revision``, plus one `cycle_skips`
+        row per entry of ``skips`` (what the cycle skipped for streams the
+        bundle never declared) — one transaction, one commit (rows a later
+        read needs together are written together, same idiom as
+        `write_status`'s upsert+history pair and `write_model_call`'s
+        ledger+transcript pair). ``measures`` is
+        already sentinel-translated — no `NO_DATA` identity here, see
+        `records.MeasureSample` — and ``objective_status`` is the cycle's
+        own already-computed result, never recomputed. Each objective's
+        margin comes from `storage.margin.compute_margin` over its own
+        ``condition`` (``bundle.goal.resolved()``) and the concrete
+        (non-``no_data``) measures only.
+
+        ``definition`` is the caller-built,
+        already-redacted JSON for ``bundle.revision`` — ``core.loop.run_cycle``
+        passes ``core.definition.definition_view(bundle)``'s own dump. This
+        method stores it verbatim, exactly once per revision (`INSERT OR
+        IGNORE`), and never calls ``bundle.model_dump()`` itself: one
+        builder for the redacted shape means a `bundle_revisions` row can
+        never carry more than `GET /definition` already exposes (ADR 0008 —
+        a wholesale dump would leak a declared `secret_ref`).
+
+        ``error`` is set when the caller
+        is writing this record from a `finally` after the cycle raised past
+        the point its measures/objectives were already final — exception
+        type and message, e.g. ``f"{type(exc).__name__}: {exc}"``. ``None``
+        for an ordinary cycle. A cycle that raises *before* ``measures``/
+        ``objective_status`` exist has nothing to call this with at all —
+        this method is never reached for that case, so no row is written
+        (never a half-filled one). Returns the new ``cycle_records`` row's
+        id."""
+
+    @abstractmethod
+    def query_cycle_records(
+        self, limit: int | None = None, cycle_id: str | None = None
+    ) -> list[CycleRecord]:
+        """Every cycle record ever written, oldest first, optionally capped
+        at ``limit`` — same convention as every other append-only
+        ``query_*`` here (`query_limit_trips`, `query_deliveries`, ...).
+        ``cycle_id`` narrows to the one row
+        `run_cycle`'s own minted id can ever match — `core.history`'s own
+        read joins each cycle to its record this way."""
+
+    @abstractmethod
+    def query_skips(self, cycle_id: str) -> list[SkipRecord]:
+        """What ``cycle_id`` skipped, one `SkipRecord` per
+        `(adapter, stream)` ordered by adapter then stream; empty for a cycle
+        that skipped nothing, or one with no `write_cycle_record` row at all."""
+
+    @abstractmethod
+    def get_revision(self, revision: str) -> RevisionRecord | None:
+        """One ``bundle.revision``'s stored definition, or ``None`` if no
+        cycle has ever run under it. Ungated — the same exposure as
+        ``GET /definition``: author config, not observed data (ADR 0005 §8)."""
+
+    @abstractmethod
+    def close(self) -> None: ...
+
+    def __enter__(self) -> StorageBackend:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()

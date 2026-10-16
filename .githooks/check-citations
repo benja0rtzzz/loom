@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""Citation-format check: tracked text points at an ADR rule, never at a tracker.
+
+Allowed spellings: `ADR NNNN`, `ADR NNNN §N`, a charter inside `connectors/`,
+and `owner/repo#N` for an external project. Refused, in every tracked text file:
+  - `issue #N`, `loom#N`, `owner/loom-*#N`, a URL into one of this repo's issues
+    or pulls, and the name of an earlier home of this repo;
+  - a bare `#N`, which would point at whichever issue now holds the number;
+  - an old commit hash (7-12 or 40 lowercase hex, with a digit and a letter).
+What is no reference is told apart below, where `_prose` and `_old_hashes` read it.
+
+`--staged` checks the lines a commit adds (a ratchet: legacy lines are untouched
+until edited, like the docstring and ADR-word checks in `pre-commit`), read in
+the context of the staged file; `--tree` checks every tracked file, which
+`tests/test_citation_check.py` runs. A generated lockfile is exempt.
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+import subprocess
+import sys
+
+EXEMPT_FILES = ("uv.lock",)
+BARE_PREFIXES = ("src/", "connectors/")  # shipped text: any bare `#N` there is refused, wherever it sits on the line
+# Another project's commit that a script pins: it names a commit of that project, not of an earlier home of this one.
+EXTERNAL_PINS = ("9da5bfec00f3636c8852e1e98f44e0db01c5db8d",)  # apple/python-apple-fm-sdk, connectors/providers/apple-fm
+STYLE_SUFFIXES = (".css", ".html", ".htm", ".svg", ".js", ".mjs", ".ts")  # where `#333` is a colour and `#2` a fragment
+
+# The earlier homes are spelled so no contiguous copy of a name exists in this file.
+_FORBIDDEN = (
+    (re.compile(r"\bissues?\s+#\d+", re.I), "`issue #N`"),
+    (re.compile(r"[\w.-]*\bloom[\w.-]*#\d+", re.I), "`loom#N` / `owner/loom-*#N`"),
+    (
+        re.compile(r"github\.com/[\w.-]+/loom[\w.-]*/(?:issues|pull)/\d+", re.I),
+        "a URL into this repo's tracker",
+    ),
+    (
+        re.compile(r"\bloom-(?:previous-dev|adapters|inference)\b|Loom-Arch(?:ive)", re.I),
+        "the name of an earlier home of this repo",
+    ),
+)
+# Not a reference: `owner/repo#N`, a URL fragment, an entity (`&#39;`), a colour (`#1b1f23`), shell's `${#name}`.
+_BARE = re.compile(r"(?<![\w&])(?<!\$\{)#\d+(?!\w)")
+_COLOUR = re.compile(r"(?<![\w&])#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})(?!\w)")
+_CODE_SPAN = re.compile(r"`[^`\n]*`")
+_ANCHOR = re.compile(r"\]\(#[^)\s]*\)")  # a Markdown link to a heading of the same page
+_FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
+_HASH = re.compile(r"(?<![\w.-])(?:[0-9a-f]{40}|[0-9a-f]{7,12})(?![\w-])")
+_HINT = (
+    "cite the rule that holds it (`ADR NNNN §N`), a charter inside connectors/, "
+    "`owner/repo#N` for an external project, or nothing"
+)
+
+
+def _data_spans(text: str) -> list[tuple[int, int, int, int]]:
+    """(row, byte column, row, byte column) of each string literal of a Python file that is not a docstring: an input
+    a program takes, not prose that points anywhere. Comments and docstrings are prose and stay."""
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return []
+    docstrings = set()
+    for node in ast.walk(tree):
+        owner = isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+        first = node.body[0] if owner and node.body else None
+        if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+            docstrings.add(id(first.value))
+    return [(n.lineno, n.col_offset, n.end_lineno, n.end_col_offset) for n in ast.walk(tree)
+            if (isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in docstrings) or isinstance(n, ast.JoinedStr)]
+
+
+def _blank(lines: list[str], spans: list[tuple[int, int, int, int]]) -> list[str]:
+    raw = [line.encode("utf-8") for line in lines]
+    for row0, col0, row1, col1 in spans:
+        for row in range(row0, min(row1, len(raw)) + 1):
+            line = raw[row - 1]
+            lo, hi = (col0 if row == row0 else 0), (col1 if row == row1 else len(line))
+            raw[row - 1] = line[:lo] + b" " * (hi - lo) + line[hi:]
+    return [line.decode("utf-8", "replace") for line in raw]
+
+
+def _prose(path: str, text: str, lines: list[str]) -> list[str]:
+    """Each line as prose that may carry a bare `#N`: what is an example or an input is blanked out. A fenced block of a
+    Markdown file and a `code span` are examples; so is a string literal of Python outside `src/` and `connectors/`
+    (a test's input) and a link to a heading. A `#N` in a comment or a docstring stays: that is a pointer."""
+    if path.endswith(".py") or text.startswith("#!") and "python" in text.split("\n", 1)[0]:
+        lines = _blank(lines, _data_spans(text))
+    shown, fence = [], None
+    for line in lines:
+        mark = _FENCE.match(line) if path.endswith(".md") else None
+        if fence:
+            fence = None if mark and mark[1][0] == fence[0] and len(mark[1]) >= len(fence) and not line.strip(" \t\r`~") else fence
+            shown.append("")
+            continue
+        if mark:
+            fence = mark[1]
+            shown.append("")
+            continue
+        line = _ANCHOR.sub(" ", _CODE_SPAN.sub(" ", line))
+        shown.append(_COLOUR.sub(" ", line) if path.endswith(STYLE_SUFFIXES) else line)
+    return shown
+
+
+def _old_hashes(path: str, line: str) -> list[str]:
+    """The tokens of `line` that read as a commit of an earlier home: 7-12 or exactly 40 lowercase hex characters, with
+    a digit and a letter among them. A test or a fixture builds fake ones on purpose, and a pin of another project is
+    that project's. Not caught: a hash of another length (the 16 of a digest, 64 of a SHA-256), upper case, or one split
+    by a hyphen or a dot."""
+    if set(path.split("/")) & {"tests", "fixtures"}:
+        return []
+    return [t for t in _HASH.findall(line) if re.search(r"\d", t) and re.search(r"[a-f]", t) and t not in EXTERNAL_PINS]
+
+
+def scan(path: str, text: str) -> list[tuple[int, list[str]]]:
+    """(line number, what is wrong) for every line of `text`, the file at `path`, that is not clean."""
+    if path in EXEMPT_FILES:
+        return []
+    lines = text.split("\n")
+    seen = _prose(path, text, lines)
+    out = []
+    for number, (line, prose) in enumerate(zip(lines, seen), 1):
+        found = [what for rx, what in _FORBIDDEN if rx.search(line)]
+        if _BARE.search(line if path.startswith(BARE_PREFIXES) else prose):
+            found.append("a bare `#N`")
+        if _old_hashes(path, line):
+            found.append("an old commit hash")
+        if found:
+            out.append((number, found))
+    return out
+
+
+def violations(path: str, line: str) -> list[str]:
+    """What is wrong with one line of `path`, empty when it is clean (a line alone has no fence around it)."""
+    return [what for _, found in scan(path, line) for what in found]
+
+
+def _git(*args: str) -> str:
+    # Bytes, decoded here: text mode would turn a lone CR in a line into a line break.
+    done = subprocess.run(("git",) + args, capture_output=True)
+    if done.returncode != 0:
+        raise SystemExit(
+            "check-citations: git %s failed: %s" % (args[0], done.stderr.decode("utf-8", "replace").strip())
+        )
+    return done.stdout.decode("utf-8", "replace")
+
+
+_HUNK = re.compile(r"@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def _added_lines() -> list[tuple[str, int, str]]:
+    """(path, line number, text) of every line the index adds to HEAD.
+
+    A hunk header says how many lines the hunk holds, and exactly those lines are
+    content: an added line that reads `++ x` shows as `+++ x`, which is a file
+    header only between hunks.
+    """
+    # Explicit prefixes: diff.noprefix or diff.mnemonicPrefix would hide `+++ b/`.
+    diff = _git("-c", "core.quotepath=off", "diff", "--cached", "--unified=0",
+                "--no-color", "--diff-filter=ACMR", "--src-prefix=a/", "--dst-prefix=b/")
+    out, path, number = [], "", 0
+    removed = added = 0  # lines the current hunk still holds
+    for raw in diff.split("\n"):
+        if removed or added:
+            if raw.startswith("-"):
+                removed -= 1
+            elif raw.startswith("+"):
+                added -= 1
+                number += 1
+                if path:
+                    out.append((path, number, raw[1:]))
+        elif raw.startswith("+++ "):
+            path = raw[6:] if raw.startswith("+++ b/") else ""
+        elif hunk := _HUNK.match(raw):
+            removed = 1 if hunk.group(1) is None else int(hunk.group(1))
+            added = 1 if hunk.group(3) is None else int(hunk.group(3))
+            number = int(hunk.group(2)) - 1
+    return out
+
+
+def _staged_report() -> list[str]:
+    """The problems on the lines a commit adds, each file read whole as it is staged (a fence or a docstring is context)."""
+    added: dict[str, set] = {}
+    for path, number, _ in _added_lines():
+        added.setdefault(path, set()).add(number)
+    return ["%s:%d: %s" % (path, n, ", ".join(found))
+            for path, numbers in added.items() for n, found in scan(path, _git("show", ":" + path)) if n in numbers]
+
+
+def _tree_report() -> list[str]:
+    out = []
+    for path in _git("ls-files").splitlines():
+        try:
+            text = open(path, encoding="utf-8").read()
+        except (OSError, UnicodeDecodeError):
+            continue
+        out += ["%s:%d: %s" % (path, n, ", ".join(found)) for n, found in scan(path, text)]
+    return out
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 1 or argv[0] not in ("--staged", "--tree"):
+        print("usage: check-citations --staged | --tree", file=sys.stderr)
+        return 2
+    report = _staged_report() if argv[0] == "--staged" else _tree_report()
+    if report:
+        print("\n".join(report), file=sys.stderr)
+        print(_HINT, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

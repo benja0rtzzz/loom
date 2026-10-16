@@ -1,0 +1,21 @@
+[project]
+name = "loom-adapter-gmail"
+version = "0.1.0"
+description = "In-app Gmail adapter (transport: host, ADR 0012) -- no subprocess, built for hosts that can't spawn one (an iPhone app)."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "loom",
+    "httpx>=0.27",
+]
+
+[dependency-groups]
+# Its own suite runs through `uv run --offline --package <this member> pytest`.
+dev = ["pytest>=8.0"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/loom_adapter_gmail"]

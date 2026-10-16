@@ -1,0 +1,204 @@
+# Loom bundle — FULL fixture: FLEET host monitor
+#
+# Stress-test shape: two Singer poll taps feeding one goal (push/stream triggers
+# and `mcp` are refused at load), a `dangerous` capability
+# gated by a CEL `condition` with `approval: human`, and severity/cooldown
+# notifications. Validates against the REAL `Bundle.model_validate`; a
+# non-default `agents:` is refused at load.
+
+name: fleet-monitor
+schema_version: v1
+
+# --- goal (ObjectiveSpec) ---------------------------------------------------
+goal:
+  objectives:
+    disk_headroom: "m.disk_pct_avg < 90"
+    cpu_pressure: "m.cpu_high_ratio < 0.3"
+    fleet_liveness: "m.heartbeat_miss_count == 0"
+    no_host_critical: "m.disk_pct_by_host.all(h, m.disk_pct_by_host[h] <= 95)"
+    no_host_currently_critical: "m.disk_pct_now_by_host.all(h, m.disk_pct_now_by_host[h] <= 98)"
+  evaluate_every: 5m
+
+# --- measures (MeasureSpec, ADR 0004) ---------------------------------------
+# All windows are <= 15m; storage.retention.raw_window (30d) comfortably clears
+# the "must not undercut the longest measure window" floor below.
+measures:
+  disk_pct_avg:
+    aggregation: avg
+    field: fields.disk_pct_used
+    filter: "type == 'host_metric'"
+    window: 15m
+  cpu_high_ratio:              # the "success rate" shape reused for "pressure rate"
+    aggregation: ratio
+    filter: "type == 'host_metric' && fields.cpu_pct > 90"
+    of: "type == 'host_metric'"
+    window: 15m
+  heartbeat_miss_count:
+    aggregation: count
+    filter: "type == 'heartbeat_miss'"
+    window: 10m
+    default: 0                 # no misses observed -> 0, never no_data
+  disk_pct_by_host:             # grouped measure: m.<name> binds a MAP {hostname -> scalar}
+    aggregation: avg
+    field: fields.disk_pct_used
+    filter: "type == 'host_metric'"
+    group_by: fields.hostname
+    window: 15m
+    max_groups: 500
+  disk_pct_now_by_host:          # order-dependent: last reading per host (by envelope ts),
+    aggregation: latest          # not averaged -- "current state" per entity, distinct from
+    field: fields.disk_pct_used  # disk_pct_by_host's avg above.
+    filter: "type == 'host_metric'"
+    group_by: fields.hostname
+    window: 15m
+    max_groups: 500
+
+# --- behavior (BehaviorSpec) -------------------------------------------------
+behavior:
+  directive: "A fleet watcher that flags disk/CPU pressure and dead hosts."
+  principles:
+    - "Prefer cordoning a host over restarting it when both would relieve pressure."
+    - "Never restart two hosts in the same cycle."
+  personality: "terse, ops-room tone"
+
+# --- adapters (AdapterConfig[]) ---------------------------------------------
+# Two Singer taps: a metrics scrape and a liveness feed, both polled.
+adapters:
+  - name: metrics-poll
+    transport: singer
+    ingest:
+      durability: durable
+    auth:
+      type: none
+    trigger:
+      mode: poll
+      interval: 5m
+    normalize:
+      mode: declarative
+      identity:
+        strategy: natural_key
+        key: ["$.host", "$.ts"]     # (host, sample-time) uniquely identifies a reading
+      timestamp_from: "$.ts"
+      type: host_metric
+      fields:
+        hostname: { path: "$.host" }
+        disk_pct_used: { path: "$.disk.used_pct" }
+        cpu_pct: { path: "$.cpu.pct" }
+      tags: ["fleet"]
+    catalog:                        # discovered field-schema snapshot, pinned to revision
+      host_metric: { hostname: string, disk_pct_used: float, cpu_pct: float }
+    options:
+      command: ["tap-host-metrics"]
+
+  - name: liveness-poll
+    transport: singer
+    ingest:
+      durability: durable
+    auth:
+      type: api_token
+      secret_ref: "vault://fleet/liveness-token"
+    trigger:
+      mode: poll
+      interval: 5m
+    normalize:
+      mode: passthrough
+      timestamp_from: "$.ts"
+      type: heartbeat_miss
+    options:
+      command: ["tap-fleet-liveness"]
+
+# --- memory (TieredMemory) --------------------------------------------------
+# Per-host `entity` state is refused at load; the recent
+# window across all hosts is the closest honored shape.
+memory:
+  policy: tiered
+  hot: 50
+  token_budget: 6000
+
+# --- storage (StorageConfig) ------------------------------------------------
+storage:
+  backend: sqlite
+  location: local
+  retention:
+    max_bytes: "1GB"
+    raw_window: 30d               # >= the longest measure window (15m) by a wide margin
+    on_full: compact
+
+# --- capabilities (Capability[]) --------------------------------------------
+capabilities:
+  - method: restart_host
+    risk: dangerous
+    approval: human               # dangerous can never be auto (schema-enforced floor)
+    params_schema:
+      type: object
+      properties:
+        hostname: { type: string }
+        confirm: { type: boolean }
+      required: ["hostname", "confirm"]
+    condition: "m.disk_pct_avg > 95 && action.params.confirm == true && actor.authenticated && actor.roles.exists(r, r=='sre')"
+    handler: "loom_fleet.actions:restart_host"
+  - method: cordon_host
+    risk: mutating
+    approval: human
+    params_schema:
+      type: object
+      properties:
+        hostname: { type: string }
+      required: ["hostname"]
+    handler: "loom_fleet.actions:cordon_host"
+
+# --- inference (InferenceConfig) --------------------------------------------
+inference:
+  provider: local
+  model: "foundation-models:on-device"
+  location: local
+  structured_output: prompt_fallback
+
+# --- limits (Limits) ---------------------------------------------------------
+limits:
+  max_tokens: 20000
+  max_calls: 200
+  window: 1d
+
+# --- output_schema (OutputSchema) --------------------------------------------
+output_schema:
+  fields:
+    affected_hosts:
+      type: list
+      item_type: str
+      description: "Hostnames implicated this cycle."
+    severity:
+      type: enum
+      values: ["low", "medium", "high"]
+      description: "Overall fleet pressure this cycle."
+  max_retries: 2
+
+# --- notifications (NotificationRule{}) --------------------------------------
+notifications:
+  disk_critical:
+    when: "m.disk_pct_avg > 90"
+    severity: critical
+    message: "Fleet-average disk usage is critical."
+    cooldown: 1h
+  cpu_pressure_warning:
+    when: "m.cpu_high_ratio > 0.5"
+    severity: warning
+    cooldown: 30m
+
+# --- observability (ObservabilityConfig) -------------------------------------
+observability:
+  stats: false
+
+# --- export (dict[str, ExportProjection], ADR 0009) --------------------------
+# audit defaults to `payloads: full` (no audit: block above), so every column
+# below -- including the two payload columns -- is a legal row reference.
+export:
+  restart_decisions:
+    where:
+      checkpoint_stage: [executed]
+      outcome: [success]
+    row:
+      prompt: context_ref
+      completion: model_output
+      meta: [timestamp, proposal_id]
+    format: prompt_completion

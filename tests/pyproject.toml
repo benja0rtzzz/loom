@@ -1,0 +1,40 @@
+# The core suite's own workspace member: a virtual project (never built,
+# never shipped) that declares the test tooling, coverage included. Coverage
+# is declared nowhere else, so a plain `uv sync` installs none; the root's dev
+# group keeps the tooling the plain suite command needs, and
+# `tests/test_connectors.py` holds the two lists equal.
+#
+# Suite:    uv run --offline pytest -q
+# Coverage: uv run --offline --package loom-tests coverage run
+#             --rcfile tests/pyproject.toml -m pytest -q
+#           then `coverage combine` and `coverage report` with the same rcfile.
+[project]
+name = "loom-tests"
+version = "0.0.0"
+description = "Loom's core test suite and its tooling; never built, never shipped."
+requires-python = ">=3.11"
+dependencies = [
+    "loom",
+    "pytest>=9.0.3",
+    "pytest-asyncio>=1.0",
+    "hypothesis>=6.100",
+    "httpx2>=2.9.1",
+    "coverage>=7.10",
+]
+
+[tool.uv]
+package = false
+
+[tool.coverage.run]
+# Child Python processes (the CLIs, hooks and scripts the suite spawns) are
+# measured too; a script copied into a sandbox maps back through [paths].
+patch = ["subprocess"]
+parallel = true
+omit = ["*/tests/*", "*/site-packages/*"]
+
+[tool.coverage.paths]
+scripts = ["scripts/", "*/scripts/"]
+githooks = [".githooks/", "*/.githooks/"]
+
+[tool.coverage.report]
+include = ["src/*", "scripts/*", ".githooks/*"]

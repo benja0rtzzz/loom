@@ -1,0 +1,157 @@
+# The content-kinds manifest, read by scripts/kinds.py (ADR 0014).
+#
+# Every tracked path belongs to exactly one [kind.*]. A kind is bounded by a budget
+# (per_file and total, counted in `unit`), by a required shape (require, frontmatter,
+# docstring_lines, test_name_max) or by a generator (regenerate: its stdout is the
+# file; check: exit 0 means the file is current). Budgets are today's measured sizes:
+# a file may shrink freely, a budget grows only by editing this file in the same
+# commit (kinds.toml is how we work in scripts/danger.py, so every growth is in front of the
+# maintainer). Code kinds carry shapes, not totals. `code = false` marks what is no executable change.
+kind.mcp-config = { globs = [".mcp.json"], unit = "lines", per_file = 10 }
+
+[tree]
+# Untracked or ignored paths allowed in a checkout. No `/`: the name matches any
+# path component; with `/`: anchored at the checkout's root.
+allow = [
+  ".venv", ".hypothesis", ".pytest_cache", ".ruff_cache", ".mypy_cache", "__pycache__",
+  ".DS_Store", ".loom", ".claude/worktrees", ".claude/.cc-writes", ".claude/settings.local.json",
+]
+
+[memory]
+# Agent memory under ~/.claude/projects/*/memory/, enforced on write by agent_hooks.py.
+index = "MEMORY.md"
+index_max_lines = 30
+index_max_line_chars = 150
+file_max_words = 300
+frontmatter = ["name", "description", "metadata.type"]
+
+# --- prose: words ----------------------------------------------------------------
+
+[kind.claude-md]
+globs = ["CLAUDE.md"]
+per_file = 696
+
+[kind.design]
+globs = ["DESIGN.md"]
+per_file = 3099
+
+[kind.license]
+globs = ["LICENSE"]
+per_file = 1581
+
+[kind.readme]
+globs = ["README.md", "connectors/**/README.md", "deploy/**/README.md", "tests/**/README.md"]
+per_file = 833
+total = 3938
+
+[kind.guide]
+globs = ["docs/deploy.md", "docs/instructions/*.md"]
+per_file = 756
+total = 1324
+
+[kind.goals]
+globs = ["docs/modules/*.md"]
+per_file = 204
+total = 734
+
+[kind.protocol]
+globs = ["docs/protocols/*.md"]
+per_file = 3095
+total = 5724
+
+[kind.adr]
+globs = ["docs/decisions/[0-9][0-9][0-9][0-9]-*.md"]
+per_file = 598
+total = 6075
+require = ['^# \d{4} — ', '^\*\*Decision\.\*\*', '^1\. ', '^\*\*Verify\.\*\*']
+
+[kind.adr-guide]
+globs = ["docs/decisions/README.md"]
+per_file = 258
+
+[kind.agent]
+globs = [".claude/agents/*.md"]
+per_file = 394
+total = 1047
+frontmatter = ["name", "description"]
+
+[kind.charter]
+globs = ["connectors/CLAUDE.md", "connectors/*/CHARTER.md"]
+per_file = 511
+total = 1235
+
+# --- generated: regenerate and compare ----------------------------------------------
+
+[kind.schema-doc]
+globs = ["docs/schema.md"]
+regenerate = ["uv", "run", "--offline", "python", "scripts/render-schema.py", "--stdout"]
+code = false
+
+[kind.lockfile]
+globs = ["uv.lock"]
+check = ["uv", "lock", "--check", "--offline"]
+code = false
+
+# --- code: shapes ----------------------------------------------------------------------
+
+[kind.source]
+globs = ["src/**/*.py", "connectors/*/*/src/**/*.py"]
+docstring_lines = 15
+
+[kind.test]
+globs = ["tests/**/*.py", "connectors/**/tests/**/*.py"]
+docstring_lines = 15
+test_name_max = 40
+code = false
+
+# --- code and config: lines --------------------------------------------------------------
+
+[kind.tool]
+globs = ["scripts/*", ".githooks/*"]
+unit = "lines"
+per_file = 949
+total = 9435
+docstring_lines = 15
+
+[kind.native]
+globs = ["connectors/**/native/**"]
+unit = "lines"
+per_file = 155
+total = 157
+
+[kind.client]
+globs = ["clients/**"]
+unit = "lines"
+per_file = 408
+total = 864
+
+[kind.config]
+globs = [".gitignore", "**/pyproject.toml", ".github/**/*.yml", ".claude/settings.json"]
+unit = "lines"
+per_file = 105
+total = 419
+
+[kind.manifest]
+globs = ["kinds.toml"]
+unit = "lines"
+per_file = 159
+
+[kind.deploy]
+globs = ["deploy/launchd/*.plist"]
+unit = "lines"
+per_file = 58
+total = 108
+
+[kind.bundle]
+globs = ["tests/bundles/*.yaml"]
+unit = "lines"
+per_file = 258
+total = 1179
+code = false
+
+[kind.fixture]
+globs = ["tests/bundles/fixtures/**/*.json", "connectors/**/tests/fixtures/**/*.json"]
+unit = "bytes"
+per_file = 3578
+total = 10249
+code = false

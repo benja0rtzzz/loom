@@ -1,0 +1,407 @@
+/* Loom live viewer — plain CSS, no build step. */
+
+:root {
+  color-scheme: light dark;
+  --fg: #1b1f23;
+  --bg: #ffffff;
+  --muted: #6a737d;
+  --border: #d0d7de;
+  --card: #f6f8fa;
+  --live: #1a7f37;
+  --warn: #9a6700;
+  --danger: #cf222e;
+  --info: #0969da;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --fg: #e6edf3;
+    --bg: #0d1117;
+    --muted: #8b949e;
+    --border: #30363d;
+    --card: #161b22;
+    --live: #3fb950;
+    --warn: #d29922;
+    --danger: #f85149;
+    --info: #58a6ff;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  padding: 1rem;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 14px;
+}
+
+header {
+  display: flex;
+  align-items: baseline;
+  gap: 0.75rem;
+  margin-bottom: 1rem;
+  flex-wrap: wrap;
+}
+
+header h1 {
+  font-size: 1.1rem;
+  margin: 0;
+}
+
+.revision {
+  color: var(--muted);
+}
+
+.status {
+  margin-left: auto;
+  padding: 0.15rem 0.6rem;
+  border-radius: 1rem;
+  border: 1px solid var(--border);
+}
+
+.status-live {
+  color: var(--live);
+  border-color: var(--live);
+}
+
+.status-connecting {
+  color: var(--warn);
+  border-color: var(--warn);
+}
+
+#definition {
+  margin-bottom: 1rem;
+}
+
+.def-heading {
+  margin: 0.7rem 0 0.3rem;
+  font-size: 0.8rem;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.def-heading:first-child {
+  margin-top: 0;
+}
+
+.def-empty {
+  margin: 0;
+  color: var(--muted);
+}
+
+#definition-body ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.def-objectives li,
+.def-capabilities li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.def-objective-label,
+.def-capability-method {
+  font-weight: bold;
+}
+
+.def-objective-condition {
+  color: var(--muted);
+}
+
+.def-measures li,
+.def-sources li {
+  color: var(--fg);
+}
+
+.badge {
+  display: inline-block;
+  padding: 0.05rem 0.55rem;
+  border-radius: 1rem;
+  border: 1px solid currentColor;
+  font-size: 0.78rem;
+  line-height: 1.4;
+}
+
+/* Risk (outline) vs approval (filled) are different badge SHAPES on top of
+   the color coding below -- some risk/approval values share a hue (e.g.
+   mutating/human both amber), so shape alone still tells them apart. */
+.badge-risk {
+  background: transparent;
+}
+
+.badge-approval {
+  background: color-mix(in srgb, currentColor 18%, transparent);
+  font-weight: bold;
+}
+
+.badge-terminal,
+.badge-deadline {
+  color: var(--muted);
+}
+
+/* Risk/approval badges: visually distinct from each
+   other and from the plain terminal/deadline badges above. */
+.risk-read_only {
+  color: var(--muted);
+}
+
+.risk-mutating {
+  color: var(--warn);
+}
+
+.risk-dangerous {
+  color: var(--danger);
+}
+
+.approval-auto {
+  color: var(--live);
+}
+
+.approval-parent {
+  color: var(--info);
+}
+
+.approval-human {
+  color: var(--warn);
+}
+
+.approval-deny {
+  color: var(--danger);
+}
+
+.def-schema {
+  flex-basis: 100%;
+}
+
+.def-schema summary {
+  cursor: pointer;
+  color: var(--muted);
+}
+
+.def-schema pre {
+  margin: 0.3rem 0 0;
+  padding: 0.5rem;
+  background: var(--card);
+  border-radius: 4px;
+  overflow-x: auto;
+  font-size: 0.78rem;
+}
+
+/* A model-call transcript: one unbroken line
+   (a stringified message's escaped `\n`s, or a compact JSON answer) must
+   wrap inside its own block, never stretch the page -- `pre-wrap` keeps real
+   newlines as real line breaks, `overflow-wrap: anywhere` wraps a run with no
+   whitespace to break at, and `max-height` + `overflow-y` cap each block's
+   own growth with a scrollbar instead of the page's. */
+.transcript-block {
+  margin-top: 0.3rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  max-height: 24em;
+  overflow-y: auto;
+}
+
+.transcript-message {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  min-width: 0;
+}
+
+.transcript-role {
+  color: var(--muted);
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.transcript-text {
+  margin: 0;
+  padding: 0.5rem;
+  background: var(--card);
+  border-radius: 4px;
+  font-size: 0.78rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+main {
+  display: grid;
+  grid-template-columns: minmax(260px, 1fr) 2fr;
+  gap: 1rem;
+  align-items: start;
+}
+
+@media (max-width: 760px) {
+  main {
+    grid-template-columns: 1fr;
+  }
+}
+
+section {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.75rem;
+}
+
+h2 {
+  font-size: 0.95rem;
+  margin: 0 0 0.5rem;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+#pending-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.pending-item {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.5rem;
+  background: var(--card);
+}
+
+.pending-item .empty,
+#pending-list li.empty {
+  color: var(--muted);
+  list-style: none;
+}
+
+.field {
+  display: flex;
+  gap: 0.4rem;
+  word-break: break-word;
+}
+
+.field-key {
+  color: var(--muted);
+  min-width: 6rem;
+  flex: none;
+}
+
+.field-value {
+  white-space: pre-wrap;
+}
+
+.actions {
+  margin-top: 0.5rem;
+  display: flex;
+  gap: 0.5rem;
+}
+
+button {
+  font: inherit;
+  padding: 0.25rem 0.75rem;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--fg);
+  cursor: pointer;
+}
+
+button.approve {
+  border-color: var(--live);
+  color: var(--live);
+}
+
+button.reject {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+#cycles {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  max-height: 80vh;
+  overflow-y: auto;
+}
+
+.cycle-card {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.5rem 0.75rem;
+}
+
+.cycle-card h3 {
+  margin: 0 0 0.4rem;
+  font-size: 0.85rem;
+  color: var(--muted);
+  font-weight: normal;
+}
+
+.cycle-events {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.event {
+  display: flex;
+  gap: 0.5rem;
+  align-items: baseline;
+  flex-wrap: wrap;
+  border-top: 1px dashed var(--border);
+  padding-top: 0.3rem;
+}
+
+.event:first-child {
+  border-top: none;
+  padding-top: 0;
+}
+
+.event-kind {
+  flex: none;
+  min-width: 5.5rem;
+  font-weight: bold;
+}
+
+.event-observation .event-kind {
+  color: var(--muted);
+}
+
+.event-model_call .event-kind {
+  color: var(--warn);
+}
+
+.event-proposal .event-kind {
+  color: var(--danger);
+}
+
+.event-gate .event-kind {
+  color: var(--live);
+}
+
+.event-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  flex: 1 1 auto;
+  min-width: 200px;
+}

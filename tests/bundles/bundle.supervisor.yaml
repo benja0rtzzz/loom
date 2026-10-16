@@ -1,0 +1,128 @@
+# Loom bundle — FULL fixture: SUPERVISOR (parent-side agents: entry)
+#
+# DORMANT: the `agents:` entry is refused at load, so the section at
+# the bottom is commented out and this bundle loads as a plain tiered agent.
+#
+# Stress-test shape: the `agents:` entry — depth/width
+# caps plus two `children` exercising the full ChildRef field set: a deny-shaped
+# restriction, a per-method `approval` override (tightened to `parent`), an
+# `extra_condition` (CEL, AND-composed with the child's own condition at spawn
+# time), bounded `instructions`, a `ttl`, and both `on_parent_exit` values
+# (`reap`/`detach`) and both `persistence` values (`ephemeral`/`persistent`).
+# The child bundles referenced here are not themselves loaded/validated by this
+# fixture — that is spawn-time work; the parent only declares the ref.
+
+name: release-supervisor
+schema_version: v1
+
+# --- goal --------------------------------------------------------------------
+goal:
+  objectives:
+    open_children_within_budget: "m.live_children <= 2"
+  evaluate_every: 5m
+
+# --- measures ------------------------------------------------------------
+measures:
+  live_children:
+    aggregation: count
+    filter: "type == 'child_heartbeat' && fields.status == 'live'"
+    window: 10m
+    default: 0
+
+# --- behavior ------------------------------------------------------------------
+behavior:
+  directive: "A release supervisor that spawns short-lived child agents to triage incidents."
+  principles:
+    - "Prefer detaching a long-running audit child over reaping it mid-report."
+    - "Never widen a child's own approval floor -- only ever tighten it."
+  personality: "terse, delegating"
+
+# --- adapters --------------------------------------------------------------
+adapters:
+  - name: child-heartbeat-poll
+    transport: singer
+    ingest:
+      durability: durable
+    auth:
+      type: none
+    trigger:
+      mode: poll
+      interval: 5m
+    normalize:
+      mode: passthrough
+      timestamp_from: "$.ts"
+      type: child_heartbeat
+    options:
+      command: ["tap-child-heartbeats"]
+
+# --- memory ----------------------------------------------------------------
+memory:
+  policy: tiered
+  token_budget: 6000
+  hot: 10
+
+# --- storage -------------------------------------------------------------------
+storage:
+  backend: sqlite
+  location: local
+  retention:
+    max_bytes: "250MB"
+    on_full: compact
+
+# --- capabilities ------------------------------------------------------------
+capabilities:
+  - method: notify
+    risk: read_only
+    approval: auto
+    handler: "loom_supervisor.actions:notify"
+
+# --- inference (InferenceConfig) --------------------------------------------
+inference:
+  provider: local
+  model: "foundation-models:on-device"
+  location: local
+  structured_output: prompt_fallback
+
+# --- limits ------------------------------------------------------------------
+limits:
+  max_tokens: 20000
+  max_calls: 100
+  window: 1d
+
+# --- output_schema -------------------------------------------------------------
+output_schema:
+  fields:
+    active_children:
+      type: list
+      item_type: str
+      description: "Aliases of children currently live this cycle."
+
+# --- observability ---------------------------------------------------------
+observability:
+  stats: false
+
+# --- agents: parent-side child policy ------------------------------------------
+# Refused at load until the child-agent runtime is built: any non-default
+# `agents:` fails validation. The intended shape is kept below, commented out;
+# uncomment it when the section is un-refused.
+# agents:
+#   max_depth: 2                    # this bundle + one generation of grandchildren
+#   max_children: 2
+#   children:
+#     triage_child:
+#       kind: bundle
+#       bundle: "bundles/child-triage.yaml"   # resolved at spawn time; opaque here
+#       deny: ["restart_host"]                # restriction-only, beyond the child's own registry
+#       approval:
+#         page_oncall: parent                 # tightens the child's own floor for this method
+#       extra_condition: "m.live_children <= 2"
+#       instructions:
+#         - "Only triage incidents tagged for this release."
+#       ttl: "2h"
+#       on_parent_exit: reap
+#       persistence: ephemeral
+#     audit_child:
+#       kind: bundle
+#       bundle: "bundles/child-audit.yaml"
+#       on_parent_exit: detach               # keeps auditing after the supervisor's own cycle ends
+#       persistence: persistent              # working state survives a reap under this identity

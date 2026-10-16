@@ -1,0 +1,46 @@
+<!doctype html>
+<!--
+  Loom live viewer — a read-and-release client of the Agent
+  API's own routes (DESIGN.md §12): GET /definition, WS /stream,
+  GET /proposals, POST /proposals/{id}/approve|reject. Plain HTML/JS/CSS, no
+  build step, served beside the API by `loom.api.app.create_app` so the same loopback Host-header gate
+  (docs/instructions/security-model.md) protects this page too.
+
+  `app.js` renders only the fields the wire shape carries.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Loom viewer</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <header>
+      <h1 id="agent-name">loom agent</h1>
+      <span id="agent-revision" class="revision"></span>
+      <span id="conn-status" class="status status-connecting">connecting…</span>
+    </header>
+
+    <section id="definition" aria-label="Agent definition">
+      <h2>Definition</h2>
+      <div id="definition-body">
+        <p class="def-empty">loading…</p>
+      </div>
+    </section>
+
+    <main>
+      <section id="pending" aria-label="Pending approvals">
+        <h2>Pending approvals</h2>
+        <ul id="pending-list"></ul>
+      </section>
+
+      <section id="feed" aria-label="Live cycle feed">
+        <h2>Live cycle feed</h2>
+        <div id="cycles"></div>
+      </section>
+    </main>
+
+    <script src="app.js"></script>
+  </body>
+</html>

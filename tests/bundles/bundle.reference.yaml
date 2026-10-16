@@ -1,0 +1,257 @@
+# Loom bundle — reference-v0 (a schema-surface reference fixture)
+#
+# A neutral, obviously-synthetic reference fixture: a small library-loan
+# desk. Tracks per-patron overdue loans and open hold requests, and flags a
+# patron once when either goes stale — it does NOT nag. Two invariants, both
+# deterministically keyed and deterministically valued: no overdue loan is
+# left dangling, and no hold request is left open.
+#
+# Not yet turnable end-to-end: `merge_patrons` below declares a handler
+# (`loom_example.actions:merge_patrons`) that isn't implemented in this repo
+# yet (reference-only, out of scope); `append_note` is the one real,
+# importable handler. Use this bundle to see the schema shape, not as
+# something to run as-is.
+#
+# Validate: uv run python -m loom.config tests/bundles/bundle.reference.yaml
+
+name: library-loan-desk-v0
+schema_version: v1
+
+# --- goal (ObjectiveSpec) ---------------------------------------------------
+# INVARIANT (never terminal — a loan desk is never "done").
+#
+# Both objectives quantify over a MAP {patron_id -> scalar}; an empty map
+# (nothing observed yet) makes `.all()` vacuously true, so cold start is not a
+# failure.
+goal:
+  objectives:
+    no_overdue_loans: "m.overdue_by_patron.all(k, m.overdue_by_patron[k] == 0)"
+    no_open_holds: "m.open_holds_by_patron.all(k, m.open_holds_by_patron[k] == 0)"
+  evaluate_every: 4h
+
+# --- measures (MeasureSpec, ADR 0004) ---------------------------------------
+# Both grouped on `fields.patron_id` — the CODE-MINTED registry key, never a
+# model-proposed display name.
+#
+# Deliberately NO `window` on either: an all-time measure keeps a stale,
+# untouched patron VISIBLE with their last known value. A windowed measure
+# would drop them and read as falsely resolved.
+measures:
+  overdue_by_patron:
+    aggregation: latest
+    field: fields.overdue_loans
+    filter: "type == 'loan_record'"
+    group_by: fields.patron_id
+    # DETERMINISTIC int, parsed not judged: a checkout row whose due_ts has
+    # passed with no matching return.
+
+  open_holds_by_patron:
+    aggregation: count
+    filter: "type == 'hold_request' && fields.state == 'open'"
+    group_by: fields.patron_id
+    default: 0
+    # A resolution UPSERTs the SAME (source, id) row to state: resolved, so a
+    # plain count of open rows is the live figure. No `latest` needed.
+
+  # Deliberately UNREFERENCED — no objective/notification reads this one, to
+  # exercise the advisory `UnusedMeasureWarning` path (warn, don't reject).
+  total_loans_all_time:
+    aggregation: count
+    filter: "type == 'loan_record'"
+
+# --- behavior (BehaviorSpec) — soft steering only ---------------------------
+behavior:
+  directive: "A loan-desk companion: it notices overdue loans and open hold requests, once, and then gets out of the way."
+  principles:
+    - "Surface, don't nag: name an overdue loan once, with its book_id and due date."
+    - "Prefer the record's own words: quote the hold request's own note."
+    - "Silence is success: when nothing is overdue and nothing is open, say so in one line and stop."
+  personality: "a terse, reliable colleague — no filler"
+
+# --- adapters (AdapterConfig[]) — the input seam ----------------------------
+adapters:
+  # (1) The loan-desk transaction log. No auth, filesystem poll.
+  - name: loan-records
+    transport: singer          # a purpose-built tap subprocess, JSON over stdio
+    ingest:
+      durability: durable       # the raw .jsonl stays on disk; a raw_ref suffices
+      on_conflict: update       # a live loan gains fields between polls -> UPSERT on (source, id)
+    auth:
+      type: none
+    trigger:
+      mode: poll
+      interval: 4h
+    normalize:
+      mode: envelope
+      # The TAP owns the KEYSTONE (ADR 0001 §5): id,
+      # ts and type are never model-derived. Loom validates rather than builds
+      # here: it overwrites source/ingested_at, and rejects any `type` outside
+      # the catalog below.
+    options:
+      command: ["tap-loan-records"]   # the tap owns where the .jsonl sessions live
+    catalog:
+      loan_record:
+        patron_id: string          # CODE-MINTED registry key. The entity. Never model-written.
+        patron_name: string        # human-readable; model may PROPOSE it; never a key.
+        branch_id: string
+        book_id: string
+        checkout_ts: string
+        due_ts: string
+        renewals: int
+        overdue_loans: int         # THE MEASURE FIELD. See goal, above.
+        total_loans: int
+
+  # (2) The generic first-party ingest channel — how a hold request is RAISED
+  # *and* CLOSED. Not a special engine path: a hold is just an observation, so
+  # it arrives through an adapter like everything else.
+  #
+  # THE AGENT DOES NOT CLOSE HOLDS. Raising is a JSON file dropped in the
+  # desk's hold folder; closing is the SAME file rewritten with the state
+  # flipped, because when the desk closes its own hold they ARE the approval —
+  # there is nothing for validate->approve->execute to add. (A push receiver
+  # and a custom ingest handler are refused at load.)
+  - name: hold-desk
+    transport: native            # in-process filesystem poll
+    ingest:
+      durability: durable        # the hold file stays on disk; a raw_ref suffices
+      on_conflict: update        # the rewritten file UPSERTs the SAME row -> current state
+    auth:
+      type: none
+    trigger:
+      mode: poll
+      interval: 4h
+    normalize:
+      mode: declarative
+      identity:
+        strategy: natural_key
+        key: ["$.stem"]          # the file name IS the desk-minted hold id, never model-supplied
+      timestamp_from: "$.data.raised_at"
+      type: hold_request
+      fields:
+        patron_id: { path: "$.data.patron_id" }
+        book_title: { path: "$.data.book_title" }
+        state: { path: "$.data.state" }
+        raised_at: { path: "$.data.raised_at" }
+        origin: { path: "$.data.origin" }
+        resolved_at: { path: "$.data.resolved_at" }
+    options:
+      path: "~/.library/holds"
+      pattern: "*.json"
+      format: json
+    catalog:
+      hold_request:
+        patron_id: string
+        book_title: string
+        state: string             # open | resolved
+        raised_at: string
+        origin: string            # patron | system
+        resolved_at: string
+
+# --- memory (TieredMemory) --------------------------------------------------
+# Per-patron `entity` memory (keyed on the code-minted registry id) is refused
+# at load; the recent window is the honored stand-in.
+memory:
+  policy: tiered
+  token_budget: 8000
+
+# --- storage (StorageConfig) ------------------------------------------------
+# raw_window unset -> derived at runtime. Both goal measures are all-time (no
+# window), so there is no window floor to clear.
+storage:
+  backend: sqlite
+  location: local
+  retention:
+    max_bytes: "500MB"
+    on_full: compact
+
+# --- capabilities (Capability[]) — validate -> approve -> execute -----------
+capabilities:
+  # NB: closing a hold request is deliberately NOT here — the desk rewrites
+  # its own hold file (see the hold-desk adapter above).
+  #
+  # Identity correction. The model NEVER writes the registry — it proposes,
+  # and a merge travels the same audited path as any other action. Identity
+  # errors get fixed here, not by hand-editing a table.
+  - method: merge_patrons
+    risk: mutating
+    approval: human
+    params_schema:
+      type: object
+      properties:
+        keep_id: { type: string }
+        merge_id: { type: string }
+        rationale: { type: string }
+      required: ["keep_id", "merge_id", "rationale"]
+    handler: "loom_example.actions:merge_patrons"
+
+  - method: append_note
+    risk: mutating
+    approval: human
+    params_schema:
+      type: object
+      properties:
+        # Pattern is the validation boundary (CLAUDE.md "nothing un-validated
+        # executes"): the handler writes patron_id into a file path
+        # (loom_example/actions.py), so a bare `type: string` would let a
+        # path-traversal id (e.g. "../../whatever") through
+        # Registry.validate(). Single path component only, matching the
+        # handler's own _safe_component guard.
+        patron_id: { type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*$" }
+        note: { type: string }
+      required: ["patron_id", "note"]
+      # An invented key (e.g. a folder) is re-asked before approval, not a
+      # handler_error after it (ADR 0008 §1).
+      additionalProperties: false
+    handler: "loom_example.actions:append_note"
+    # Loom supplies the folder the notes are written to (`workspace=` keyword, ADR 0008 §1):
+    # the bundle names no path, and the model proposes none.
+    workspace: true
+
+# --- inference (InferenceConfig) --------------------------------------------
+# codex-cli as a subprocess/CLI provider (NOT OpenAI-compatible HTTP) — models
+# a deployment where data may reach only an approved CLI provider or a local
+# model. structured_output via prompt_fallback (transport-agnostic).
+inference:
+  provider: codex-cli
+  model: "gpt-5.5"
+  location: remote
+  structured_output: prompt_fallback
+
+# --- limits (Limits) — circuit breaker only ---------------------------------
+# evaluate_every: 4h -> 6 cycles/day; keep a runaway-loop breaker on call count.
+limits:
+  max_calls: 50
+  window: 1d
+
+# --- output_schema (OutputSchema) — the validated per-cycle emission --------
+output_schema:
+  fields:
+    overdue_loans:
+      type: list
+      item_type: str
+      description: "Loans overdue and never returned, as 'patron: book_id (due date)', most-overdue first."
+    open_holds:
+      type: list
+      item_type: str
+      description: "Hold requests still open, as 'patron: book_title', oldest first."
+    next_action:
+      type: str
+      description: "The single most useful next step. One. Empty string if nothing is overdue and nothing is open."
+  max_retries: 2
+
+# --- notifications (NotificationRule{}) — code disposes, never the model -----
+notifications:
+  overdue_loan:
+    when: "m.overdue_by_patron.exists(k, m.overdue_by_patron[k] > 0)"
+    severity: warning
+    message: "A loan is overdue and hasn't been returned."
+    cooldown: 24h
+  hold_open:
+    when: "m.open_holds_by_patron.exists(k, m.open_holds_by_patron[k] > 0)"
+    severity: info
+    message: "You have an open hold request."
+    cooldown: 24h
+
+# --- observability (ObservabilityConfig) -------------------------------------
+observability:
+  stats: true

@@ -1,0 +1,2 @@
+# build.sh's pinned clone + derived data (gitignored: fetched on demand).
+.build-cache/

@@ -1,0 +1,14 @@
+{
+ "about": "Frozen numeric fit; scripts/danger_calibrate.py --check verifies retained code-index rows; never refit.",
+ "commits": 111,
+ "implicated": 22,
+ "features": ["contracts_or_config", "churn", "feature", "mutation_unproven"],
+ "churn": {"window": 10, "min": 3},
+ "cells": {"0000": [25, 1], "0010": [33, 5], "0100": [3, 0], "0110": [4, 2], "1000": [6, 1], "1010": [8, 5], "1100": [5, 4], "1110": [7, 4]},
+ "noncode": [20, 0],
+ "intercept": -2.3946,
+ "weights": {"contracts_or_config": 1.4481, "churn": 0.9126, "feature": 0.7802, "mutation_unproven": 0.0},
+ "line": 0.3055,
+ "auc": 0.8109,
+ "history": false
+}

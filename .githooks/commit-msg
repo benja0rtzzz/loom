@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+"""commit-msg hook — mechanizes CLAUDE.md's "Review & commit gate": a header
+of the form `type(#N): title`, a blank line under it (git reads the first
+paragraph as the subject), a body of at most 120 words with `Why:` and `Risk:` (what a wrong
+change breaks and what covers it, never a bare `low`, `medium` or `high`), no
+`Co-Authored-By` trailer, and no reference to an ephemeral carrier (a run,
+a brief, a journal, a session — disposed by design, a reference becomes a
+dangling pointer). `Watch:`/`Tests:` lines warn, not block. A commit that
+stages docs/decisions/ states its reason in an `ADR:` line (grammar below).
+
+Composes with, does not replace, the Claude-level guard in
+.claude/settings.json that denies the `git commit` Bash invocation for
+agents outright — this hook enforces message shape at the git layer.
+
+Python, not bash: runs under the system `python3` on PATH (a git hook fires
+outside any `uv run` virtualenv), so it is deliberately stdlib-only,
+Python 3.9+. Merge commits are exempt.
+"""
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import sys
+
+_MAX_BODY_WORDS = 120
+# A word is a run of ASCII non-whitespace: the definition scripts/pr_door.py shares with
+# `LC_ALL=C wc -w`. str.split would also split on Unicode spaces, and wc on the locale's.
+_WORD = re.compile(r"[^ \t\n\r\f\v]+")
+# The line git cuts an editor session's message at (`commit -v`). Git matches the whole line: the same text
+# inside a longer line is the author's words, which git keeps and so the count does.
+_SCISSORS = "# ------------------------ >8 ------------------------"
+# The template git writes under the message of an editor session, which git strips.
+_TEMPLATE = re.compile(
+    r"^# Please enter the commit message for your changes\.[^\n]*\n# with '#' will be ignored",
+    re.MULTILINE,
+)
+_HEADER = re.compile(r"^[a-z][a-z0-9-]*\(#\d+\): .+$")
+
+# Hard-reject: these read as an ephemeral-carrier reference in essentially
+# every real occurrence in this codebase's commit prose (checked against
+# actual history before picking the pattern), OR are qualified narrowly
+# enough (a determiner, a trailing number/possessive) that a false positive
+# is unlikely. "run" and "session" get NARROW hard-reject patterns rather
+# than a bare-word match because both words carry ordinary, non-carrier
+# meaning that shows up constantly in this repo: "uv run --offline pytest",
+# "the suite runs in 8s", an adapter's `session_id` field, "session_meta".
+# A bare-word
+# reject on either would block the recommended `Tests:` line on nearly every
+# legitimate commit.
+_HARD_REJECT = [
+    (re.compile(r"\bbrief\b", re.IGNORECASE), "brief"),
+    (re.compile(r"\bjournal\b", re.IGNORECASE), "journal"),
+    (
+        re.compile(
+            r"\b(?:this|that|the|per|our|my|current|previous|next|last|prior)\s+run\b",
+            re.IGNORECASE,
+        ),
+        "run",
+    ),
+    (re.compile(r"\brun[\s-]*#?\d+\b", re.IGNORECASE), "run"),
+    (re.compile(r"\brun's\b", re.IGNORECASE), "run"),
+    (
+        re.compile(
+            r"\b(?:this|that|the|per|our|my|current|previous|next|last|prior)\s+session\b",
+            re.IGNORECASE,
+        ),
+        "session",
+    ),
+    (re.compile(r"\bsession's\b", re.IGNORECASE), "session"),
+]
+
+# Flag-only: judgment call, per the brief ("chunk is a judgment call: flag
+# it, do not hard-reject"). Bare "run" / "session" join it for the false-
+# positive reason above — surfaced for a human to judge, never blocked.
+_FLAG_ONLY = [
+    (re.compile(r"\bchunk\b", re.IGNORECASE), "chunk"),
+    (re.compile(r"\brun\b", re.IGNORECASE), "run"),
+    (re.compile(r"\bsession\b", re.IGNORECASE), "session"),
+]
+
+_CO_AUTHORED = re.compile(r"^co-authored-by:", re.IGNORECASE | re.MULTILINE)
+_WHY = re.compile(r"^Why:", re.MULTILINE)
+_RISK = re.compile(r"^Risk:", re.MULTILINE)
+# A Risk line says what a wrong change breaks and what covers it; a bare grade says neither.
+_BARE_GRADE = re.compile(r"^Risk:[ \t]*(low|medium|high)\b", re.MULTILINE | re.IGNORECASE)
+_WATCH = re.compile(r"^Watch:", re.MULTILINE)
+_TESTS = re.compile(r"^Tests:", re.MULTILINE)
+
+# ADRs change only for a stated reason (docs/decisions/README.md). A commit that
+# stages anything under docs/decisions/ carries at least one well-formed `ADR:`
+# line, and every staged numbered ADR (docs/decisions/NNNN-*.md) is named by one.
+# Grammar, one reason per line, as many lines as the reasons differ:
+#   ADR: <target>[, <target>...] <reason>
+#   <target>  NNNN §<rule number> | NNNN §verify (its Verify line only)
+#             | NNNN §* (the whole ADR: new, split or rewritten)
+#   <reason>  contradiction <path>:<line> | incident | maintainer ruling
+# e.g. `ADR: 0003 §4 contradiction src/loom/safety/gate.py:86`. The narrative
+# behind the reason lives on the issue the header names. Any line starting with
+# `ADR:` must be well-formed, staged ADR or not.
+_ADR_DIR = "docs/decisions/"
+_ADR_TARGET = r"\d{4} §(?:[1-9]\d*|verify|\*)"
+_ADR_REASON = r"(?:contradiction [^\s:]+:[1-9]\d*|incident|maintainer ruling)"
+_ADR_LINE = re.compile(
+    r"^ADR: ({t}(?:, {t})*) {r}$".format(t=_ADR_TARGET, r=_ADR_REASON)
+)
+_ADR_FILE = re.compile(r"^docs/decisions/(\d{4})-[^/]*\.md$")
+_ADR_GRAMMAR = (
+    "`ADR: NNNN §<rule|verify|*>[, NNNN §...] <contradiction <path>:<line> "
+    "| incident | maintainer ruling>`"
+)
+
+
+def _clean(raw, editor_used):
+    """The text git keeps. `git commit -F` keeps every line, `#` lines and a scissors line with
+    all that follows it included, so they count. Only what an editor session wrote below the
+    message is dropped (the template, a scissors line), since git strips it, and not when git
+    says no editor ran (it runs this hook with GIT_EDITOR=: then). Lines end at \\n only, as
+    git ends them; str.splitlines also breaks at six more separators (\\x1c \\x1d \\x1e \\x85
+    U+2028 U+2029) that `LC_ALL=C wc -w`, and so the doors, count as part of a word."""
+    if editor_used:
+        lines = raw.split("\n")
+        if _SCISSORS in lines:
+            raw = "\n".join(lines[: lines.index(_SCISSORS)]) + "\n"
+        template = _TEMPLATE.search(raw)
+        if template:
+            raw = raw[: template.start()]
+    return "\n".join(line.rstrip("\r") for line in raw.split("\n"))
+
+
+class StagedUnknown(Exception):
+    """git could not list what the commit stages; its reason is the message."""
+
+
+def _staged_paths():
+    """Paths the commit being made stages (index against HEAD; a rename counts as
+    both its old and new path). Raises StagedUnknown when git cannot say (no work
+    tree, git missing): the `ADR:` rule fails closed, never passes on an empty list.
+    Known limit: a message-only `git commit --amend` stages nothing, so the rule
+    cannot see the ADR paths the amended commit already carries."""
+    try:
+        result = subprocess.run(
+            ["git", "diff", "--cached", "--name-only", "--no-renames", "-z"],
+            capture_output=True,
+            text=True,
+        )
+    except OSError as exc:
+        raise StagedUnknown(str(exc)) from exc
+    if result.returncode != 0:
+        # First line only: outside a work tree git appends its whole usage text.
+        lines = result.stderr.strip().splitlines()
+        raise StagedUnknown(lines[0] if lines else "exit status {0}".format(result.returncode))
+    return [path for path in result.stdout.split("\0") if path]
+
+
+def _check_adr_lines(body_lines, staged):
+    """Errors for the `ADR:` rule: malformed lines, a staged docs/decisions/ path
+    with no line at all, or a staged numbered ADR that no line names."""
+    errors = []
+    named = set()
+    well_formed = 0
+    for line in body_lines:
+        if not line.startswith("ADR:"):
+            continue
+        match = _ADR_LINE.match(line.rstrip())
+        if not match:
+            errors.append(
+                "`ADR:` line {0!r} is malformed — expected {1}.".format(line, _ADR_GRAMMAR)
+            )
+            continue
+        well_formed += 1
+        named.update(target.split(" ", 1)[0] for target in match.group(1).split(", "))
+
+    staged_adr = [path for path in staged if path.startswith(_ADR_DIR)]
+    if not staged_adr:
+        return errors
+    if not well_formed:
+        if not errors:
+            errors.append(
+                "stages {0} but carries no `ADR:` line — an ADR changes only for "
+                "a stated reason: {1}.".format(", ".join(staged_adr), _ADR_GRAMMAR)
+            )
+        return errors
+    unnamed = sorted(
+        {m.group(1) for m in map(_ADR_FILE.match, staged_adr) if m} - named
+    )
+    if unnamed:
+        errors.append(
+            "stages ADR {0} but no `ADR:` line names it — name every ADR the "
+            "commit changes ({1}).".format(", ".join(unnamed), _ADR_GRAMMAR)
+        )
+    return errors
+
+
+def check(raw_message, staged=(), editor_used=True):
+    """Return (errors, warnings) for a raw commit-message file's contents;
+    `staged` is the paths the commit stages, or a StagedUnknown when git could
+    not list them, which refuses (only the `ADR:` rule reads it)."""
+    text = _clean(raw_message, editor_used).strip("\n")
+    if not text:
+        return [], []  # empty message — git's own "aborting commit" handles this
+
+    lines = text.split("\n")
+    if lines[0].startswith("Merge "):
+        return [], []  # merge commits aren't authored to this format
+
+    body_lines = lines[1:]
+    while body_lines and body_lines[0] == "":
+        body_lines.pop(0)
+    while body_lines and body_lines[-1] == "":
+        body_lines.pop()
+    body_text = "\n".join(body_lines)
+
+    errors = []
+    warnings = []
+
+    if not _HEADER.match(lines[0]):
+        errors.append(
+            "header {0!r} doesn't match `type(#N): title` — e.g. "
+            "`fix(#42): tighten a check` (lowercase type, issue number in "
+            "parens, free-text title).".format(lines[0])
+        )
+    # Whitespace-only counts as blank: git's default cleanup strips it.
+    if len(lines) > 1 and lines[1].strip():
+        errors.append(
+            "line 2 must be blank — git treats the first paragraph as the "
+            "subject, so a body directly under the header folds into it "
+            "(`git log --oneline` shows them as one line)."
+        )
+    body_words = len(_WORD.findall(body_text))
+    if body_words > _MAX_BODY_WORDS:
+        errors.append(
+            "body is {0} words, over the {1}-word cap (CLAUDE.md commit "
+            "gate) — trim to what the diff can't say for itself; the rest "
+            "goes in the goal issue's body.".format(body_words, _MAX_BODY_WORDS)
+        )
+    if not _WHY.search(body_text):
+        errors.append("missing a `Why:` line (CLAUDE.md commit gate requires it).")
+    if not _RISK.search(body_text):
+        errors.append(
+            "missing a `Risk:` line (CLAUDE.md commit gate requires it: what a wrong change breaks and what covers it)."
+        )
+    grade = _BARE_GRADE.search(body_text)
+    if grade:
+        errors.append(
+            "the `Risk:` line opens with {0!r}: say what a wrong change breaks and what covers it, "
+            "not a grade.".format(grade.group(1))
+        )
+    if _CO_AUTHORED.search(text):
+        errors.append("`Co-Authored-By:` trailer is never allowed on Loom commits.")
+    if isinstance(staged, StagedUnknown):
+        errors.append(
+            "cannot list the paths this commit stages (git: {0}), so the `ADR:` "
+            "rule cannot be checked; refusing rather than passing it unchecked. "
+            "Run the hook from inside the repository's work tree.".format(staged)
+        )
+        staged = ()
+    errors.extend(_check_adr_lines(body_lines, staged))
+
+    hard_hits = []
+    for pattern, label in _HARD_REJECT:
+        if pattern.search(body_text) and label not in hard_hits:
+            hard_hits.append(label)
+    if hard_hits:
+        errors.append(
+            "references an ephemeral carrier ({0}) — runs/briefs/journals/"
+            "sessions are disposed by design, so a commit pointing at one is "
+            "a dangling pointer the moment it's written.".format(
+                ", ".join(repr(h) for h in hard_hits)
+            )
+        )
+
+    for pattern, label in _FLAG_ONLY:
+        if pattern.search(body_text):
+            warnings.append(
+                "mentions {0!r} — fine in the ordinary/domain sense (e.g. `uv "
+                "run`, a session record); not fine if it points at a disposable "
+                "dev-process carrier. Judgment call, not blocked.".format(label)
+            )
+
+    if _WATCH.search(body_text) or _TESTS.search(body_text):
+        warnings.append(
+            "`Watch:`/`Tests:` narrative now lives on the issue tracker, not "
+            "the commit body — trim it and point at the issue (`#<digits>`) "
+            "instead."
+        )
+
+    return errors, warnings
+
+
+def main(argv):
+    if len(argv) < 2:
+        print("commit-msg: no message file given", file=sys.stderr)
+        return 1
+    with open(argv[1], "r", encoding="utf-8") as f:
+        raw = f.read()
+
+    try:
+        staged = _staged_paths()
+    except StagedUnknown as unknown:
+        staged = unknown
+    errors, warnings = check(raw, staged, os.environ.get("GIT_EDITOR") != ":")
+
+    for warning in warnings:
+        print("commit-msg: warning: " + warning, file=sys.stderr)
+
+    if errors:
+        print("commit-msg: refusing this commit message:", file=sys.stderr)
+        for error in errors:
+            print("  - " + error, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

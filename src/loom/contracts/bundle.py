@@ -1,0 +1,1983 @@
+"""Bundle — the configuration seam.
+
+A bundle turns the same engine into a domain-specialized agent. No domain logic
+lives in code; it lives here. The config module loads and validates bundles with
+schema + versioning so upgrades don't silently break existing ones.
+
+See DESIGN.md §11.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import ipaddress
+import json
+import re
+import warnings
+from datetime import timedelta
+from enum import Enum
+from typing import Annotated, Any, Literal, Protocol, runtime_checkable
+from urllib.parse import urlsplit
+
+import httpx
+import jsonschema
+from pydantic import (
+    BaseModel,
+    ByteSize,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
+
+from ..audit.ledger import (
+    GEN_AI_REQUEST_MODEL,
+    GEN_AI_RESPONSE_MODEL,
+    GEN_AI_USAGE_INPUT_TOKENS,
+    GEN_AI_USAGE_OUTPUT_TOKENS,
+    CheckpointStage,
+    LedgerOutcome,
+)
+from . import process_probe
+from .action import ApprovalMode, Principal, RiskTier
+from .adapter import AdapterConfig, _zone_problem
+from .cel import compile_cel, measure_refs
+from .duration import Duration, parse_duration
+
+# Measure names are accessed as `m.<name>` in CEL, so they must be bare identifiers.
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _dupes(items: list[str]) -> list[str]:
+    """Sorted, de-duplicated list of values that occur more than once in ``items``."""
+    seen: set[str] = set()
+    dup: set[str] = set()
+    for x in items:
+        (dup if x in seen else seen).add(x)
+    return sorted(dup)
+
+
+class UnusedMeasureWarning(UserWarning):
+    """A measure is declared but never referenced by an objective or condition. Advisory
+    only — the measure is still computed (it may be there for monitoring/display); we
+    surface it and let the user decide, not reject it."""
+
+
+class Locality(str, Enum):
+    """Where a resource runs/lives. `local` is an *enforced* guardrail (refuse
+    remote) — shared vocabulary across inference and storage.
+    """
+
+    local = "local"
+    remote = "remote"
+
+
+@runtime_checkable
+class HostTransport(Protocol):
+    """Structural self-declaration a host-supplied inference transport
+    carries to name itself to `run_cycle` (ADR 0012 §4 "declare what the host
+    supplies"). No base class needed -- `inference/transport.py`'s
+    `ChatTransport` is out of this contract's reach, so a host's own
+    subclass merely sets `locality`; `isinstance(obj, HostTransport)`
+    checks for it structurally. Reuses `Locality` rather than a new type,
+    so it compares directly against `InferenceConfig.location`.
+    """
+
+    locality: Locality
+
+
+class Objective(BaseModel):
+    """One named goal condition. Two intents share the same CEL shape but differ in
+    *lifecycle* — a distinction only the author knows, so it is declared, never inferred:
+
+    - **invariant** (default) — a state to *maintain* (``spend <= 2000``). Never
+      terminates; drives the agent perpetually; never suggested for pruning.
+    - **terminal** (``terminal=True``) — an achievement to *reach once* (``debt <= 0``).
+      Once stably met it resolves to ``met`` and is retired from the active reasoning
+      context (kept in config + still reported) so a done goal cannot confuse the model.
+
+    ``deadline`` (terminal only) is a horizon *relative to activation*; the engine pins a
+    stable absolute UTC deadline the first time it sees the objective (keyed by
+    ``condition``) so an unrelated re-revision cannot reset the clock. Past the deadline
+    unmet, the objective resolves to ``expired`` (a reported failure, not a silent retire).
+    ``deadline`` is a :class:`~loom.contracts.duration.Duration` on the wire — a relative
+    horizon, not a calendar-exact date (see that module's docstring for why a duration is
+    anchor-free); the engine is what turns it into the absolute UTC datetime above.
+    See DESIGN.md §5.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    condition: str = Field(
+        description="CEL over {m, state, now}; the single source of truth for any threshold."
+    )
+    terminal: bool = Field(
+        default=False,
+        description="Reach-once achievement (retire on met) vs invariant maintain (default). "
+        "`true` is refused at load until the lifecycle ships.",
+    )
+    deadline: Duration | None = Field(
+        default=None,
+        description="Terminal-only expiry horizon relative to activation; resolved to an "
+        "absolute UTC deadline once by the engine. Past it unmet -> `expired`. "
+        "Refused at load with its terminal objective.",
+    )
+
+    @model_validator(mode="after")
+    def _deadline_requires_terminal(self) -> Objective:
+        if self.deadline is not None and not self.terminal:
+            raise ValueError(
+                "deadline is only meaningful for a terminal objective; set terminal: true "
+                "(an invariant goal is maintained forever, it has no expiry)"
+            )
+        return self
+
+
+class ObjectiveSpec(BaseModel):
+    """The declared goal: named, deterministic conditions the agent reasons toward.
+    Pairs with a runtime ``ObjectiveStatus`` (evaluated each cycle, pinned into context
+    exempt from the memory budget, exposed on the agent API) — *spec* is what a human
+    declares, *status* is what the engine computes.
+
+    Each value is either a bare **CEL string** (shorthand for an *invariant* objective —
+    the common case, zero extra ceremony) or a full :class:`Objective` (``condition`` +
+    ``terminal`` + ``deadline``). CEL is over measures (``m``), ``state`` and ``now`` —
+    the same evaluator as ``Capability.condition`` (ADR 0003). The label keys it for
+    logs/rendering and is named after its measure when 1:1. The threshold lives *only* in
+    the CEL, never duplicated in prose, so it cannot drift. Qualitative intent is not a
+    goal; it lives in ``BehaviorSpec.principles``.
+
+    Lifecycle: an agent parks in a terminal ``served`` state only when nothing ``active``
+    remains — i.e. every objective is terminal-and-resolved (``met``/``expired``). Any
+    invariant objective keeps it running. See DESIGN.md §5.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    objectives: dict[str, str | Objective] = Field(
+        min_length=1,
+        description="label -> CEL string (invariant shorthand) OR an Objective "
+        "{condition, terminal, deadline}. The condition is the single source of truth.",
+    )
+    evaluate_every: Duration = Field(
+        default="1d",
+        description="Cadence hint for the external scheduler (Loom never schedules itself, "
+        "DESIGN.md §5): `python -m loom.config --launchd` renders it as the heartbeat "
+        "plist's StartInterval.",
+    )
+
+    def resolved(self) -> dict[str, Objective]:
+        """Normalize the shorthand: a bare CEL string is an invariant Objective. The
+        canonical view for the engine and the load-time reference check; the raw field
+        keeps the author's shorthand for round-trip fidelity."""
+        return {
+            label: v if isinstance(v, Objective) else Objective(condition=v)
+            for label, v in self.objectives.items()
+        }
+
+
+class Aggregation(str, Enum):
+    """How rows in the window collapse to the scalar bound at ``m.<name>``.
+
+    Two classes, distinguished by whether row *order* matters:
+
+    - **Order-independent reductions** (``count``/``sum``/``avg``/``min``/``max``/
+      ``ratio``) — fold a multiset of values; which row contributed the value is
+      irrelevant. ``min``/``max`` are the extreme of ``field``'s own *values*.
+    - **Order-dependent selections** (``latest``/``earliest``) — pick the *row* with
+      the max/min **observation timestamp** (the envelope's canonical ``ts``) and
+      return that row's ``field``. Not the same as ``max``/``min``: those compare
+      ``field``'s values, this compares *when the row arrived*. The order key is
+      fixed (always the envelope ts, never a config knob); ties break by insertion
+      order (rowid). With ``group_by`` this is last-value-per-group — "current
+      state per entity" — the shape that motivates having it at all.
+    """
+
+    count = "count"
+    sum = "sum"
+    avg = "avg"
+    min = "min"
+    max = "max"
+    ratio = "ratio"  # count(filter) / count(of); the "success rate" shape
+    latest = "latest"  # field of the row with max envelope ts; order-dependent
+    earliest = "earliest"  # field of the row with min envelope ts; order-dependent
+
+
+_AGG_NEEDS_FIELD = {
+    Aggregation.sum,
+    Aggregation.avg,
+    Aggregation.min,
+    Aggregation.max,
+    Aggregation.latest,
+    Aggregation.earliest,
+}
+
+
+class Period(str, Enum):
+    """A calendar-aligned measure window (ADR 0004): the *current* day, ISO week or
+    month, from its start in the bundle's `timezone` up to now. Not a rolling
+    horizon -- `window: 1d` is the last 24 hours, `period: day` is since local
+    midnight -- so the two never share a spelling. Closed on purpose (ADR 0007):
+    a fiscal calendar or a week-start setting waits for a consumer to define it."""
+
+    day = "day"  # local midnight
+    week = "week"  # Monday 00:00 (ISO 8601)
+    month = "month"  # the 1st at 00:00
+
+
+# The longest a calendar period can reach back from `now`, as a retention floor: its
+# widest wall-clock length plus a day of slack for a clock change inside it (a DST
+# shift lengthens a period by up to its size; no change the tz database records since
+# 1970 is as large as a day). Over-keeping a day of raw rows costs nothing; rolling up
+# one a live period measure still reads would silently under-count it (ADR 0004).
+_PERIOD_LENGTH = {
+    Period.day: timedelta(days=1),
+    Period.week: timedelta(days=7),
+    Period.month: timedelta(days=31),
+}
+_PERIOD_SLACK = timedelta(days=1)
+
+# MeasureSpec.max_groups default, reused by its own field and the "set without group_by"
+# guard below (compare-to-default rather than fields_set, so a dump/reload round-trip —
+# which always re-serializes every field explicitly — doesn't itself trip the guard).
+_MAX_GROUPS_DEFAULT = 1000
+
+
+class MeasureSpec(BaseModel):
+    """A named aggregate over the agent's **observation log**, recomputed each cycle and
+    bound into the CEL namespace ``m.<name>`` that objectives and capability conditions
+    read. Always scoped to this agent's own namespace (Loom is a tenant); the adapter
+    that produced a row is a filterable ``source`` column, so a multi-adapter agent
+    narrows with ``filter: "source == '...'"``.
+
+    The human declares the counting rule; the engine runs it as SQL — an optional
+    ``window`` (a rolling horizon) or ``period`` (the current calendar day/week/month in
+    the bundle's ``timezone``) bounds the scan (omit both for an all-time aggregate over
+    the whole log) and ``filter`` pushes down (``json_extract`` over the envelope's ``fields``).
+    SQL aggregates the set; CEL then reasons over the resulting scalar.
+    Measures are flat: a ``filter`` may not reference ``m.*`` (no composition — combine
+    measures in the objective CEL instead).
+
+    ``aggregation`` splits into order-independent reductions (fold a multiset; see
+    :class:`Aggregation`) and order-dependent selections (``latest``/``earliest`` — pick
+    the row by envelope ts and return its ``field``). Both classes compose the same way
+    with ``window``/``offset``/``group_by``/``default`` — no aggregation-specific
+    exception beyond needing ``field``. The runtime (measures engine, Chunk 3) computes
+    ``latest``/``earliest`` with a window function ordered by the envelope's canonical
+    ``ts`` column; that ordering is not expressible here because it isn't configurable.
+
+    (Measures read only the observation log — the world the agent senses. Operational
+    records live elsewhere: cost/rate caps in ``Limits``, the SFT/training dataset in the audit
+    subsystem — not in goal-defining measures.)
+
+    Adding a measure is a *query* over already-retained sufficient statistics, not a
+    migration (CLAUDE.md "persist sufficient statistics"). See DESIGN.md §8.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    aggregation: Aggregation
+    field: str | None = Field(
+        default=None,
+        description="Column or 'fields.<path>' to aggregate/select; required for "
+        "sum/avg/min/max/latest/earliest, unused for count/ratio.",
+    )
+    filter: str | None = Field(
+        default=None,
+        description="Optional CEL over one observation row (envelope columns + fields.*). "
+        "For `ratio` this is the numerator predicate.",
+    )
+    of: str | None = Field(
+        default=None,
+        description="`ratio` only: denominator CEL predicate; defaults to all rows in the window.",
+    )
+    window: Duration | None = Field(
+        default=None,
+        description="Lookback over which the aggregate is computed — a property of the "
+        "measure, not the objective. Omit (null) for an all-time aggregate over the "
+        "agent's entire log (no time bound).",
+    )
+    period: Period | None = Field(
+        default=None,
+        description="Calendar-aligned window: the current `day`, ISO `week` (Monday start) or "
+        "`month`, from its start in the bundle's `timezone` up to now (e.g. `day` = since "
+        "local midnight; a rolling `1d` window is the last 24 hours). Exclusive with "
+        "'window'; needs a top-level `timezone`; 'offset' is not valid with it.",
+    )
+    offset: Duration | None = Field(
+        default=None,
+        description="Shift the window back by this much before aggregating, so m.<name> "
+        "binds a *prior* period's value (an objective then compares current vs prior — "
+        "trend). Requires 'window'; shifting an all-time aggregate back is meaningless.",
+    )
+    group_by: str | list[str] | None = Field(
+        default=None,
+        description="Column(s)/'fields.<path>' to bucket the aggregate by. When set, "
+        "m.<name> binds to a MAP {group_key -> scalar} instead of a bare scalar; "
+        "objectives/conditions quantify over it with a CEL macro "
+        "(`m.x.all(k, m.x[k] <= 0.9)` / `.exists(...)`) — the key lets a notification "
+        "or action name the offending group. Paired with 'latest'/'earliest' this is "
+        "last-value-per-group — current state per tracked entity.",
+    )
+    max_groups: int = Field(
+        default=_MAX_GROUPS_DEFAULT,
+        gt=0,
+        description="Cardinality cap on distinct group_by keys per window. Only "
+        "meaningful with 'group_by'.",
+    )
+    default: float | None = Field(
+        default=None,
+        description="Value when the window is empty / denominator is 0. Unset -> the measure "
+        "is `no_data`, and an objective referencing it reports `no_data`, never `failed`.",
+    )
+
+    @model_validator(mode="after")
+    def _check(self) -> MeasureSpec:
+        if self.aggregation in _AGG_NEEDS_FIELD and not self.field:
+            raise ValueError(f"aggregation '{self.aggregation.value}' requires 'field'")
+        if self.aggregation not in _AGG_NEEDS_FIELD and self.field is not None:
+            raise ValueError(
+                f"'field' is not valid for aggregation '{self.aggregation.value}' "
+                "(count/ratio have no field to aggregate)"
+            )
+        if self.aggregation is Aggregation.ratio and not self.filter:
+            raise ValueError("aggregation 'ratio' requires 'filter' (the numerator predicate)")
+        if self.of is not None and self.aggregation is not Aggregation.ratio:
+            raise ValueError("'of' (denominator) is only valid for aggregation 'ratio'")
+        if self.period is not None and self.window is not None:
+            raise ValueError(
+                "'period' and 'window' are mutually exclusive: window is a rolling horizon "
+                "back from now (1d = the last 24 hours), period is the current calendar "
+                "day/week/month (day = since local midnight) -- pick one"
+            )
+        if self.period is not None and self.offset is not None:
+            # A refused combination, not a contradiction: "the previous month" is a real
+            # want that v1 does not build, so say so rather than let the shape guess.
+            raise ValueError(
+                "'offset' is not valid with 'period' yet: comparing against the previous "
+                "day/week/month is not built (a rolling 'window' with an 'offset' shifts "
+                "back by a fixed length instead) -- remove offset"
+            )
+        if self.offset is not None and self.window is None:
+            raise ValueError(
+                "'offset' requires 'window' (shifting an all-time/unbounded aggregate "
+                "back is meaningless)"
+            )
+        if self.group_by is None and self.max_groups != _MAX_GROUPS_DEFAULT:
+            raise ValueError("'max_groups' is only valid with 'group_by' (nothing to cap without groups)")
+        # Syntax-check predicates and forbid composition: a row filter may not read m.*.
+        for label, expr in (("filter", self.filter), ("of", self.of)):
+            if expr is not None and measure_refs(expr):
+                raise ValueError(
+                    f"measure '{label}' must not reference m.* (measures don't compose; "
+                    "combine them in the objective/condition CEL instead)"
+                )
+        return self
+
+    def reach(self) -> timedelta | None:
+        """The farthest back from `now` this measure can read, or None for an all-time
+        aggregate -- the ONE place that says which measures are bounded (the engine's
+        rollup merge, `describe_rollup`) and how far (the `raw_window` floor, the
+        store's derived retention). A rolling window reaches `window + offset`; a
+        calendar period reaches at most its own length plus a day of slack (ADR 0004)."""
+        if self.period is not None:
+            return _PERIOD_LENGTH[self.period] + _PERIOD_SLACK
+        if self.window is None:
+            return None
+        return parse_duration(self.window) + (
+            parse_duration(self.offset) if self.offset else timedelta(0)
+        )
+
+
+class BehaviorSpec(BaseModel):
+    """How the agent carries itself — *soft steering only*.
+
+    Hard rules are NOT prose: they live in `capabilities` (risk / approval /
+    params_schema / condition). The length caps here are a deliberate forcing
+    function against dumping unenforceable rules into prose, which also wrecks a
+    small on-device model's context budget. See DESIGN.md §11.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    directive: Annotated[str, StringConstraints(max_length=300)] = Field(
+        description="One-line 'who you are / what you do'. Capped on purpose."
+    )
+    principles: list[Annotated[str, StringConstraints(max_length=240)]] = Field(
+        default_factory=list,
+        max_length=25,
+        description="Bounded soft values/heuristics the agent holds (not hard rules). "
+        "Imperative task steps are the engine's job and live in the core prompt, not here.",
+    )
+    personality: Annotated[str, StringConstraints(max_length=480)] | None = Field(
+        default=None, description="Optional tone / voice."
+    )
+
+
+class StructuredOutputMode(str, Enum):
+    """How structured output is generated, mapped per provider. Validation is
+    mandatory regardless of method — this only reduces retries. See DESIGN.md §5.
+    """
+
+    grammar = "grammar"  # local: constrained decoding (XGrammar/GBNF)
+    native = "native"  # cloud: provider structured-output / tool-calling
+    prompt_fallback = "prompt_fallback"  # universal: prompt -> parse -> validate -> retry
+
+
+# Providers that keep inference on this machine — the only ones `location: local`
+# admits. An allowlist, not a remote denylist: an unknown provider must not pass as
+# local (a denylist let `claude-cli`/`codex-cli` egress silently). A
+# self-hosted server declares `provider: local` + its `endpoint`.
+_KNOWN_LOCAL_PROVIDERS = frozenset({"local", "mlx"})
+
+# Providers with no server to reach: `build_transport` (`inference/transport.py`,
+# its `*_PROVIDER` constants) builds them from `model` alone, so an `endpoint` would
+# validate and be dropped. The inference layer imports this contract, not the
+# reverse; `tests/test_refusals.py` pins this set to those constants. `host` is a
+# serverless provider too but is checked on its own in `_locality` below -- it has
+# no counterpart constant in `inference/transport.py` (a host bundle never reaches
+# `build_transport`, ADR 0012), so folding it in here would break that pin.
+_SERVERLESS_PROVIDERS = frozenset({"codex-cli", "claude-cli", "mlx"})
+
+# Providers whose transport is a CLI subprocess (`inference/codex.py`,
+# `inference/claude.py`) -- distinct from `_SERVERLESS_PROVIDERS` (`mlx` is
+# serverless but in-process, no subprocess). Gates the process-start probe below.
+_PROCESS_PROVIDERS = frozenset({"codex-cli", "claude-cli"})
+
+# `inference.provider` value declaring that the host embedding Loom supplies the
+# model and transport itself (ADR 0012 §4 "declare what the host supplies"); not a
+# closed enum like the others above since `provider` itself never was one.
+HOST_PROVIDER = "host"
+
+# `Bundle.timezone` value declaring that the host supplies the zone every cycle
+# (`run_cycle(timezone=...)`) -- the third "declare what the host supplies" (ADR 0012).
+# Never a collision with an IANA name, so one string field holds both spellings.
+HOST_TIMEZONE = "host"
+
+
+class InferenceConfig(BaseModel):
+    """Provider abstraction over an OpenAI-compatible interface."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str = Field(
+        description="'local', 'anthropic', 'openai', 'host' (the host embedding "
+        "Loom supplies the model and transport, ADR 0012), ..."
+    )
+    model: str | None = Field(
+        default=None,
+        description="Required for every provider except 'host', where the host "
+        "supplies the model; when given there anyway, it is only a ledger label "
+        "(the request-model name `run_cycle` records), never resolved locally.",
+    )
+    endpoint: str | None = Field(
+        default=None,
+        description="OpenAI-compatible base URL. With provider 'local' its host must be "
+        "loopback (localhost, 127.0.0.0/8, ::1). Refused for providers with no server "
+        "('codex-cli', 'claude-cli', 'mlx', 'host').",
+    )
+    location: Locality = Field(
+        default=Locality.remote,
+        description="Enforced guardrail; 'local' admits only known-local providers "
+        "('local', 'mlx'). Under 'host' the host's own transport states this instead "
+        "(`HostTransport.locality`) -- a disagreement is refused before any cycle, "
+        "never trusted blind (ADR 0012).",
+    )
+    structured_output: StructuredOutputMode = Field(
+        default=StructuredOutputMode.prompt_fallback,
+        description="Generation method; mapped per provider. Only `prompt_fallback` "
+        "has a runtime reader; the others are refused at load.",
+    )
+
+    @model_validator(mode="after")
+    def _locality(self) -> InferenceConfig:
+        if self.provider == HOST_PROVIDER:
+            # The host states its own locality (ADR 0012); unlike every other
+            # provider it is not pinned to one here -- `run_cycle` refuses a
+            # disagreement against the actual host transport's own `locality`
+            # before any cycle runs (this model never sees that live object).
+            if self.endpoint is not None:
+                raise ValueError(
+                    f"inference.endpoint {self.endpoint!r} is not read by provider "
+                    "'host' -- the host supplies its own transport, with no server "
+                    "for Loom to reach -- remove endpoint"
+                )
+            return self
+        if self.location is Locality.local and self.provider not in _KNOWN_LOCAL_PROVIDERS:
+            raise ValueError(
+                f"provider '{self.provider}' is not a known-local provider "
+                f"({', '.join(sorted(_KNOWN_LOCAL_PROVIDERS))}); location must be 'remote'"
+            )
+        # Both known-local providers are local by construction: mlx runs in-process.
+        if self.location is Locality.remote and self.provider in _KNOWN_LOCAL_PROVIDERS:
+            raise ValueError(
+                f"provider '{self.provider}' cannot be paired with location 'remote'"
+            )
+        # `local` is a data-egress guarantee: a LAN host is another machine.
+        if self.provider == "local" and self.endpoint is not None and not _is_loopback(
+            self.endpoint
+        ):
+            raise ValueError(
+                f"endpoint {self.endpoint!r} is not a loopback host (localhost, "
+                "127.0.0.0/8, ::1); location 'local' requires one — declare "
+                "location 'remote' with a remote provider instead"
+            )
+        if self.provider in _SERVERLESS_PROVIDERS and self.endpoint is not None:
+            raise ValueError(
+                f"inference.endpoint {self.endpoint!r} is not read by provider "
+                f"'{self.provider}' -- it runs as a subprocess or in-process, with no "
+                "server to reach -- remove endpoint"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _model_required_unless_host(self) -> InferenceConfig:
+        if self.provider != HOST_PROVIDER and not self.model:
+            raise ValueError(
+                "inference.model is required unless provider is 'host' (the host "
+                "supplies the model there)"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _cli_provider_needs_processes(self) -> InferenceConfig:
+        # A CLI-subprocess provider validates and then crashes on this Python's
+        # first real call (iOS, PEP 730) unless refused here instead
+        # (process_probe.py explains the probe).
+        if self.provider in _PROCESS_PROVIDERS and not process_probe.can_start_processes():
+            raise ValueError(
+                f"provider {self.provider!r} launches a CLI subprocess, but this "
+                "Python can't start one -- refused at load instead of crashing on "
+                "first use; choose a provider that doesn't need a subprocess"
+            )
+        return self
+
+
+def _is_loopback(endpoint: str) -> bool:
+    """True iff the endpoint URL's host is localhost, 127.0.0.0/8, or ::1. An
+    unparseable or hostless URL is not loopback (fail closed)."""
+    try:
+        host = urlsplit(endpoint).hostname
+    except ValueError:
+        return False
+    if host is None:
+        return False
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+# Memory policy = a *discriminated union* keyed on `policy`, not a free string + loose
+# `options` dict. Each policy is its own model carrying ONLY the fields valid for it, so
+# an invalid option (e.g. a search knob on a no-search policy) is unrepresentable, not a
+# runtime check. The closed vocabulary is enforced by the discriminator (tier-a of the
+# dry-spawn typo guard). See DESIGN.md §7.
+class _MemoryBase(BaseModel):
+    """Shared across every policy: the read/context-assembly budget. Bounds the tokens
+    the assembled context may occupy each cycle — policy-independent, the user's read
+    lever. Distinct from the storage byte cap (disk vs. context)."""
+
+    # No `options` escape hatch: every knob is a declared field, so an unknown key is a
+    # typo, not config — reject it (tier-a of the dry-spawn typo guard) rather than
+    # silently drop it.
+    model_config = ConfigDict(extra="forbid")
+
+    token_budget: int = Field(
+        default=8000,
+        description="Max tokens the per-cycle assembled context may occupy. Local-first "
+        "conservative default, deliberately not model-maxed.",
+    )
+
+
+class TieredMemory(_MemoryBase):
+    """Default. Layered fidelity: hot (recent observations, full) -> cold (aggregates).
+
+    Hot is the last `hot` observations verbatim; cold is the rolled-up statistics of
+    compacted history (all-time measures), filling what hot left of `token_budget`.
+    No warm (summarized) tier: summarization is `summary_buffer`'s. Cold embeddings
+    (`embed_cold`) are refused at load."""
+
+    policy: Literal["tiered"] = "tiered"
+    hot: int = Field(default=20, description="Most-recent observations kept at full fidelity.")
+    embed_cold: bool = Field(
+        default=False,
+        description="Embed the cold tier for semantic recall (needs a vector-capable backend). "
+        "`true` is refused at load.",
+    )
+
+
+class RollingWindowMemory(_MemoryBase):
+    """Last N observations verbatim, time-ordered. No summarization, no search."""
+
+    policy: Literal["rolling_window"]
+    window: int = Field(default=50, description="How many recent observations to keep.")
+
+
+class SummaryBufferMemory(_MemoryBase):
+    """Summary + recent verbatim — refused at load.
+
+    A rolling summary of everything older, plus the last N verbatim."""
+
+    policy: Literal["summary_buffer"]
+    recent: int = Field(default=20, description="Verbatim recent kept alongside the summary.")
+
+
+class RetrievalMemory(_MemoryBase):
+    """Semantic recall — refused at load.
+
+    Semantic recall over the whole observation log — the only policy that runs a
+    query, so the only one with search knobs. Always uses vectors (needs a
+    vector-capable backend). Recency decay matters because the log is temporal."""
+
+    policy: Literal["retrieval"]
+    top_k: int = Field(default=12, description="Final matches assembled into context.")
+    fetch_k: int = Field(default=40, description="Candidate pool retrieved before threshold/decay.")
+    score_threshold: float | None = Field(
+        default=None, ge=0.0, le=1.0, description="Drop candidates below this cosine similarity."
+    )
+    recency_half_life: Duration | None = Field(
+        default=None,
+        description="Exponential time-decay half-life on scores; None = pure similarity. "
+        "The log is temporal, so stale-but-similar rows should sink.",
+    )
+    hybrid: bool = Field(
+        default=False,
+        description="Fuse vector similarity with FTS5/BM25 keyword ranking (RRF).",
+    )
+
+
+class EntityMemory(_MemoryBase):
+    """Per-entity running state — refused at load.
+
+    Running state per tracked entity (episodic). Context = current state of the
+    entities the cycle touches."""
+
+    policy: Literal["entity"]
+    entity_key: str = Field(
+        description="Field/expression identifying the entity to key state by (a reference "
+        "into the envelope; resolved at dry-spawn)."
+    )
+    max_entities: int = Field(default=1000, description="Cap on distinct tracked entities.")
+
+
+MemoryPolicyConfig = Annotated[
+    TieredMemory | RollingWindowMemory | SummaryBufferMemory | RetrievalMemory | EntityMemory,
+    Field(discriminator="policy"),
+]
+
+
+def _memory_uses_vectors(mem: MemoryPolicyConfig) -> bool:
+    """Which policies need a vector index: retrieval always, tiered when its cold tier is
+    embedded. Retargets the old cross-cutting `rag` bool onto the typed union."""
+    return isinstance(mem, RetrievalMemory) or (
+        isinstance(mem, TieredMemory) and mem.embed_cold
+    )
+
+
+class StorageBackend(str, Enum):
+    """Engine. Postgres (next) also covers Supabase + AWS RDS/Aurora — those are
+    deployment flavors of Postgres, not separate backends. See DESIGN.md §7.
+    """
+
+    sqlite = "sqlite"
+    # postgres = "postgres"  # next; pairs with pgvector for rag.
+
+
+# Backends that ship a vector index (required when memory.rag is on).
+_VECTOR_CAPABLE = {StorageBackend.sqlite}  # sqlite-vec
+
+
+class OnFull(str, Enum):
+    """What the storage circuit breaker does when the store reaches `max_bytes`.
+
+    Checked before each observation write. Only observations compact (roll up to
+    sufficient statistics); the append-only audit log is archived to a cold file,
+    never deleted (ADR 0013 §9). `grow`, and a `compact` that ends still over the cap,
+    then stay quiet until the store grows another 10% of `max_bytes`; `block` refuses
+    every write while over. See DESIGN.md §7."""
+
+    compact = "compact"  # roll observations past raw_window (zero when it is neither set nor
+    #   derivable) up to sufficient statistics; if still over, move settled audit rows
+    #   (terminal proposals older than limits.window) to a gzip'd JSONL cold file beside
+    #   the store + warn to export it; if still over, warn.
+    block = "block"  # halt writes (raises StorageFull); no alert yet
+    grow = "grow"  # ignore the cap, keep writing, warn once per 10% of cap growth
+
+
+class RetentionSpec(BaseModel):
+    """How the tenant's footprint stays bounded — a fixed-size, downsample-old-data
+    model (the RRDtool / TSDB tiered-retention pattern). Old full-resolution
+    observations roll up into aggregates (the *sufficient statistics* a measure needs),
+    so a standing/invariant goal runs indefinitely under a fixed cap. Distinct from
+    `memory.token_budget` (context tokens, not disk bytes). See DESIGN.md §7.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_bytes: ByteSize = Field(
+        default=ByteSize(500_000_000),  # "500MB" — human forms accepted on input
+        description="Tenant-wide disk circuit breaker. Accepts human sizes ('500MB').",
+    )
+    raw_window: Duration | None = Field(
+        default=None,
+        description="Keep full-resolution observations this long; beyond it they roll up "
+        "to sufficient statistics (kept, bounded). None = derive from the longest "
+        "`MeasureSpec.reach()` (a rolling window plus its offset, or a calendar period's "
+        "length plus a day), so data a live measure still needs never rolls up; with no "
+        "bounded measure, rows roll up only when an over-cap `compact` trips.",
+    )
+    on_full: OnFull = OnFull.compact
+
+
+class StorageConfig(BaseModel):
+    """Pluggable persistence. Loom is a *tenant* (see CLAUDE.md conventions): it
+    confines all DDL/DML to its own namespace and never touches objects it did not
+    create. Storage owns its own version/migrations, separate from schema_version.
+    Context: DESIGN.md §7.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    backend: StorageBackend = StorageBackend.sqlite
+    location: Locality = Field(
+        default=Locality.local, description="Enforced guardrail; 'local' refuses remote."
+    )
+    secret_ref: str | None = Field(
+        default=None,
+        description="Vault pointer for remote creds; never inline. Refused at load.",
+    )
+    retention: RetentionSpec = Field(default_factory=RetentionSpec)
+    options: dict = Field(
+        default_factory=dict,
+        description="Engine-specific settings. Only `path` is read; other keys are "
+        "refused at load.",
+    )
+
+    @model_validator(mode="after")
+    def _consistency(self) -> StorageConfig:
+        if self.backend is StorageBackend.sqlite and self.location is Locality.remote:
+            raise ValueError("sqlite is a local backend; location must be 'local'")
+        return self
+
+
+class AuditPayloads(str, Enum):
+    """How much of each audit-ledger row's LLM payload is kept (ADR 0013 §7 names the
+    row shape this narrows). The `gen_ai.*` telemetry columns and checkpoint trail
+    are unaffected either way -- only `model_output`/`context_ref` are gated. Each
+    member is a curated middle, never "keep nothing": `lean` still keeps metadata +
+    `gen_ai.*`, and `custom` still requires at least one column via `keep`."""
+
+    full = "full"  # model_output/context_ref kept -- the SFT corpus / Owner-Profile feedstock
+    lean = "lean"  # metadata + gen_ai.* columns only -- no stored model text
+    custom = "custom"  # attribute selection over AuditColumn, named in AuditConfig.keep
+
+
+class AuditColumn(str, Enum):
+    """Closed vocabulary for the payload columns `AuditConfig.keep` may name --
+    exactly the columns `full` gates today (see `AuditPayloads`). Pinned to these
+    spelled members rather than derived from `AuditPayloads`, so `keep` does not
+    silently widen if the payload vocabulary grows later; naming every current
+    column in `keep` is legal, it just doesn't float the way `full` does."""
+
+    model_output = "model_output"
+    context_ref = "context_ref"
+
+
+class ErasureScope(str, Enum):
+    """Scope of erasure in the audit ledger. Content-level only, never row-level.
+    Per-surface keys (ADR 0008 §3) determine which surfaces are erasable; the bundle
+    author sets the scope via this field. v1 records intent only — no key exists yet
+    (forward compatibility, ADR 0008).
+    """
+
+    none = "none"  # erasure disabled; content preserved indefinitely
+    surface = "surface"  # content erasable per surface; requires payloads full|custom
+
+
+def _keeps_model_output(payloads: AuditPayloads, keep: list[AuditColumn] | None) -> bool:
+    """Whether this `payloads`/`keep` pair keeps `model_output` content at all --
+    `full` always does, `custom` only when `keep` names it, `lean` never. Shared by
+    `AuditConfig._transcripts_payloads_compat` and `Bundle._human_gate_needs_model_output`
+    (two call sites now the transcripts flag adds the second; CLAUDE.md "second call
+    site -> helper") so the two refusals can never drift apart on what "keeps model
+    text" means."""
+    return payloads is AuditPayloads.full or (
+        payloads is AuditPayloads.custom and keep is not None and AuditColumn.model_output in keep
+    )
+
+
+class AuditConfig(BaseModel):
+    """What the audit ledger keeps, not what it records. The checkpoint-stage trail
+    and token-usage capture are never knobs here (ADR 0013 §7) -- a config that could
+    silently drop the safety record must be unrepresentable. Erasure is content-level
+    only (never row-level), per-surface, and v1 records intent only (ADR 0008 §3).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    payloads: AuditPayloads = Field(
+        default=AuditPayloads.full,
+        description="`full` keeps model_output/context_ref blobs (the SFT corpus / "
+        "Owner-Profile feedstock); `lean` keeps metadata + gen_ai.* columns only, for "
+        "surfaces where storing model text is unwanted; `custom` keeps exactly the "
+        "columns named in `keep`, no more, no less.",
+    )
+    keep: list[AuditColumn] | None = Field(
+        default=None,
+        min_length=1,
+        description="Which AuditColumn(s) to keep -- valid, and required, only "
+        "when `payloads` is `custom` (either alone is a load error). Duplicate "
+        "members are rejected. Naming every current AuditColumn here is legal, but "
+        "`keep` is pinned to its spelled columns while `full` floats with the "
+        "payload vocabulary -- they diverge if that vocabulary grows.",
+    )
+    archive_after: Duration | None = Field(
+        default=None,
+        description="Horizon after which ledger rows move to the cold archive. "
+        "None (default) keeps rows hot indefinitely. Archived, never deleted -- the "
+        "same rule OnFull.compact already follows for the audit log. Refused at "
+        "load until honored.",
+    )
+    erasure: ErasureScope = Field(
+        default=ErasureScope.none,
+        description="Scope of content erasure in the audit ledger. `none` (default) "
+        "disables erasure; `surface` enables per-surface erasure (requires payloads "
+        "`full` or `custom`). `surface` is refused at load until per-surface keys "
+        "ship.",
+    )
+    transcripts: bool = Field(
+        default=False,
+        description="Keep each model-call attempt's exact prompt and answer text, "
+        "queryable and keyed to its own `inferred` ledger row -- never loaded "
+        "wholesale. Off by default: prompts are large and can hold personal data. "
+        "`true` requires `payloads` to keep model text (`full`, or `custom` with "
+        "`model_output` in `keep`) -- a load error otherwise, same cross-field "
+        "pattern as `erasure: surface` requiring payloads that keep content.",
+    )
+
+    @model_validator(mode="after")
+    def _custom_keep_pairing(self) -> AuditConfig:
+        # payloads: custom <-> keep is a biconditional -- either alone is a load
+        # error.
+        if self.payloads is AuditPayloads.custom and self.keep is None:
+            raise ValueError("payloads: custom requires 'keep' (at least one AuditColumn)")
+        if self.keep is not None and self.payloads is not AuditPayloads.custom:
+            raise ValueError("'keep' is only valid when payloads is 'custom'")
+        if self.keep is not None:
+            dup = _dupes([c.value for c in self.keep])
+            if dup:
+                raise ValueError(f"duplicate 'keep' member(s): {dup}")
+        return self
+
+    @model_validator(mode="after")
+    def _erasure_payloads_compat(self) -> AuditConfig:
+        # erasure: surface requires payloads that keep content. Lean stores no
+        # payload text, so nothing is erasable; full and
+        # custom (whose keep guarantees ≥1 column) are both legal.
+        if self.erasure is ErasureScope.surface and self.payloads is AuditPayloads.lean:
+            raise ValueError(
+                "erasure: surface requires payloads 'full' or 'custom' (lean stores "
+                "no erasable content)"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _transcripts_payloads_compat(self) -> AuditConfig:
+        # transcripts: true requires payloads that keep model text -- `lean` is
+        # documented as "for surfaces where storing model text is unwanted", so
+        # pairing it (or a `custom` that discards model_output) with
+        # transcripts: true is self-contradictory. Same cross-field pattern as
+        # `_erasure_payloads_compat` above (ADR 0007 illegal-states-unspellable).
+        if self.transcripts and not _keeps_model_output(self.payloads, self.keep):
+            raise ValueError(
+                "audit.transcripts: true requires payloads 'full', or 'custom' with "
+                "'model_output' in keep (lean, or custom without model_output, keeps "
+                "no model text to pair a transcript with)"
+            )
+        return self
+
+
+class ExportFormat(str, Enum):
+    """Closed vocabulary for an export projection's on-disk shape (ADR 0009 §2).
+    A composition need this can't express grows the enum additively (the same
+    deferred-work trigger used throughout this codebase), never opens it into
+    a template language.
+    """
+
+    prompt_completion = "prompt_completion"  # JSONL {prompt, completion, meta}
+
+
+class ExportColumn(str, Enum):
+    """The audit row's queryable columns, derived 1:1 from `AuditEntry`
+    (`src/loom/audit/ledger.py`) -- excluding `id` (internal SQLite rowid, not a
+    queryable column) and the ledger's internal reservation column, which
+    is not yet queryable and confined to the audit module. The four `gen_ai.*`
+    members reuse the ledger's own column-name constants rather than
+    re-spelling the OTel dotted strings -- no second source of truth for that
+    vocabulary. `gen_ai_provider_name` (ADR 0013 §3) is not yet among
+    them: wiring a fifth member through `export/engine.py`'s exhaustive
+    per-column getters is outside this unit's authorized paths.
+    """
+
+    timestamp = "timestamp"
+    proposal_id = "proposal_id"
+    checkpoint_stage = "checkpoint_stage"
+    context_ref = "context_ref"
+    model_output = "model_output"
+    validation_result = "validation_result"
+    outcome = "outcome"
+    token_usage = "token_usage"
+    gen_ai_request_model = GEN_AI_REQUEST_MODEL
+    gen_ai_response_model = GEN_AI_RESPONSE_MODEL
+    gen_ai_usage_input_tokens = GEN_AI_USAGE_INPUT_TOKENS
+    gen_ai_usage_output_tokens = GEN_AI_USAGE_OUTPUT_TOKENS
+
+
+# The payload columns `AuditConfig.payloads` gates, expressed as `ExportColumn`
+# members -- read off `AuditColumn`'s own spelled members (same two: model_output,
+# context_ref) so the two vocabularies cannot drift apart rather than re-listing
+# the pair a second time.
+_PAYLOAD_EXPORT_COLUMNS = frozenset(ExportColumn(c.value) for c in AuditColumn)
+
+
+class ExportWhere(BaseModel):
+    """Row filter for one export projection (ADR 0009 §2). Each set field is an
+    IN-filter; multiple set fields AND-compose. `min_length=1` makes an empty
+    filter list unspellable -- it would be ambiguous between match-all and
+    match-none, so "no filter on this field" is expressed by leaving it unset
+    (`None`), never `[]`. Default (both unset) = no filter at all, i.e. every row.
+
+    `objective` is deliberately absent: the ledger has no objective column yet;
+    it joins additively once that capture exists.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    checkpoint_stage: list[CheckpointStage] | None = Field(default=None, min_length=1)
+    outcome: list[LedgerOutcome] | None = Field(default=None, min_length=1)
+
+    @field_validator("checkpoint_stage", "outcome")
+    @classmethod
+    def _no_dupes(cls, v: list[Any] | None, info: Any) -> list[Any] | None:
+        if v is not None:
+            dup = _dupes([item.value for item in v])
+            if dup:
+                raise ValueError(f"duplicate '{info.field_name}' member(s): {dup}")
+        return v
+
+
+class ExportRow(BaseModel):
+    """Verbatim column mapping for one export projection (ADR 0009 §2) -- no
+    templating, only a `ExportColumn` per output position. `prompt`/`completion`
+    are the SFT pair; `meta` carries any additional columns alongside them
+    (duplicates rejected).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    prompt: ExportColumn
+    completion: ExportColumn
+    meta: list[ExportColumn] = Field(default_factory=list)
+
+    @field_validator("meta")
+    @classmethod
+    def _no_dupes(cls, v: list[ExportColumn]) -> list[ExportColumn]:
+        dup = _dupes([c.value for c in v])
+        if dup:
+            raise ValueError(f"duplicate 'meta' member(s): {dup}")
+        return v
+
+
+class ExportProjection(BaseModel):
+    """One named SFT projection over the audit ledger (ADR 0009) -- to the audit
+    ledger what a `MeasureSpec` is to the observation log: named, declarative,
+    declared in the bundle, evaluated by core. The exporter engine (JSONL
+    emission, provenance stamping) that turns this into a dataset is a separate
+    unit (`src/loom/export/engine.py`); this only declares the projection.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    where: ExportWhere = Field(
+        default_factory=ExportWhere, description="Row filter; default = no filter (every row)."
+    )
+    row: ExportRow
+    format: ExportFormat = Field(
+        default=ExportFormat.prompt_completion,
+        description="On-disk shape; closed vocabulary, grows additively (ADR 0009 §2).",
+    )
+
+
+# One path segment: starts with a letter, digit or '_' (so never '.' or '..'), no separators.
+# Holds every name that becomes a folder or file name: a bundle's (its store file, and its
+# workspace folder), and the method of a `workspace: true` capability (ADR 0008 §1).
+_PATH_SEGMENT_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+
+
+class Capability(BaseModel):
+    """A registered action — the agent-specific method surface. The model may
+    *propose* it and a consumer may *invoke* it on-demand; either way it goes
+    through validate -> approve -> execute (see DESIGN.md §6). Capabilities are
+    *coded*, not one-size-fits-all built-ins (a 'notify' differs per device) —
+    `handler` binds the declared method to its implementation.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    method: str
+    risk: RiskTier
+    approval: ApprovalMode
+    params_schema: dict[str, Any] = Field(
+        default_factory=dict,
+        description="JSON Schema for params; the typed contract for semantic validation.",
+    )
+    returns: dict[str, Any] | None = Field(
+        default=None,
+        description="Optional JSON Schema for the result payload — types the agent-specific "
+        "slice of the outcome event a bespoke consumer reads. The event envelope around it "
+        "(type/timestamp/status) is uniform, part of the Agent API contract (DESIGN.md §12).",
+    )
+    condition: str | None = Field(
+        default=None,
+        description="Optional CEL expression; the policy gate denies when it is false. "
+        "See docs/decisions/0003-cel-policy-conditions.md.",
+    )
+    handler: str | None = Field(
+        default=None,
+        description="'pkg.module:func' binding to the coded implementation. Absent -> resolved "
+        "by the engine's built-in registry (none universal in v1; capabilities are coded).",
+    )
+    secret_ref: str | None = Field(
+        default=None,
+        description="Vault pointer for the handler's OWN outbound credential; never "
+        "inline. Refused at load until handlers receive it.",
+    )
+    workspace: bool = Field(
+        default=False,
+        description="True: Loom calls the handler with `workspace=<Path>`, a folder it "
+        "creates for this method inside the store's own data folder "
+        "(`<store folder>/workspaces/<bundle name>/<method>/`). The bundle names no path "
+        "and the model never sees it, so it is not a param: a `workspace` key in "
+        "`params_schema` is refused, and so is a method name that is not a plain name (the "
+        "bundle's own name must always be one). The handler must accept `workspace=`, "
+        "checked when the registry is built (ADR 0008 §1).",
+    )
+    reference: str | None = Field(
+        default=None,
+        description="Pointer to deep usage docs for this method (a path/URL, not the docs "
+        "themselves) — loaded into context only when the capability is actively being "
+        "considered. Progressive disclosure, the same move BehaviorSpec's length caps make "
+        "for prose: keep the always-loaded bundle lean by keeping the bulk out of it. "
+        "Refused at load until the core loop reads it.",
+    )
+
+    @field_validator("params_schema", "returns")
+    @classmethod
+    def _valid_json_schema(cls, v: dict[str, Any] | None) -> dict[str, Any] | None:
+        # A malformed schema would silently pass every params validation (or none) at
+        # runtime; catching a bad schema at load time is much cheaper than at dispatch.
+        if v is not None:
+            try:
+                jsonschema.Draft202012Validator.check_schema(v)
+            except jsonschema.exceptions.SchemaError as e:
+                raise ValueError(f"invalid JSON Schema: {e.message}") from e
+        return v
+
+    @model_validator(mode="after")
+    def _approval_floor(self) -> Capability:
+        # A dangerous action must never auto-execute; the tier bounds the approval.
+        # `parent` is insufficient too — a supervising agent's sign-off
+        # is still an agent, not a human, so the floor for `dangerous` stays
+        # human|deny exactly as before ApprovalMode grew a third non-terminal tier.
+        if self.risk is RiskTier.dangerous and self.approval in (
+            ApprovalMode.auto,
+            ApprovalMode.parent,
+        ):
+            raise ValueError(
+                "a 'dangerous' capability may not be 'auto'- or 'parent'-approved; "
+                "use 'human' or 'deny'"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _workspace_is_loom_supplied(self) -> Capability:
+        # `workspace: true` makes `workspace` the keyword the executor passes the
+        # handler, and the method name the folder's name. Both must be Loom's alone:
+        # a `workspace` param would collide with the keyword (and the model would be
+        # asked for a path it has no business choosing, ADR 0008 §1), and a method name like
+        # `../x` would let a bundle point the folder anywhere, though the bundle is
+        # meant to name no path at all.
+        if not self.workspace:
+            return self
+        if not _PATH_SEGMENT_RE.fullmatch(self.method):
+            raise ValueError(
+                f"capability {self.method!r}: `workspace: true` names the folder after the "
+                "method, so the method must be a plain name (letters, digits, '_', '-', '.', "
+                "not starting with '.'), never a path"
+            )
+        properties = self.params_schema.get("properties")
+        clashes = (isinstance(properties, dict) and "workspace" in properties) or (
+            "workspace" in self.params_schema.get("required", [])
+        )
+        if clashes:
+            raise ValueError(
+                f"capability {self.method!r}: `workspace: true` makes `workspace` the keyword "
+                "Loom passes the handler, so params_schema must not declare a `workspace` "
+                "param (in properties or required) -- Loom supplies the folder, the model "
+                "never does"
+            )
+        return self
+
+
+class Limits(BaseModel):
+    """Safety circuit breaker only — not cost/billing management.
+
+    Caps count per rolling ``window`` (not lifetime), so a tripped agent resumes next
+    window rather than halting forever. v1 caps are ``max_calls`` and ``max_tokens``
+    only — no ``max_cost``. A USD ceiling is honest only where the provider reports
+    per-request cost as a captured statistic (e.g. OpenRouter's inline
+    ``usage.cost``); there cost joins tokens as a sufficient statistic needing no
+    price table. Where the provider doesn't report cost (raw OpenAI/Anthropic) or the
+    runtime isn't billed per token (local MLX), there is no cost signal and
+    ``max_tokens`` is the proxy. Loom will not maintain a price table, so ``max_cost``
+    stays out of the schema until cost is captured as a provider-reported statistic.
+
+    This cap is GLOBAL to the bundle, not per-method — e.g. a self-action rate-limit like
+    "don't invoke the same capability more than 3x/day" is not expressible today. See
+    docs/decisions/0004-measures-as-declarative-aggregates.md for the possible future
+    per-method Limits this would need.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_tokens: int | None = Field(default=None, gt=0)
+    max_calls: int | None = Field(default=None, gt=0)
+    window: Duration = "1d"
+
+
+class Severity(str, Enum):
+    """Semantic urgency — deliberately NOT a delivery target.
+
+    Routing is per-rule (``NotificationRule.channels``), never severity-based: an
+    ``info`` rule wanted on a phone would otherwise have to be relabelled ``critical``
+    purely to reach it, which corrupts what the field means, and severity routing has
+    no way to typo-check a destination at load. See ADR 0010.
+    """
+
+    info = "info"
+    warning = "warning"
+    critical = "critical"
+
+
+class NotificationTransport(str, Enum):
+    """Closed delivery-protocol vocabulary (ADR 0007: knobs are closed enums, grown
+    additively). Exactly two members ship in core (ADR 0010) — a protocol, never a
+    vendor: ``webhook`` is one POST that reaches any endpoint (WhatsApp, Slack,
+    Discord, ntfy, a personal server), the same no-lock-in move
+    ``inference/http.py`` already makes. Anything with its own operational surface
+    (SMTP, SMS, push) is a vendor sink and waits for a separate sink contract.
+    """
+
+    stdout = "stdout"
+    webhook = "webhook"
+
+
+class NotificationChannel(BaseModel):
+    """One named delivery destination a ``NotificationRule`` may route to.
+
+    ``target``/``secret_ref`` are shape-constrained by ``transport`` (one
+    cross-field validator, not three transport-specific models — a bundle author
+    reads one field set for every channel; the correct-by-construction
+    preference (ADR 0007 §1) is weighed against triplicating the shared fields,
+    and the validator wins here). ``stdout`` has no
+    destination or credential to carry; ``webhook`` requires ``target`` (the
+    endpoint URL) and may carry ``secret_ref`` (a vault pointer, ADR 0008 — never an
+    inline credential).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    transport: NotificationTransport
+    target: str | None = Field(
+        default=None,
+        description="Destination the transport delivers to (e.g. a webhook URL). "
+        "Required for 'webhook'; forbidden for 'stdout'. For 'webhook' must be an "
+        "http(s) URL with a host, parsed the same way delivery parses it (httpx.URL) "
+        "so a load-time pass guarantees delivery can parse it too.",
+    )
+    secret_ref: str | None = Field(
+        default=None,
+        description="Vault pointer for a delivery credential; never inline. Forbidden for "
+        "'stdout' (nothing to authenticate).",
+    )
+
+    @model_validator(mode="after")
+    def _shape_by_transport(self) -> NotificationChannel:
+        if self.transport is NotificationTransport.stdout:
+            if self.target is not None:
+                raise ValueError(
+                    "'stdout' channel must not set 'target' (there is no destination)"
+                )
+            if self.secret_ref is not None:
+                raise ValueError(
+                    "'stdout' channel must not set 'secret_ref' (there is no credential)"
+                )
+        elif self.transport is NotificationTransport.webhook:
+            if not self.target:
+                raise ValueError("'webhook' channel requires 'target' (the endpoint URL)")
+            # Parse with httpx.URL -- the exact parser `deliver.py` hands `target` to at
+            # send time -- so a load-time pass guarantees delivery can parse it too
+            # (correct by construction, schema-gate ruling 2026-08-12). A plain string
+            # like "not a url" or a scheme typo doesn't raise here (httpx.URL parses it
+            # into an empty/wrong scheme+host rather than rejecting it), so scheme/host
+            # are checked explicitly; only a structurally malformed string (a NUL byte,
+            # an over-length URL) raises httpx.InvalidURL itself.
+            try:
+                parsed = httpx.URL(self.target)
+            except httpx.InvalidURL as e:
+                raise ValueError(
+                    f"'webhook' channel 'target' {self.target!r} is not a valid URL: {e}"
+                ) from e
+            if parsed.scheme not in ("http", "https") or not parsed.host:
+                raise ValueError(
+                    f"'webhook' channel 'target' {self.target!r} must be an http(s) URL "
+                    "with a host (the delivery transport, ADR 0010)"
+                )
+        return self
+
+
+# The channel label a rule routes to when it names none — always present in
+# `Bundle.notification_channels`' default, so a rule can never fire into the void
+# (ADR 0010). A bundle that overrides notification_channels without this label AND
+# leaves a rule's `channels` unset fails the same "unknown label" load check as a
+# typo — see `Bundle._validate_and_derive`.
+DEFAULT_NOTIFICATION_CHANNEL = "stdout"
+
+
+class NotificationRule(BaseModel):
+    """A code-disposed alert.
+
+    The engine evaluates ``when`` (CEL over ``{m, status, out, state}``) each cycle; if true
+    it emits a normalized, delivery-agnostic notification object. **The model never decides
+    to send** — so it can neither hallucinate a false alert nor forget a real one; it
+    influences only through *validated* output fields the condition may read (e.g.
+    ``out.severity``). ``cooldown`` debounces a standing condition so it can't spam.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    when: str = Field(
+        description="CEL over {m, status, out, state}; the deterministic trigger — code "
+        "disposes, never the model."
+    )
+    severity: Severity = Severity.warning
+    message: str | None = Field(
+        default=None,
+        description="Human-readable text template; may reference out.recommendation etc. "
+        "None -> engine default from rule label + condition.",
+    )
+    cooldown: Duration | None = Field(
+        default=None,
+        description="Suppress re-firing while the condition persists. None -> may fire each "
+        "cycle it holds.",
+    )
+    channels: list[str] | None = Field(
+        default=None,
+        description="Channel labels (keys into Bundle.notification_channels) this rule "
+        "delivers to when it fires. None -> the default 'stdout' channel "
+        "(DEFAULT_NOTIFICATION_CHANNEL). Every label named here, explicit or defaulted, "
+        "must exist in notification_channels or the bundle fails to load (ADR 0010).",
+    )
+
+    def resolved_channels(self) -> list[str]:
+        """The channel labels this rule routes to — its own `channels`, or the single
+        default (stdout) when it names none. Used at both load-time validation
+        (Bundle._validate_and_derive) and delivery time (safety/deliver.py) — the one
+        spelling that keeps them in sync (ADR 0010)."""
+        return list(self.channels) if self.channels is not None else [DEFAULT_NOTIFICATION_CHANNEL]
+
+
+class ObservabilityConfig(BaseModel):
+    """Representation-statistics capture (the LeJEPA research surface).
+
+    OFF by default. Flipping ``stats`` on starts recording from that point *forward* — no
+    backfill, since cycles already run un-instrumented can't be observed — and gates the
+    stats read. Sampling/retention knobs land with the stats subsystem, not here.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    stats: bool = Field(
+        default=False,
+        description="Record + expose per-cycle representation statistics. Off by default; "
+        "enabling captures forward-only (no backfill).",
+    )
+
+
+class OutputFieldType(str, Enum):
+    """Closed type vocabulary for a declared output field.
+
+    Closed on purpose: every emission must be validatable and every ``out.<field>``
+    projection selector typo-checkable at dry-spawn. A JSON-Schema escape hatch would be
+    unbounded — unvalidatable in practice and impossible to typo-guard — so we don't open
+    one (same discipline as the memory-policy union).
+    """
+
+    string = "str"
+    integer = "int"
+    number = "float"
+    boolean = "bool"
+    enum = "enum"
+    array = "list"
+    date = "date"
+
+
+class OutputField(BaseModel):
+    """One typed field the model must fill each cycle.
+
+    ``description`` is dual-purpose: the instruction handed to the model for this field
+    *and* the field's API doc string.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: OutputFieldType
+    description: str = Field(
+        description="Instruction to the model for this field; also its API doc string."
+    )
+    required: bool = Field(
+        default=False,
+        description="A missing/invalid required field fails the emission (cycle errored, no state change).",
+    )
+    values: list[str] | None = Field(
+        default=None, description="Allowed values; required when type is 'enum', forbidden otherwise."
+    )
+    item_type: OutputFieldType | None = Field(
+        default=None, description="Element type; required when type is 'list', forbidden otherwise."
+    )
+
+    @model_validator(mode="after")
+    def _shape(self) -> OutputField:
+        # enum <-> values and list <-> item_type are mutually entailed; anything else is a typo.
+        if self.type is OutputFieldType.enum and not self.values:
+            raise ValueError("an 'enum' output field needs 'values'")
+        if self.type is not OutputFieldType.enum and self.values is not None:
+            raise ValueError("'values' is only valid for an 'enum' output field")
+        if self.type is OutputFieldType.array and self.item_type is None:
+            raise ValueError("a 'list' output field needs 'item_type'")
+        if self.type is not OutputFieldType.array and self.item_type is not None:
+            raise ValueError("'item_type' is only valid for a 'list' output field")
+        if self.item_type is OutputFieldType.array:
+            raise ValueError("'list' of 'list' is not supported; flatten it")
+        if self.item_type is OutputFieldType.enum:
+            raise ValueError(
+                "'list' of 'enum' is not supported (no way to declare per-item 'values'); "
+                "use a plain item_type"
+            )
+        return self
+
+
+# Always emitted, even with an empty output_schema: the agent's narrative is a first-class,
+# projectable field in every bundle. Reserved — a declared field may not shadow these.
+_BUILTIN_OUTPUT_FIELDS = ("recommendation", "rationale")
+
+# The reserved `actor.*` CEL namespace (capability-condition context only, ADR 0003) is
+# exactly Principal's own fields — read off the model, not restated, so the two can't drift.
+_ACTOR_FIELDS = set(Principal.model_fields)
+
+
+class OutputSchema(BaseModel):
+    """The structured object the model must emit each cycle — the "code disposes" gate.
+
+    This is only what the agent *concludes* (narrative + typed domain fields); it is **not**
+    what the agent *does* — capability invocations travel a separate ``proposals`` channel
+    governed by the registry (validate -> approve -> execute). Every emission is validated
+    against this shape; an invalid one is re-asked up to ``max_retries`` and then the cycle
+    is parked ``errored`` (logged, last-good state untouched) — never coerced or half-accepted.
+    Declared fields are also the domain surface the observability stats sample over.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    fields: dict[str, OutputField] = Field(
+        default_factory=dict,
+        description="Typed fields merged onto the built-in recommendation/rationale; "
+        "the key is the field name, projected to consumers as out.<name>.",
+    )
+    max_retries: int = Field(
+        default=2, ge=0, description="Re-asks on an invalid emission before the cycle is parked as errored."
+    )
+
+    @model_validator(mode="after")
+    def _names(self) -> OutputSchema:
+        clash = sorted(set(self.fields) & set(_BUILTIN_OUTPUT_FIELDS))
+        if clash:
+            raise ValueError(f"output field name(s) {clash} are reserved built-ins; choose another name")
+        # Names must be bare identifiers so out.<name> selectors parse (same rule as measures).
+        bad = sorted(n for n in self.fields if not _IDENT_RE.match(n))
+        if bad:
+            raise ValueError(f"output field name(s) must be bare identifiers: {bad}")
+        return self
+
+
+class OnParentExit(str, Enum):
+    """What happens to a live child when its parent's own cycle ends. `reap`
+    (default) tears the child down; `detach` lets it keep running unsupervised.
+    Runtime behavior lives in the engine; this only declares the policy."""
+
+    reap = "reap"
+    detach = "detach"
+
+
+class ChildPersistence(str, Enum):
+    """Whether a child's own state survives a reap. `ephemeral` (default) — the
+    child's instance state (memory, storage) does not outlive it. `persistent` —
+    it does, keyed by instance namespace (child name + alias + tag-or-spawn-id) so
+    a later spawn under the same identity resumes it. Either way the audit ledger
+    is archived on reap, never deleted (ADR 0013 §9) — persistence here is about the
+    child's *working* state, not its audit trail."""
+
+    ephemeral = "ephemeral"
+    persistent = "persistent"
+
+
+class ChildApproval(str, Enum):
+    """A per-method approval floor a parent may impose on a child's own capability
+    (`ChildRef.approval`). `auto` is deliberately unrepresentable here — a
+    parent-imposed override is a restriction, and the widest one may grant is
+    `parent` (its own sign-off), never a bypass of approval entirely. Excluding
+    `auto` from the *type* (rather than validating it away from `ApprovalMode`)
+    makes the worst-case widening structurally impossible to express.
+    """
+
+    parent = "parent"
+    human = "human"
+    deny = "deny"
+
+
+class ChildRef(BaseModel):
+    """One child a parent bundle may spawn — parent-side policy only. The child's
+    own bundle (referenced by `bundle`) stays the base truth for its goal,
+    measures, capabilities, etc.; this model only carries the *restriction* the
+    parent additionally imposes, never a second copy of the child's own config.
+
+    `kind` is a discriminator, defaulted to (and today the only variant) `bundle`
+    — TieredMemory-style: present from day one so a future non-bundle child kind
+    slots in behind `Field(discriminator="kind")` without a breaking change, but
+    not yet wired as a `Union` since there is only the one variant.
+
+    Validation split: what's checked here, at the *parent's*
+    load time, is shape only — identifiers, durations, CEL syntax, bounds, caps.
+    Everything that needs the child's own bundle (the `revision` pin matching,
+    `deny`/`approval` keys existing in the child's registry) is spawn/dry-spawn-time
+    work — this model does not and cannot check it without loading the
+    child. Monotonicity — a delta may tighten, never widen — is the invariant
+    throughout: `deny` only adds restrictions, `approval` cannot express `auto`,
+    and `extra_condition` is AND-composed with the child capability's own
+    condition (AND can only tighten), all by construction, not by a runtime check.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["bundle"] = "bundle"
+    bundle: str = Field(
+        description="Ref to the child's own bundle declaration — the one grant the "
+        "parent makes. Resolved at spawn time; opaque here."
+    )
+    revision: str | None = Field(
+        default=None,
+        description="Optional content-hash pin against the child Bundle.revision; "
+        "checked for a match at spawn time, not here (needs the child bundle loaded).",
+    )
+    deny: list[str] = Field(
+        default_factory=list,
+        description="Capability methods the parent additionally denies the child, "
+        "beyond the child's own registry. Restriction-only: existence in the "
+        "child's registry is checked at spawn time.",
+    )
+    approval: dict[str, ChildApproval] = Field(
+        default_factory=dict,
+        description="method -> tightened approval floor the parent imposes, "
+        "overriding the child's own declared floor for that method. `auto` is "
+        "unrepresentable by the value type (see ChildApproval).",
+    )
+    extra_condition: str | None = Field(
+        default=None,
+        description="CEL, AND-composed with the child capability's own condition at "
+        "spawn time (AND can only tighten). Syntax-checked here; its measure "
+        "references live in the child's own namespace, so they resolve at spawn "
+        "time, not against this parent bundle's measures.",
+    )
+    instructions: list[Annotated[str, StringConstraints(max_length=240)]] = Field(
+        default_factory=list,
+        max_length=25,
+        description="Bounded strings appended to the child's own BehaviorSpec.principles "
+        "at spawn — steering only, never a hard rule. Caps mirror BehaviorSpec.",
+    )
+    ttl: Duration | None = Field(
+        default=None,
+        description="Time-to-live before the child is automatically reaped. "
+        "None = unbounded (governed only by on_parent_exit/max_children).",
+    )
+    on_parent_exit: OnParentExit = Field(
+        default=OnParentExit.reap,
+        description="What happens to this child when the parent's own cycle ends.",
+    )
+    persistence: ChildPersistence = Field(
+        default=ChildPersistence.ephemeral,
+        description="Whether the child's own working state survives a reap. The "
+        "audit ledger is archived on reap either way, never deleted.",
+    )
+
+    @model_validator(mode="after")
+    def _extra_condition_syntax(self) -> ChildRef:
+        # Parent-load-time is syntax-only (see class docstring): the child's own
+        # measures/actor fields aren't known here, so we can't run the usual
+        # "compile before load" reference check — only prove the CEL parses.
+        if self.extra_condition is not None:
+            compile_cel(self.extra_condition)
+        return self
+
+
+class AgentsSpec(BaseModel):
+    """The `agents:` entry — parent-side child policy only. Depth
+    and width are the tree-shape caps: `max_depth` bounds subtree generations
+    below this bundle (the engine min-composes it down the lineage: `remaining =
+    min(parent_remaining - 1, own_max_depth)` — runtime work); `max_children`
+    bounds concurrent live children. `children` is alias -> `ChildRef`; the alias
+    is a bare identifier (so it can be referenced elsewhere, e.g. instance
+    namespacing/tags) and is collision-safe by dict construction — no separate
+    duplicate check needed, unlike the list-shaped `adapters`/`capabilities`.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_depth: int = Field(
+        default=1,
+        ge=1,
+        description="Subtree generations below this bundle. Engine min-composes "
+        "down the lineage: remaining = min(parent_remaining - 1, own_max_depth).",
+    )
+    max_children: int = Field(
+        default=1, ge=1, description="Max concurrent live children this bundle may spawn."
+    )
+    children: dict[str, ChildRef] = Field(
+        default_factory=dict,
+        description="alias -> ChildRef. Alias is a bare identifier, collision-safe "
+        "by dict construction.",
+    )
+
+    @model_validator(mode="after")
+    def _alias_identifiers(self) -> AgentsSpec:
+        bad = sorted(a for a in self.children if not _IDENT_RE.match(a))
+        if bad:
+            raise ValueError(f"child alias(es) must be bare identifiers: {bad}")
+        return self
+
+
+class Bundle(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(
+        description="Stable agent identity; keys memory, audit, the hub. A plain name "
+        "(letters, digits, '_', '-', '.', not starting with '.'), never a path: it names "
+        "the store file and the workspace folder."
+    )
+    schema_version: str = Field(
+        description="Which Bundle contract this file targets (ADR 0002). Required on every "
+        "bundle (apiVersion-style): the runtime dispatches compatibility/migration on it, "
+        "and rejects a file newer than itself rather than silently misreading."
+    )
+    goal: ObjectiveSpec
+    measures: dict[str, MeasureSpec] = Field(
+        default_factory=dict,
+        description="name -> aggregate over Loom's own logs; the name keys m.<name>. "
+        "Every m.* referenced by an objective or capability condition must resolve here.",
+    )
+    timezone: str | None = Field(
+        default=None,
+        description="The IANA zone name ('America/Mexico_City', spelled as the tz database "
+        "spells it, so the same bundle loads on every OS) a measure's calendar `period` "
+        "is read in, or 'host': the host embedding Loom passes the zone to `run_cycle` every "
+        "cycle, and a cycle with none (or one for a bundle that does not declare 'host') is "
+        "refused before it runs (ADR 0012). Required when any measure uses `period`; there is "
+        "no silent UTC default, since a UTC day is not the person's day.",
+    )
+    behavior: BehaviorSpec
+    adapters: list[AdapterConfig] = Field(default_factory=list)
+    memory: MemoryPolicyConfig = Field(default_factory=TieredMemory)
+    storage: StorageConfig = Field(default_factory=StorageConfig)
+    audit: AuditConfig = Field(default_factory=AuditConfig)
+    export: dict[str, ExportProjection] = Field(
+        default_factory=dict,
+        description="name -> ExportProjection over the audit ledger (ADR 0009); dict-keyed "
+        "so a duplicate projection name is unspellable (same idiom as child aliases). "
+        "Declaring one here runs nothing -- the exporter engine "
+        "(`src/loom/export/engine.py`) reads it by name.",
+    )
+    capabilities: list[Capability] = Field(default_factory=list)
+    inference: InferenceConfig
+    limits: Limits = Field(default_factory=Limits)
+    output_schema: OutputSchema = Field(
+        default_factory=OutputSchema,
+        description="Shape the model must emit each cycle (validated; 'code disposes'). "
+        "Built-in recommendation/rationale plus optional typed domain fields.",
+    )
+    notifications: dict[str, NotificationRule] = Field(
+        default_factory=dict,
+        description="label -> code-disposed alert rule; the label is the routable semantic "
+        "identity. A fired rule emits a delivery-agnostic notification object "
+        "{rule, severity, text, ts, context}; the engine persists then delivers it to the "
+        "rule's channels (ADR 0010) — see notification_channels.",
+    )
+    notification_channels: dict[str, NotificationChannel] = Field(
+        default_factory=lambda: {
+            DEFAULT_NOTIFICATION_CHANNEL: NotificationChannel(transport=NotificationTransport.stdout)
+        },
+        description="label -> delivery channel. Dict-keyed so a duplicate label is "
+        "unspellable (same idiom as export projections/child aliases). Defaults to one "
+        "'stdout' channel so a notification rule can never fire into the void (ADR 0010).",
+    )
+    observability: ObservabilityConfig = Field(default_factory=ObservabilityConfig)
+    agents: AgentsSpec = Field(
+        default_factory=AgentsSpec,
+        description="Parent-side policy for child agents this bundle may spawn "
+        "(depth/width caps + alias -> ChildRef). The child's own bundle stays the "
+        "base truth for its goal/measures/capabilities; this is restriction only. "
+        "Anything but the default is refused at load until the engine runtime "
+        "(spawn_agent, lineage, reaping) is built.",
+    )
+    revision: str = Field(
+        default="",
+        description="System-derived content hash; never set by the user. A value other "
+        "than the derived hash is refused at load.",
+    )
+
+    @model_validator(mode="after")
+    def _validate_and_derive(self) -> Bundle:
+        # Semantic-recall policies need a vector index; non-vector policies don't. The
+        # old free `rag` bool is gone — the need is now read off the typed policy.
+        if _memory_uses_vectors(self.memory) and self.storage.backend not in _VECTOR_CAPABLE:
+            raise ValueError(
+                f"this memory policy needs semantic recall (vectors), but backend "
+                f"'{self.storage.backend.value}' has none — choose a vector-capable "
+                f"backend or drop embeddings/retrieval."
+            )
+        # Retention floor: an explicit raw_window must not roll up full-resolution data a
+        # live measure still scans. (When None it is *derived* from this max at runtime, so
+        # the guard only bites an explicit under-specification.) The floor is the longest
+        # measure *reach* (`MeasureSpec.reach`: window + offset, or a period's longest
+        # span) -- the same reach `_stated_raw_window` derives. All-time measures need
+        # only sufficient statistics, which survive rollup, so they don't raise it.
+        raw_window = self.storage.retention.raw_window
+        if raw_window is not None:
+            reaching = [m for m in self.measures.values() if m.reach() is not None]
+            if reaching:
+                widest = max(reaching, key=lambda m: m.reach())
+                longest = widest.reach()
+                if parse_duration(raw_window) < longest:
+                    how = "a period's longest span plus a day" if widest.period else "window + offset"
+                    raise ValueError(
+                        f"storage.retention.raw_window ({raw_window}) is shorter than the "
+                        f"longest measure reach, {how} ({longest}); it would roll "
+                        f"up rows a live measure still needs. Raise raw_window or leave it "
+                        f"unset to derive it."
+                    )
+        # Uniqueness: measures/notifications are dict-keyed (collision-safe by
+        # construction); adapters and capabilities are lists with no such guard, so a
+        # copy-pasted entry silently shadows the original at runtime unless caught here.
+        dup_adapters = _dupes([a.name for a in self.adapters])
+        if dup_adapters:
+            raise ValueError(f"duplicate adapter name(s): {dup_adapters}")
+        dup_caps = _dupes([c.method for c in self.capabilities])
+        if dup_caps:
+            raise ValueError(f"duplicate capability method(s): {dup_caps}")
+        # Integrity: every m.* a CEL touches must resolve to a declared measure. This is
+        # the "compile before load" check — a dangling m.foo is a broken bundle, caught
+        # here, not at runtime. (The label keying an objective is a free identifier; only
+        # the m.* references are constraints.)
+        for mname in self.measures:
+            if not _IDENT_RE.match(mname):
+                raise ValueError(
+                    f"measure name '{mname}' must be a valid identifier (it is read as m.{mname})"
+                )
+        referenced: set[str] = set()
+        for obj in self.goal.resolved().values():
+            referenced |= measure_refs(obj.condition)
+        for cap in self.capabilities:
+            if cap.condition:
+                referenced |= measure_refs(cap.condition)
+                # A condition's actor.* refs must resolve to a Principal field — the same
+                # "compile before load" discipline as m.*/out.* (see out.* check below).
+                bad_actor = measure_refs(cap.condition, root="actor") - _ACTOR_FIELDS
+                if bad_actor:
+                    raise ValueError(
+                        f"capability '{cap.method}' condition references actor.* field(s) "
+                        f"{sorted(bad_actor)} not in Principal ({sorted(_ACTOR_FIELDS)})"
+                    )
+        # A notification trigger is CEL too; its m.* refs must resolve like any other.
+        # Its out.* refs are checked below against the built-ins + declared output
+        # fields; status.*/state.* aren't checked here (deferred to the dry-spawn check).
+        allowed_out_refs = set(_BUILTIN_OUTPUT_FIELDS) | set(self.output_schema.fields)
+        for label, rule in self.notifications.items():
+            referenced |= measure_refs(rule.when)
+            bad_out = measure_refs(rule.when, root="out") - allowed_out_refs
+            if bad_out:
+                raise ValueError(
+                    f"notification '{label}' references out.* field(s) {sorted(bad_out)} not "
+                    f"in the built-ins {_BUILTIN_OUTPUT_FIELDS} or output_schema.fields "
+                    f"({sorted(self.output_schema.fields)})"
+                )
+            # Every channel label a rule routes to -- named explicitly or defaulted --
+            # must exist, checked at load, never at delivery time (ADR 0010 DoD). An
+            # unset `channels` still names DEFAULT_NOTIFICATION_CHANNEL, so a bundle
+            # that overrides notification_channels without a 'stdout' entry and leaves
+            # a rule's channels unset fails here too -- "fire into the void" stays
+            # unrepresentable rather than a silent no-op at delivery.
+            wanted_channels = rule.resolved_channels()
+            missing_channels = sorted(set(wanted_channels) - set(self.notification_channels))
+            if missing_channels:
+                raise ValueError(
+                    f"notification '{label}' names channel(s) not declared in "
+                    f"notification_channels: {missing_channels} "
+                    f"(declared: {sorted(self.notification_channels)})"
+                )
+        dangling = referenced - set(self.measures)
+        if dangling:
+            raise ValueError(
+                f"objectives/conditions reference undeclared measures: {sorted(dangling)} "
+                f"(declared: {sorted(self.measures)})"
+            )
+        # The reverse is advisory, not an error: a declared measure no objective/condition
+        # reads is still computed (e.g. for display), but is often a config smell.
+        unused = set(self.measures) - referenced
+        if unused:
+            warnings.warn(
+                f"measures declared but never referenced by an objective or condition: "
+                f"{sorted(unused)} — still computed; remove if unintended.",
+                UnusedMeasureWarning,
+                stacklevel=2,
+            )
+        # revision = content hash, recomputed every load. A user value that differs
+        # would be silently overwritten, so it is refused; one equal to the hash is
+        # what a JSON round-trip of a loaded bundle carries, and stands as-is.
+        payload = self.model_dump(mode="json", exclude={"revision"})
+        blob = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        digest = hashlib.sha256(blob.encode()).hexdigest()[:16]
+        if self.revision and self.revision != digest:
+            raise ValueError(
+                f"revision {self.revision!r} is system-derived (the content hash, here "
+                f"{digest!r}) and never set by the user -- remove it"
+            )
+        object.__setattr__(self, "revision", digest)
+        return self
+
+    @model_validator(mode="after")
+    def _measure_fields_declared(self) -> Bundle:
+        # Catalog values are the field vocabulary: a `fields.<name>` measure
+        # field or group_by must name a top-level field some adapter's catalog entry
+        # declares, so a typo (`fields.amout`) is refused here rather than aggregating
+        # or bucketing nulls. The vocabulary is complete only when there is an
+        # adapter and every adapter declares a catalog -- a catalog-less one could
+        # supply any field -- so otherwise nothing is checked. An entry with an empty
+        # field map still counts as declared: it declares no fields. Column refs and
+        # CEL filter/of are out of scope.
+        if not self.adapters or not all(a.catalog for a in self.adapters):
+            return self
+        declared = {
+            name
+            for adapter in self.adapters
+            for schema in adapter.catalog.values()
+            for name in schema
+        }
+        undeclared = []
+        for mname, measure in self.measures.items():
+            group_by = measure.group_by if isinstance(measure.group_by, list) else [measure.group_by]
+            refs = [("field", measure.field)] + [("group_by", ref) for ref in group_by]
+            for key, ref in refs:
+                if ref is None or not ref.startswith("fields."):
+                    continue
+                top = ref.removeprefix("fields.").split(".")[0]
+                if top not in declared:
+                    undeclared.append(f"measure {mname!r} {key} {ref!r} ({top!r})")
+        if undeclared:
+            raise ValueError(
+                "measure fields name no field declared in any adapter catalog: "
+                + "; ".join(undeclared)
+                + f" (declared: {sorted(declared)})"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _export_payload_columns(self) -> Bundle:
+        # Unexportable data is unreferenceable (ADR 0009 §3) -- needs `audit` +
+        # `export` together, so this lives on Bundle, not ExportProjection.
+        # `full` gates nothing; `lean` gates every payload
+        # column; `custom` gates down to exactly `audit.keep`.
+        if self.audit.payloads is AuditPayloads.full:
+            return self
+        kept = (
+            frozenset(ExportColumn(c.value) for c in self.audit.keep)
+            if self.audit.keep
+            else frozenset()
+        )
+        for name, projection in self.export.items():
+            row = projection.row
+            referenced = {row.prompt, row.completion, *row.meta} & _PAYLOAD_EXPORT_COLUMNS
+            if not referenced:
+                continue
+            if self.audit.payloads is AuditPayloads.lean:
+                raise ValueError(
+                    f"export projection '{name}' references payload column(s) "
+                    f"{sorted(c.value for c in referenced)}, but audit.payloads is "
+                    "'lean' (no payload text is stored)"
+                )
+            not_kept = referenced - kept
+            if not_kept:
+                raise ValueError(
+                    f"export projection '{name}' references payload column(s) "
+                    f"{sorted(c.value for c in not_kept)} not in audit.keep "
+                    f"({sorted(c.value for c in kept)}) under audit.payloads: custom"
+                )
+        return self
+
+    @model_validator(mode="after")
+    def _human_gate_needs_model_output(self) -> Bundle:
+        # A releasable proposal is unspellable if nothing could ever release it
+        # (ADR 0007 §1, ADR 0003 §7). `method`/
+        # `params` are stored exactly once, in `model_output` on the `proposed`
+        # row (`executor.py:64-69`) -- the only record a release could read
+        # back. `lean` never keeps it; `custom` keeps it only when `keep`
+        # names it. `parent` is included alongside `human`: it takes the same
+        # pending-forever path today (its own sign-off routing is unbuilt,
+        # ADR 0003), so it would be just as unreleasable.
+        if _keeps_model_output(self.audit.payloads, self.audit.keep):
+            return self
+        non_auto = (ApprovalMode.human, ApprovalMode.parent)
+        offenders = sorted(c.method for c in self.capabilities if c.approval in non_auto)
+        if offenders:
+            raise ValueError(
+                f"capabilities {offenders} have approval in "
+                f"{sorted(m.value for m in non_auto)}, but audit.payloads is "
+                f"{self.audit.payloads.value!r} and discards model_output -- "
+                "method/params are stored exactly once, in model_output on the "
+                "proposed ledger row, so a proposal from these capabilities "
+                "could never be released (approved/rejected) once parked at "
+                "the gate; use audit.payloads: full, or 'custom' with "
+                "model_output in keep"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _name_is_a_plain_path_segment(self) -> Bundle:
+        # The name is a file name already (`<data folder>/<name>.sqlite3`, the store) and,
+        # for a `workspace: true` capability, a folder name too (`<store folder>/workspaces/
+        # <name>/<method>/`, ADR 0008 §1). A bundle never points Loom at a path, so a name like
+        # `../x` or `a/b` is refused for every bundle, not only those that use a workspace.
+        if not _PATH_SEGMENT_RE.fullmatch(self.name):
+            raise ValueError(
+                f"bundle name {self.name!r} must be a plain name (letters, digits, '_', '-', "
+                "'.', not starting with '.'), never a path: it names the store file "
+                "and, for a `workspace: true` capability, the workspace folder"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _timezone_names_a_zone_when_a_period_needs_one(self) -> Bundle:
+        # A calendar `period` is read in one zone (ADR 0004), and nothing defaults it:
+        # UTC midnight is not the person's midnight, so a bundle that cannot say which
+        # zone is refused rather than guessed. 'host' defers the name to each cycle
+        # (`safety/zone.py::validate_host_timezone`); a name is checked here against the
+        # same tz database, in its canonical spelling only, as `source_timezone` is (an
+        # empty database is an environment fact `config/preflight.py` reports, not a
+        # bundle error -- `_zone_problem`).
+        zone = self.timezone
+        problem = None if zone is None or zone == HOST_TIMEZONE else _zone_problem(zone)
+        if problem:
+            raise ValueError(
+                f"timezone {zone!r} {problem}: set a zone key such as "
+                f"'America/Mexico_City', or '{HOST_TIMEZONE}' to have the host supply it "
+                "each cycle"
+            )
+        periodic = sorted(n for n, m in self.measures.items() if m.period is not None)
+        if periodic and zone is None:
+            raise ValueError(
+                f"measure(s) {periodic} use `period` but the bundle declares no `timezone`: "
+                f"a period is read in one zone and none is assumed -- set timezone to an "
+                f"IANA name such as 'America/Mexico_City', or '{HOST_TIMEZONE}' to have the "
+                "host supply it each cycle"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _refuse_unhonored(self) -> Bundle:
+        # A field validates only if the runtime honors it (ADR 0007 §7). When a
+        # feature ships, deleting its line here is the whole un-refusal.
+        refused: list[str] = []
+        if isinstance(self.memory, SummaryBufferMemory | EntityMemory):
+            refused.append(
+                f"memory.policy {self.memory.policy!r} has no runtime reader yet"
+            )
+        if isinstance(self.memory, RetrievalMemory):
+            refused.append("memory.policy 'retrieval' has no runtime reader yet")
+        if isinstance(self.memory, TieredMemory) and self.memory.embed_cold:
+            refused.append("memory.embed_cold: true has no runtime reader yet")
+        if self.agents != AgentsSpec():
+            refused.append("a non-default agents section has no runtime reader yet")
+        # `deadline` is spellable only beside `terminal: true` (Objective's own
+        # validator), so the terminal check is the whole gate; the reason names both.
+        for label, obj in self.goal.resolved().items():
+            if obj.terminal:
+                spelled = "terminal: true + deadline" if obj.deadline else "terminal: true"
+                refused.append(
+                    f"goal.objectives {label!r} {spelled} -- the met/expired/served "
+                    "lifecycle has no runtime reader yet"
+                )
+        if self.audit.archive_after is not None:
+            refused.append("audit.archive_after has no runtime reader yet")
+        if self.audit.erasure is not ErasureScope.none:
+            refused.append(
+                f"audit.erasure {self.audit.erasure.value!r} has no runtime reader yet"
+            )
+        for cap in self.capabilities:
+            unread = [f for f in ("reference", "secret_ref") if getattr(cap, f) is not None]
+            if unread:
+                refused.append(
+                    f"capability {cap.method!r} {'/'.join(unread)} has no runtime "
+                    "reader yet"
+                )
+        if self.storage.secret_ref is not None:
+            refused.append("storage.secret_ref has no runtime reader yet")
+        # Only `path` is read (`storage/sqlite_backend.py`); any other key is inert.
+        unread_opts = sorted(set(self.storage.options) - {"path"})
+        if unread_opts:
+            refused.append(f"storage.options {unread_opts} has no runtime reader yet")
+        if self.inference.structured_output is not StructuredOutputMode.prompt_fallback:
+            refused.append(
+                f"inference.structured_output {self.inference.structured_output.value!r} "
+                "has no runtime reader yet"
+            )
+        # One launchd job turns the whole cycle, so an adapter polls exactly once per
+        # evaluate_every: a finer interval would be silently coarsened, a coarser one
+        # silently ignored (fetched every cycle). Only an equal interval validates.
+        every = parse_duration(self.goal.evaluate_every)
+        for adapter in self.adapters:
+            interval = adapter.trigger.interval
+            if interval is not None and parse_duration(interval) != every:
+                refused.append(
+                    f"adapter {adapter.name!r} trigger.interval {interval!r} differs from "
+                    f"goal.evaluate_every {self.goal.evaluate_every!r} -- one heartbeat job "
+                    "polls each adapter exactly once per evaluate_every (DESIGN.md §5), so "
+                    "a shorter interval would be coarsened and a longer one ignored -- set "
+                    "interval equal to evaluate_every"
+                )
+        if refused:
+            raise ValueError(
+                "refused at load -- declared but not honored by the runtime: "
+                + "; ".join(refused)
+            )
+        return self

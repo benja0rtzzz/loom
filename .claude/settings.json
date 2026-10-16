@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "permissions": {
+    "deny": [
+      "Bash(git commit:*)",
+      "Bash(gh issue create:*)",
+      "Bash(gh issue edit:*)",
+      "Bash(gh issue comment:*)",
+      "Bash(gh issue close:*)",
+      "Bash(gh issue reopen:*)",
+      "Bash(gh issue delete:*)",
+      "Bash(gh pr create:*)",
+      "Bash(gh pr merge:*)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "jq -r '.tool_input.command // \"\"' | grep -Eq '(^|&&|\\|\\||;|\\|)[[:space:]]*git([[:space:]]+-[^[:space:]]+([[:space:]]+[^[:space:]]+)?)*[[:space:]]+commit([[:space:]]|$)' && printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"Committing is disabled for Claude in this project. Stage changes and hand the drafted message to dev.\"}}' || true",
+            "statusMessage": "checking commit guard"
+          },
+          {
+            "type": "command",
+            "command": "bash \"$CLAUDE_PROJECT_DIR/scripts/tracker-guard.sh\"",
+            "statusMessage": "checking tracker guard"
+          }
+        ]
+      },
+      {
+        "matcher": "Write|Edit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv run --offline --no-project --python '>=3.11' python \"$CLAUDE_PROJECT_DIR/scripts/agent_hooks.py\" memory-write || exit 1",
+            "statusMessage": "checking memory caps"
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv run --offline --no-project --python '>=3.11' python \"$CLAUDE_PROJECT_DIR/scripts/agent_hooks.py\" memory-stale || exit 1",
+            "statusMessage": "checking memory for stale references"
+          },
+          {
+            "type": "command",
+            "command": "uv run --offline --no-project --python '>=3.11' python \"$CLAUDE_PROJECT_DIR/scripts/agent_hooks.py\" log-read || exit 1",
+            "statusMessage": "reading the governor log"
+          },
+          {
+            "type": "command",
+            "command": "uv run --offline --no-project --python '>=3.11' python \"$CLAUDE_PROJECT_DIR/scripts/agent_hooks.py\" sweep || exit 1",
+            "statusMessage": "sweeping merged worktrees",
+            "timeout": 60
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv run --offline --no-project --python '>=3.11' python \"$CLAUDE_PROJECT_DIR/scripts/agent_hooks.py\" stop || exit 1",
+            "statusMessage": "checking the main checkout is clean"
+          },
+          {
+            "type": "command",
+            "command": "uv run --offline --no-project --python '>=3.11' python \"$CLAUDE_PROJECT_DIR/scripts/agent_hooks.py\" goal-stop || exit 1",
+            "statusMessage": "checking the governor's run"
+          },
+          {
+            "type": "command",
+            "command": "uv run --offline --no-project --python '>=3.11' python \"$CLAUDE_PROJECT_DIR/scripts/agent_hooks.py\" sweep || exit 1",
+            "statusMessage": "sweeping merged worktrees",
+            "timeout": 60
+          }
+        ]
+      }
+    ]
+  }
+}

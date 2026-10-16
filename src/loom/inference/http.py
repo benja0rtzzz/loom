@@ -1,0 +1,102 @@
+"""HTTP transport — one POST to an OpenAI-compatible ``/chat/completions``.
+
+Serves OpenRouter today and any future OpenAI-compatible target
+(``mlx_lm.server``, vLLM, llama.cpp server) unchanged: nothing vendor-specific
+lives here, per the no-lock-in seam (DESIGN.md §5). Deliberately the wire
+protocol via httpx rather than the ``openai`` SDK — the seam is the protocol,
+and the SDK's machinery buys nothing at this size.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Mapping, Sequence
+
+import httpx
+
+from .transport import ChatTransport
+from .types import Completion, Message, TokenUsage, TransportError
+
+
+class HttpChatTransport(ChatTransport):
+    """Chat against ``<endpoint>/chat/completions``.
+
+    ``http_client`` is injectable (tests pass one built on ``httpx.MockTransport``);
+    when omitted the transport owns its client and ``aclose()`` releases it.
+    """
+
+    def __init__(
+        self,
+        *,
+        endpoint: str,
+        model: str,
+        api_key: str | None = None,
+        timeout: float = 120.0,
+        extra_headers: Mapping[str, str] | None = None,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self.endpoint = endpoint.rstrip("/")
+        self.model = model
+        headers = {"Content-Type": "application/json", **(extra_headers or {})}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        self._owns_client = http_client is None
+        self._client = http_client or httpx.AsyncClient(timeout=timeout)
+        self._headers = headers
+
+    async def complete(
+        self,
+        messages: Sequence[Message],
+        *,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> Completion:
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": [m.model_dump(mode="json") for m in messages],
+        }
+        if temperature is not None:
+            payload["temperature"] = temperature
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
+
+        try:
+            response = await self._client.post(
+                f"{self.endpoint}/chat/completions", json=payload, headers=self._headers
+            )
+        except httpx.HTTPError as exc:
+            raise TransportError(f"chat request to {self.endpoint} failed: {exc}") from exc
+        if response.status_code >= 400:
+            raise TransportError(
+                f"chat request to {self.endpoint} returned {response.status_code}: "
+                f"{response.text[:500]}"
+            )
+
+        # A provider HTTP response body is the boundary (CLAUDE.md "tolerate at the
+        # boundary"); a malformed one is loud (TransportError), never coerced.
+        try:
+            data = response.json()
+            text = data["choices"][0]["message"]["content"]
+        except (ValueError, LookupError, TypeError) as exc:
+            raise TransportError(
+                f"malformed chat-completions response from {self.endpoint}: {exc}"
+            ) from exc
+        if not isinstance(text, str):
+            raise TransportError("chat-completions response had non-text content")
+
+        usage = data.get("usage")
+        return Completion(
+            text=text,
+            model=data.get("model"),
+            usage=TokenUsage(
+                prompt_tokens=usage.get("prompt_tokens"),
+                completion_tokens=usage.get("completion_tokens"),
+                total_tokens=usage.get("total_tokens"),
+            )
+            if isinstance(usage, dict)
+            else None,
+            raw=data,
+        )
+
+    async def aclose(self) -> None:
+        if self._owns_client:
+            await self._client.aclose()

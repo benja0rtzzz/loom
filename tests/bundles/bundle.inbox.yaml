@@ -1,0 +1,145 @@
+# Loom bundle — FULL fixture: INBOX / research triage agent
+#
+# Stress-test shape: `tiered` memory with a widened hot window and budget
+# (`retrieval` semantic recall is refused at load). A
+# `declarative` Singer tap projecting native Gmail fields by path, using
+# `api_token` auth passing the tap its OAuth material (extract provenance — ADR
+# 0001's full "Gmail case" — is refused at load). A mutating capability. Populates the fields the shape exercises; a
+# non-default `agents:` is refused at load.
+
+name: inbox-triage
+schema_version: v1
+
+# --- goal --------------------------------------------------------------------
+goal:
+  objectives:
+    important_backlog: "m.unread_important <= 5"
+    digest_volume: "m.email_volume_7d < 500"
+  evaluate_every: 15m
+
+# --- measures ------------------------------------------------------------------
+measures:
+  unread_important:
+    aggregation: count
+    filter: "type == 'email' && fields.important == true && fields.unread == true"
+    window: 24h
+    default: 0
+  email_volume_7d:
+    aggregation: count
+    filter: "type == 'email'"
+    window: 7d
+
+# --- behavior ------------------------------------------------------------------
+behavior:
+  directive: "A triage assistant that surfaces important email and drafts replies."
+  principles:
+    - "Never send outbound mail unattended — draft, don't dispatch."
+    - "Summarize a thread once; don't re-summarize on every poll."
+  personality: "efficient, neutral"
+
+# --- adapters --------------------------------------------------------------
+# gmail-inbox: projected fields only; Gmail's native IMPORTANT label stands in
+# for model-inferred priority until the extractor cascade is built.
+adapters:
+  - name: gmail-inbox
+    transport: singer
+    ingest:
+      durability: durable
+    auth:
+      type: api_token          # the OAuth material is passed through; the tap refreshes
+      secret_ref: "vault://gmail/oauth"
+    trigger:
+      mode: poll
+      interval: 15m
+    normalize:
+      mode: declarative
+      identity:
+        strategy: natural_key
+        key: ["$.thread_id", "$.message_id"]
+      timestamp_from: "$.internal_date"
+      type: email
+      fields:
+        subject: { path: "$.subject" }
+        sender: { path: "$.from.email" }
+        unread: { path: "$.unread_flag" }
+        important: { path: "$.labels.important" }
+      tags: ["inbox"]
+    catalog:
+      email: { subject: string, sender: string, unread: boolean, important: boolean }
+    options:
+      command: ["tap-gmail"]
+
+# --- memory (TieredMemory) --------------------------------------------------
+# Closest honored stand-in for `retrieval` (refused at load): a wide hot window.
+memory:
+  policy: tiered
+  token_budget: 12000
+  hot: 30
+
+# --- storage -------------------------------------------------------------------
+storage:
+  backend: sqlite
+  location: local
+  retention:
+    max_bytes: "500MB"
+    on_full: compact
+
+# --- capabilities ------------------------------------------------------------
+capabilities:
+  - method: archive_thread
+    risk: mutating
+    approval: auto              # mutating (unlike dangerous) may auto-approve
+    params_schema:
+      type: object
+      properties:
+        thread_id: { type: string }
+      required: ["thread_id"]
+    handler: "loom_inbox.actions:archive_thread"
+  - method: draft_reply
+    risk: mutating
+    approval: human
+    params_schema:
+      type: object
+      properties:
+        thread_id: { type: string }
+        body: { type: string }
+      required: ["thread_id", "body"]
+    condition: "m.unread_important < 20"
+    handler: "loom_inbox.actions:draft_reply"
+
+# --- inference -----------------------------------------------------------------
+inference:
+  provider: local
+  model: "foundation-models:on-device"
+  location: local
+  structured_output: prompt_fallback
+
+# --- limits --------------------------------------------------------------------
+limits:
+  max_tokens: 50000
+  max_calls: 300
+  window: 1d
+
+# --- output_schema ---------------------------------------------------------
+output_schema:
+  fields:
+    triage_action:
+      type: enum
+      values: ["reply", "archive", "escalate", "snooze"]
+      description: "The disposition recommended for the most important thread this cycle."
+    flagged_threads:
+      type: list
+      item_type: str
+      description: "Thread ids surfaced as important this cycle."
+  max_retries: 2
+
+# --- notifications -----------------------------------------------------------
+notifications:
+  backlog_critical:
+    when: "m.unread_important > 20"
+    severity: critical
+    cooldown: 2h
+
+# --- observability -------------------------------------------------------------
+observability:
+  stats: false

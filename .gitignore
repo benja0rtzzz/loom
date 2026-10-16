@@ -1,0 +1,13 @@
+# What a checkout may hold untracked: kinds.toml [tree] allow (ADR 0014); tests/test_kinds.py
+# keeps the two equal. Anything else is a stray file, which the Stop hook and pre-commit refuse.
+.venv
+.hypothesis
+.pytest_cache
+.ruff_cache
+.mypy_cache
+__pycache__
+.DS_Store
+.loom
+.claude/worktrees
+.claude/.cc-writes
+.claude/settings.local.json

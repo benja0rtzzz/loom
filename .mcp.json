@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "code-index": {
+      "type": "stdio",
+      "command": "loom-code-index",
+      "args": ["serve"]
+    }
+  }
+}
