@@ -1004,7 +1004,7 @@ class SqliteStorageBackend(StorageBackend):
             where.append("cycle_id = ?")
             params.append(cycle_id)
 
-        # `type`/`source`/`id`/`fields` are always fetched (bare, unaliased --
+        # `type`/`source`/`id`/`fields`/`unextracted` are always fetched (bare, unaliased --
         # harmless duplicate of a user-selected column) whenever there's a
         # filter, so `row_matches` (the ONE row-verdict decider, ADR 0004) can
         # always read them regardless of what the caller asked to see;
@@ -1012,7 +1012,7 @@ class SqliteStorageBackend(StorageBackend):
         # when already in `select` to avoid a pointless duplicate SQL column.
         internal = ["timestamp", "rowid"]
         if filter is not None:
-            internal += ["type", "source", "id", "fields"]
+            internal += ["type", "source", "id", "fields", "unextracted"]
         internal_cols = [c for c in internal if c not in select]
         sql = f"SELECT {', '.join(select_exprs + internal_cols)} FROM observations"
         if where:

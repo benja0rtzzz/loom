@@ -147,6 +147,11 @@ _atom = st.sampled_from(
         "fields.flag == true",
         "fields.flag != false",
         "fields.missing == 'x'",
+        "size(unextracted) > 0",  # a held field: no column to push, the verdict is celpy's alone
+        "'n' in unextracted",
+        "unextracted.n == 'no model'",  # the shapes `_column_ref` could mistake for `fields.n`'s generated column
+        "'no model' == unextracted.n",
+        "unextracted.n != 'no model'",
     ]
 )
 _expr = st.recursive(
@@ -162,6 +167,7 @@ _row = st.fixed_dictionaries(
     {
         "type": st.sampled_from(["a", "b", "c"]),
         "source": st.sampled_from(["s1", "s2"]),
+        "unextracted": st.sampled_from([{}, {"n": "no model"}, {"state": "no model", "n": "failed the check"}]),
         # Deliberately type-heterogeneous (and nullable) values: the superset claim
         # leans on SQLite affinity only ever WIDENING a match — a string "1" in a
         # numeric comparison, a 1.0 float against an int literal, an int 1 where a
@@ -183,7 +189,9 @@ _row = st.fixed_dictionaries(
 def test_narrowed_superset_of_celpy(rows, expr):
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
-    conn.execute("CREATE TABLE observations (source TEXT, id TEXT, type TEXT, timestamp TEXT, fields TEXT)")
+    conn.execute(
+        "CREATE TABLE observations (source TEXT, id TEXT, type TEXT, timestamp TEXT, fields TEXT, unextracted TEXT)"
+    )
     for path, col in _GCS.items():
         conn.execute(
             f"ALTER TABLE observations ADD COLUMN {col} "
@@ -191,8 +199,11 @@ def test_narrowed_superset_of_celpy(rows, expr):
         )
     for i, r in enumerate(rows):
         conn.execute(
-            "INSERT INTO observations VALUES (?, ?, ?, ?, ?)",
-            (r["source"], str(i), r["type"], "2026-01-01T00:00:00+00:00", json.dumps(r["fields"])),
+            "INSERT INTO observations VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                r["source"], str(i), r["type"], "2026-01-01T00:00:00+00:00",
+                json.dumps(r["fields"]), json.dumps(r["unextracted"]),
+            ),
         )
     program = compile_row_predicate(expr)
     accepted = {

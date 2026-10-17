@@ -213,11 +213,19 @@ def compile_row_predicate(expr: str | None):
 def row_matches(program, row: sqlite3.Row, fields: dict) -> bool:
     """THE row verdict. A CEL evaluation error (missing field, type mismatch) is
     a non-match, never an exception — a malformed row must not wedge compaction
-    or a measure refresh."""
+    or a measure refresh. The row must carry ``unextracted`` (the field -> reason
+    map of a held field, ADR 0001 §8): a filter reads the stored row, so a record
+    whose held field a later poll extracted stops matching while its row is in the
+    raw log. A rollup keeps what it counted (ADR 0004 §12), so an all-time count of
+    held records never clears for a compacted row, nor for a row first stored
+    under ``on_conflict: ignore``."""
     if program is None:
         return True
     activation = celpy.json_to_cel(
-        {"type": row["type"], "source": row["source"], "id": row["id"], "fields": fields}
+        {
+            "type": row["type"], "source": row["source"], "id": row["id"],
+            "fields": fields, "unextracted": json.loads(row["unextracted"]),
+        }
     )
     try:
         return bool(program.evaluate(activation))
@@ -414,7 +422,7 @@ def compact_observations(
     rows = conn.execute(
         # (timestamp, rowid)-ascending: the executor's last_value tie-break relies
         # on this order to reproduce the live engine's insertion-order tie rule.
-        "SELECT source, id, type, timestamp, fields FROM observations "
+        "SELECT source, id, type, timestamp, fields, unextracted FROM observations "
         "WHERE timestamp < ? ORDER BY timestamp, rowid",
         (cutoff_iso,),
     ).fetchall()
