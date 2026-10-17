@@ -18,6 +18,24 @@ from typing import Mapping, Sequence
 
 from ..errors import LoomError
 
+#: Env keys stripped from the child process unconditionally -- pinned from a
+#: probe of this worker's own (nested) session environment. See the
+#: "Nested-session hazard" note on `ClaudeCliTransport`; not a prefix
+#: wildcard, an exact, probed list, so an unrelated host-set `CLAUDE_*`
+#: variable survives.
+NESTED_SESSION_ENV_KEYS = frozenset(
+    {
+        "CLAUDECODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_CODE_EXECPATH",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_CODE_CHILD_SESSION",
+        "CLAUDE_PID",
+        "CLAUDE_EFFORT",
+        "AI_AGENT",
+    }
+)
+
 
 class ClaudeCliError(LoomError):
     """The CLI ran and failed (non-zero exit)."""

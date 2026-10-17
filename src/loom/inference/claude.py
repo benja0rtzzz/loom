@@ -19,6 +19,7 @@ import os
 import re
 from typing import Any, Mapping, Sequence
 
+from ..tools.claude_cli import NESTED_SESSION_ENV_KEYS as _NESTED_SESSION_ENV_KEYS
 from ..tools.claude_cli import ClaudeCliError, ClaudeCliNotFound, run_claude
 from .transport import ChatTransport
 from .types import Completion, Message, TokenUsage, TransportError
@@ -32,24 +33,6 @@ MIN_CLAUDE_VERSION = (2, 1, 229)
 
 #: Matches this host's observed `claude --version` output: "X.Y.Z (Claude Code)".
 _VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)")
-
-#: Env keys stripped from the child process unconditionally -- pinned from a
-#: probe of this worker's own (nested) session environment. See the
-#: "Nested-session hazard" note on `ClaudeCliTransport`; not a prefix
-#: wildcard, an exact, probed list, so an unrelated host-set `CLAUDE_*`
-#: variable survives.
-_NESTED_SESSION_ENV_KEYS = frozenset(
-    {
-        "CLAUDECODE",
-        "CLAUDE_CODE_ENTRYPOINT",
-        "CLAUDE_CODE_EXECPATH",
-        "CLAUDE_CODE_SESSION_ID",
-        "CLAUDE_CODE_CHILD_SESSION",
-        "CLAUDE_PID",
-        "CLAUDE_EFFORT",
-        "AI_AGENT",
-    }
-)
 
 
 def flatten_messages(messages: Sequence[Message]) -> tuple[str, str]:

@@ -33,7 +33,12 @@ class CodexCliNotFound(CodexCliError):
 
 
 class CodexCliTimeout(CodexCliError):
-    """The CLI exceeded the caller's deadline and was killed."""
+    """The CLI exceeded the caller's deadline and was killed. ``stdout`` and ``stderr``
+    hold what it had printed by then: a ``--json`` run has named its thread by the first line."""
+
+    def __init__(self, message: str, *, returncode: int | None = None, stderr: str = "", stdout: str = "") -> None:
+        super().__init__(message, returncode=returncode, stderr=stderr)
+        self.stdout = stdout
 
 
 @dataclass(frozen=True)
@@ -78,16 +83,35 @@ async def run_codex(
             f"codex binary {binary!r} not found; install codex-cli or pass `binary=`"
         ) from exc
 
+    out, err = bytearray(), bytearray()
+
+    async def pump(stream: asyncio.StreamReader, sink: bytearray) -> None:
+        while chunk := await stream.read(65536):
+            sink += chunk
+
+    async def feed() -> None:
+        if stdin is None:
+            return
+        try:
+            proc.stdin.write(stdin.encode())
+            await proc.stdin.drain()
+            proc.stdin.close()
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # the child exited before reading its prompt; its exit status says why
+
     try:
-        out, err = await asyncio.wait_for(
-            proc.communicate(stdin.encode() if stdin is not None else None),
+        await asyncio.wait_for(
+            asyncio.gather(feed(), pump(proc.stdout, out), pump(proc.stderr, err), proc.wait()),
             timeout=timeout,
         )
     except TimeoutError:
         proc.kill()
         await proc.wait()
         raise CodexCliTimeout(
-            f"codex call exceeded {timeout}s and was killed", returncode=None
+            f"codex call exceeded {timeout}s and was killed",
+            returncode=None,
+            stderr=err.decode(errors="replace"),
+            stdout=out.decode(errors="replace"),
         ) from None
 
     result = CodexResult(

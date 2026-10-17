@@ -8,14 +8,24 @@ primitive/transport split for :mod:`loom.inference.claude`, its own single
 caller today); or a coded capability handler a bundle names by dotted path
 (``files``, resolved at `Registry` build time via `Capability.handler` — see
 `src/loom/safety/registry.py`), which has exactly one caller by design but
-still isn't domain logic.
+still isn't domain logic. ``git`` reads a harness's staged change for both harnesses
+(:mod:`loom.harness`).
 """
 
-from .claude_cli import ClaudeCliError, ClaudeCliNotFound, ClaudeCliTimeout, ClaudeResult, run_claude
+from .claude_cli import (
+    NESTED_SESSION_ENV_KEYS,
+    ClaudeCliError,
+    ClaudeCliNotFound,
+    ClaudeCliTimeout,
+    ClaudeResult,
+    run_claude,
+)
 from .codex_cli import CodexCliError, CodexCliNotFound, CodexCliTimeout, CodexResult, run_codex
 from .files import FileAlreadyExists, FileToolError, PathEscapesDirectory, write_text_file
+from .git import GitError, NotAWorktree, require_worktree, staged_change
 
 __all__ = [
+    "NESTED_SESSION_ENV_KEYS",
     "ClaudeCliError",
     "ClaudeCliNotFound",
     "ClaudeCliTimeout",
@@ -30,4 +40,8 @@ __all__ = [
     "FileToolError",
     "PathEscapesDirectory",
     "write_text_file",
+    "GitError",
+    "NotAWorktree",
+    "require_worktree",
+    "staged_change",
 ]
