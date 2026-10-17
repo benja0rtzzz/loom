@@ -38,10 +38,11 @@ does.
    behind the code migrates once, at bootstrap, in one transaction. A table whose `CHECK` must widen
    is rebuilt keeping every row and its AUTOINCREMENT mark; a new column is an
    `ALTER TABLE ADD COLUMN` where old rows read NULL, or a `NOT NULL` default where NULL would
-   misread; a new table needs only the version bump. The table list and the migration steps are the
-   DDL in `src/loom/storage/sqlite_backend.py` and `src/loom/audit/ledger.py`.
-10. **The Agent API opens the store read-only and never migrates it:** a store behind the version
-    reads as not ready, like a missing one, until a cycle migrates it.
+   misread; a new table needs only the version bump. The DDL is in
+   `src/loom/storage/sqlite_backend.py` and `src/loom/audit/ledger.py`.
+10. **The Agent API reads the store read-only, writes only through commands and approvals, and
+    never creates or migrates it:** a missing store, or one behind the version, reads as not ready
+    until a cycle does.
 
 **Verify.** `tests/test_storage.py::test_generated_column_indexed_paths`,
 `tests/test_storage.py::test_bootstrap_reconciles_columns`,
@@ -57,4 +58,5 @@ does.
 `tests/test_storage.py::test_retention_breaker_compact_rolls_up`,
 `tests/test_storage_migration.py::test_old_store_rebuilt_once`,
 `tests/test_storage_migration.py::test_v5_gains_extracted_keeps_rows`,
-`tests/test_api_lazy_storage.py::test_store_behind_version_reads_empty`.
+`tests/test_api_lazy_storage.py::test_store_behind_version_reads_empty`,
+`tests/test_api_intake.py::test_server_adds_only_to_a_ready_store`.

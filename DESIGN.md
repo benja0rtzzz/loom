@@ -70,7 +70,7 @@ are ADR 0001's — see
 
 ### Triggers (per adapter, declared in config; orchestrator just follows)
 - **poll** — pull on a schedule.
-- **push** — service calls a shared webhook receiver that routes to the adapter.
+- **push** — an app hands records to one shared write naming the source.
 - **stream** — long-lived listener / tail (live output).
 
 A bundle inherits the union of its adapters' triggers.
@@ -330,10 +330,10 @@ touching the engine.
   only those (a GraphQL-shaped read layer). Which fields an app shows is the *app's* choice,
   so there is no declared output-view config; the projection lives with the consumer.
 - **Writes are one generic POST, not GraphQL mutations.** A single endpoint dispatches on
-  a discriminator in the body: ingest is `POST /observations` keyed on `type` (the adapter
-  catalog is its schema — ADR 0001); actions are `method` + `params` keyed on the per-bundle
-  capability registry (the registry is its schema). This is JSON-RPC's shape, and MCP is
-  JSON-RPC 2.0 — the same shape Loom already speaks on the *input* seam
+  a discriminator in the body: ingest is `POST /observations`, whose records name their
+  source and pass that source's recipe (ADR 0001); actions are `method` + `params` keyed
+  on the per-bundle capability registry (the registry is its schema). This is JSON-RPC's
+  shape, and MCP is JSON-RPC 2.0 — the same shape Loom already speaks on the *input* seam
   (`AdapterConfig.transport: mcp`) — so the write surface is already right if Loom is ever
   an MCP server. GraphQL mutations were rejected for a structural reason, not taste: a
   GraphQL schema is static and introspected, while the capability registry is per-bundle

@@ -22,11 +22,11 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict
 
 from ..contracts.action import ApprovalMode, RiskTier
-from ..contracts.adapter import AuthType, Transport
+from ..contracts.adapter import AdapterConfig, AuthType, Transport, TriggerMode
 from ..contracts.bundle import Aggregation, Bundle, Period
 from ..contracts.duration import Duration
 
-__all__ = ["BundleDefinitionView", "definition_view"]
+__all__ = ["BundleDefinitionView", "definition_view", "fetch_transport"]
 
 
 class ObjectiveView(BaseModel):
@@ -69,7 +69,7 @@ class DataSourceView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str
-    transport: Transport
+    transport: Transport | None  # `None`: a push adapter fetches nothing (`fetch_transport`)
     auth_type: AuthType
 
 
@@ -129,6 +129,12 @@ class BundleDefinitionView(BaseModel):
     inference: InferenceView
 
 
+def fetch_transport(adapter: AdapterConfig) -> Transport | None:
+    """How `adapter` is fetched, or `None` when nothing is: a `trigger: push` adapter
+    sets no transport (its records are handed in), so the default it carries is no answer."""
+    return None if adapter.trigger.mode is TriggerMode.push else adapter.transport
+
+
 def definition_view(bundle: Bundle) -> BundleDefinitionView:
     """`bundle` -> the redacted client-facing view. Field-by-field, never a
     dump of the whole model (module docstring) -- this function is the one
@@ -157,7 +163,7 @@ def definition_view(bundle: Bundle) -> BundleDefinitionView:
         },
         timezone=bundle.timezone,
         sources=[
-            DataSourceView(name=a.name, transport=a.transport, auth_type=a.auth.type)
+            DataSourceView(name=a.name, transport=fetch_transport(a), auth_type=a.auth.type)
             for a in bundle.adapters
         ],
         capabilities=[

@@ -4,8 +4,7 @@ In-app `ChatTransport` over Apple Foundation Models, for a host that can't
 run a local server (an iPhone app -- see `../CHARTER.md` for why this is a
 provider, not a bridge). Names `loom` without a commit (the host app pins
 Loom; "For hosts" below says how to source it) and imports only its public
-contracts (`src/loom/inference/transport.py`, `src/loom/contracts/bundle.py`).
-It is proven against Loom on the device it targets.
+contracts (`src/loom/inference/{transport,schema}.py`, `src/loom/contracts/bundle.py`).
 
 ## For hosts: source Loom yourself
 
@@ -36,6 +35,13 @@ status-code -> error mapping, and the `ctypes` signature contract in
 `_bindings.py` against `native/build.sh macos`'s built library symbols
 (`dlopen`+`dlsym` only, nothing called).
 
+## Structured output
+
+`AppleFoundationModelsTransport(bundle=bundle)` builds the bundle's emission
+schema natively once, at setup; if that fails or `_schema.py` can't map it,
+every request uses `prompt_fallback` (so does a later native `invalid_schema`);
+`fallback_reason` (also logged) says why.
+
 ## Bounded wait
 
 Each native request (the answer, and each token count behind `usage`) waits
@@ -43,8 +49,7 @@ at most `timeout` seconds (a constructor option, default 120; on-device
 answers take 7-8 s). Past it the task is cancelled once and
 `RequestTimeoutError` (a `TransportError` naming `timeout` and the limit) is
 raised, so a host's cycle ends loudly instead of hanging; a count that times
-out only makes `usage` `None`. What happens to a late callback and the refs the
-abandoned task still uses is `transport.py`'s.
+out only makes `usage` `None`.
 
 ## Build the native library
 
@@ -53,12 +58,12 @@ native/build.sh macos   # for tests/test_bindings_contract.py
 native/build.sh ios     # for a host app's device + Simulator build
 ```
 
-Both clone+pin `apple/python-apple-fm-sdk` into a gitignored cache on first
-use (needs network then). `macos` prints a `.framework` path; `ios` builds
+Both clone+pin `apple/python-apple-fm-sdk` into a gitignored cache (needs
+network the first time). `macos` prints a `.framework` path; `ios` builds
 both a device slice (`iphoneos` arm64) and a Simulator slice
 (`iphonesimulator` arm64 + x86_64) and prints the path to the combined
 `FoundationModelsC.xcframework`. Building for the Simulator is allowed;
-running the model there is not (see "Device-only constraint" above).
+running the model there is not.
 
 Every build is restamped from Apple's own product name to
 `FoundationModelsC` (`native/build.sh` says why).
@@ -66,8 +71,7 @@ Every build is restamped from Apple's own product name to
 ## Host lookup
 
 A host app embeds and signs `FoundationModelsC.xcframework`'s resolved
-framework in its own `Frameworks/` directory, same as any other embedded
-dynamic framework. `FoundationModelsLibrary.load()`
+framework in its own `Frameworks/` directory. `FoundationModelsLibrary.load()`
 (`src/loom_apple_fm/_bindings.py`) finds it there by default: it walks up
 from its own file to the first `*.app` ancestor -- the main bundle --
 which works under embedded CPython on iOS because this package's files ship

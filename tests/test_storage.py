@@ -1910,6 +1910,34 @@ def test_tombstones_outlive_frequent_sweeps(tmp_path, monkeypatch):
     b.close()
 
 
+def test_rolled_up_lookup_is_a_read(tmp_path, monkeypatch):
+    # `core` asks `is_rolled_up` before extracting; the refresh that keeps a
+    # tombstone alive stays with the write that drops the record. Fails if the
+    # lookup touches the key (its generation would move from 1 to 2).
+    measures = {"n": MeasureSpec(aggregation=Aggregation.count, filter="type == 'obs'")}
+    b = SqliteStorageBackend(_bundle(measures=measures), base_dir=tmp_path)
+    now = datetime.now(timezone.utc)
+    clock = _fake_clock(monkeypatch, now)
+    old = now - timedelta(days=10)
+
+    def sweep(new_id: str) -> None:
+        clock["now"] += timedelta(days=2)
+        b.write_envelope(_envelope(new_id, ts=old), OnConflict.update)
+        b.compact(measures, now - timedelta(days=1))
+
+    b.write_envelope(_envelope("kept", ts=old), OnConflict.update)
+    b.write_envelope(_envelope("live", ts=now), OnConflict.update)
+    sweep("s1")
+    sweep("s2")  # generation 2 now; "kept" was last seen in 1
+
+    assert b.is_rolled_up("src", "kept") is True
+    assert b.is_rolled_up("src", "live") is False  # a stored row is not a tombstone
+    assert b.is_rolled_up("src", "never") is False
+    gen = b._conn.execute("SELECT seen_gen FROM _rolled_up_keys WHERE id = 'kept'").fetchone()[0]
+    assert gen == 1
+    b.close()
+
+
 _RAW_WINDOW_1D = StorageConfig(retention=RetentionSpec(raw_window="1d"))
 
 

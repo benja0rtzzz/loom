@@ -22,7 +22,7 @@ from enum import Enum
 from typing import Any
 from zoneinfo import available_timezones
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SerializerFunctionWrapHandler, model_serializer, model_validator
 
 from . import process_probe
 from .duration import Duration
@@ -66,7 +66,7 @@ class OnConflict(str, Enum):
 
 class TriggerMode(str, Enum):
     poll = "poll"
-    push = "push"
+    push = "push"  # an app hands records to POST /observations naming the adapter; Loom fetches nothing
     stream = "stream"
 
 
@@ -80,15 +80,31 @@ class TriggerSpec(BaseModel):
         "one heartbeat cycle polls each adapter once, so an interval other than "
         "goal.evaluate_every (shorter or longer) is refused at load.",
     )
-    route: str | None = Field(default=None, description="push mode: webhook path.")
     options: dict = Field(default_factory=dict, description="stream/other config.")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _route_is_gone(cls, data: Any) -> Any:
+        # A removed field is refused with what replaced it, not left to `extra="forbid"`'s
+        # bare "extra inputs are not permitted": a bundle written for a webhook path learns
+        # where its records go now (ADR 0007 §7).
+        if isinstance(data, dict) and "route" in data:
+            raise ValueError(
+                "trigger.route is removed: an app hands records to one shared write, "
+                "POST /observations (Commands.add_observations in-process), naming the "
+                "adapter -- set trigger mode 'push' and remove route"
+            )
+        return data
 
     @model_validator(mode="after")
     def _mode_requirements(self) -> TriggerSpec:
         if self.mode is TriggerMode.poll and self.interval is None:
             raise ValueError("trigger mode 'poll' requires an interval")
-        if self.mode is TriggerMode.push and not self.route:
-            raise ValueError("trigger mode 'push' requires a route")
+        if self.mode is TriggerMode.push and self.interval is not None:
+            raise ValueError(
+                "trigger mode 'push' has no cadence (records arrive when an app posts them): "
+                "remove interval"
+            )
         return self
 
 
@@ -463,7 +479,9 @@ class AdapterConfig(BaseModel):
 
     name: str
     transport: Transport = Field(
-        default=Transport.native, description="How records are fetched; orthogonal to normalization."
+        default=Transport.native,
+        description="How records are fetched; orthogonal to normalization. A `trigger: push` "
+        "adapter fetches nothing (an app hands it records), so it declares none: leave this out.",
     )
     ingest: IngestSpec | None = Field(
         default=None,
@@ -490,7 +508,8 @@ class AdapterConfig(BaseModel):
         "naming an undeclared stream is skipped, never stored: counted per cycle and kept "
         "durably with it (ADR 0005 §6), never silently lost. '.' is "
         "refused in both adapter and stream names (it is how a stored source is split back "
-        "apart). Empty (default) keeps today's single-normalize adapter unchanged.",
+        "apart). Empty (default) keeps today's single-normalize adapter unchanged; a "
+        "`trigger: push` adapter declares none.",
     )
     catalog: dict[str, dict[str, Any]] = Field(
         default_factory=dict,
@@ -506,8 +525,17 @@ class AdapterConfig(BaseModel):
         description="Adapter-specific settings; keys the transport's adapter does not "
         "read are refused at load (`HONORED_OPTIONS`), and so is a missing required one: "
         "'native' needs `path`, 'singer' a non-empty `command` argv list. A native "
-        "`format` must be one it reads (`NATIVE_FORMATS`).",
+        "`format` must be one it reads (`NATIVE_FORMATS`). A `trigger: push` adapter takes none.",
     )
+
+    @model_serializer(mode="wrap")
+    def _push_dumps_no_transport(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        # A push adapter may set no transport, so its dump must not carry the default one:
+        # what a bundle dumps loads again.
+        data = handler(self)
+        if self.trigger.mode is TriggerMode.push:
+            data.pop("transport", None)
+        return data
 
     def recipes(self) -> list[tuple[str, NormalizeSpec, IngestSpec]]:
         """(label, normalize, ingest) pairs: the single top-level pair (label
@@ -588,10 +616,8 @@ class AdapterConfig(BaseModel):
         refused: list[str] = []
         if self.transport is Transport.mcp:
             refused.append("transport 'mcp' has no runtime reader yet")
-        if self.trigger.mode is not TriggerMode.poll:
-            refused.append(f"trigger.mode {self.trigger.mode.value!r} has no runtime reader yet")
-        if self.trigger.route is not None:
-            refused.append("trigger.route has no runtime reader yet")
+        if self.trigger.mode is TriggerMode.stream:
+            refused.append("trigger.mode 'stream' has no runtime reader yet")
         if self.trigger.options:
             refused.append("trigger.options has no runtime reader yet")
         # Native reads no credential at all, so its auth is a contradiction
@@ -729,6 +755,33 @@ class AdapterConfig(BaseModel):
         # `SingerAdapter`), mirrored here: it is a bundle error, not an environment
         # fact, so it fails the load instead of skipping every cycle or
         # crashing the build. `tests/test_refusals.py` pins the parity.
+        if self.trigger.mode is TriggerMode.push:
+            # Records are handed in (`core/intake.py`) and nothing is fetched: a push adapter
+            # reads no transport, option or stream, and no credential. Each spelling is refused
+            # rather than left to do nothing (ADR 0007 §7).
+            if "transport" in self.model_fields_set:
+                raise ValueError(
+                    f"adapter '{self.name}': trigger mode 'push' hands records in and Loom "
+                    f"fetches nothing for it, so transport {self.transport.value!r} cannot be "
+                    "honored: remove transport"
+                )
+            if self.options:
+                raise ValueError(
+                    f"adapter '{self.name}': trigger mode 'push' reads no options, so options "
+                    f"{sorted(self.options)} cannot be honored: remove them"
+                )
+            if self.streams:
+                raise ValueError(
+                    f"adapter '{self.name}': trigger mode 'push' takes one recipe, so streams "
+                    f"{sorted(self.streams)} cannot be honored: remove streams, or declare one "
+                    "push adapter per source"
+                )
+            if self.auth.type is not AuthType.none:
+                raise ValueError(
+                    f"adapter '{self.name}': trigger mode 'push' reads no credential, so "
+                    f"auth.type {self.auth.type.value!r} cannot be honored: remove auth"
+                )
+            return self
         if self.transport is Transport.native:
             if not self.options.get("path"):
                 raise ValueError(
@@ -799,6 +852,12 @@ class AdapterConfig(BaseModel):
                     "normalize.identity.strategy 'ephemeral' (every record gets a fresh random "
                     "id, so no two collide): use identity strategy content or natural_key, or "
                     "remove on_conflict"
+                )
+            if self.trigger.mode is TriggerMode.push and spec.identity.strategy is IdentityStrategy.ephemeral:
+                raise ValueError(
+                    f"adapter {where}: trigger mode 'push' with identity strategy 'ephemeral' cannot "
+                    "make a resend a no-op (every record gets a fresh random id, so a resent record "
+                    "is stored again): use identity strategy natural_key or content"
                 )
             if self.catalog and spec.type is not None and spec.type not in self.catalog:
                 raise ValueError(

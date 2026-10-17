@@ -17,6 +17,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from collections.abc import Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
@@ -27,6 +28,7 @@ from ..contracts.envelope import Envelope
 from ..contracts.runtime import Notification
 from ..errors import LoomError
 from .records import (
+    CycleCommandRecord,
     CycleRecord,
     DeliveryRecord,
     LimitTripRecord,
@@ -55,6 +57,22 @@ class StorageFull(LoomError):
     disk usage is at/over ``retention.max_bytes`` and ``retention.on_full`` is
     ``'block'``. Raised by ``write_envelope`` before the write reaches
     the connection — never after a partial write."""
+
+
+class CycleRunning(LoomError):
+    """A cycle was asked for while another holds the store's cycle lock, in this
+    process or any other (`StorageBackend.hold_cycle`): refused, never queued.
+    `cycle_id` names the running one, which `GET /cycles/{id}` reads."""
+
+    def __init__(self, cycle_id: str) -> None:
+        super().__init__(f"cycle {cycle_id} is running; resend once it has ended")
+        self.cycle_id = cycle_id
+
+
+class CycleLockUnavailable(LoomError):
+    """The store's cycle lock, or its add lock, cannot be taken on this platform, so no cycle
+    or add may start on it: refused with the reason, never run unguarded (ADR 0012 §2: refuse
+    where a capability is missing)."""
 
 
 @dataclass(frozen=True)
@@ -183,6 +201,13 @@ class StorageBackend(ABC):
 
     @abstractmethod
     def get_envelope(self, source: str, id: str) -> Envelope | None: ...
+
+    @abstractmethod
+    def is_rolled_up(self, source: str, id: str) -> bool:
+        """True when ``(source, id)`` is tombstoned: its row rolled up
+        (`rollup._tombstone`) and ``write_envelope`` drops a record with that key.
+        A key search, never a scan, and a pure read: only a write refreshes a
+        tombstone."""
 
     @abstractmethod
     def last_observation_at(self) -> datetime | None:
@@ -574,6 +599,40 @@ class StorageBackend(ABC):
         """What ``cycle_id`` skipped, one `SkipRecord` per
         `(adapter, stream)` ordered by adapter then stream; empty for a cycle
         that skipped nothing, or one with no `write_cycle_record` row at all."""
+
+    # --- the cycle lock ----------------------------------------------------------------
+    @abstractmethod
+    def hold_cycle(self, cycle_id: str) -> AbstractContextManager[None]:
+        """Hold this store's one-cycle-at-a-time lock as ``cycle_id`` for the
+        ``with`` block, or raise `CycleRunning` naming the cycle that holds it.
+        The lock outlives no process (a crash frees it) and is never waited on.
+        `core.loop.run_cycle` takes it for its whole turn, so every path that
+        runs a cycle passes it; the same process asking again for the id it
+        holds passes through (`core.commands` claims its key under the lock)."""
+
+    @abstractmethod
+    def hold_add(self) -> AbstractAsyncContextManager[None]:
+        """Hold this store's one-add-at-a-time lock for the ``async with`` block, waiting for
+        any other add on it, in this process or another (`core.intake` takes it for a whole
+        call). Never the cycle lock: an add lands while a cycle runs. A crash frees it."""
+
+    # --- cycle commands (a keyed run-now, `core.commands`) --------------------------
+    @abstractmethod
+    def claim_cycle_command(self, key: str, cycle_id: str, *, started_at: datetime) -> None:
+        """Record that the command ``key`` runs ``cycle_id``. One command per key and
+        one per cycle by construction: a key or a cycle already claimed raises
+        ``ValueError``, so a second cycle for the same command cannot be written.
+        Kept as long as the store: a row is a key and two timestamps, and the
+        cycle records it joins are never rolled up (ADR 0005 §2)."""
+
+    @abstractmethod
+    def finish_cycle_command(self, key: str, *, finished_at: datetime, error: str | None = None) -> None:
+        """Mark the claimed ``key`` ended, ``error`` the failure text when the cycle
+        raised. ``ValueError`` for a key never claimed or already finished."""
+
+    @abstractmethod
+    def get_cycle_command(self, key: str) -> CycleCommandRecord | None:
+        """The command recorded under ``key``, or ``None``."""
 
     @abstractmethod
     def get_revision(self, revision: str) -> RevisionRecord | None:

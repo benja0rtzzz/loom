@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 import loom.api.__main__ as api_main
+from loom.api.commands import AddObservationsRequest
 from loom.api.lifecycle import ReleaseRequest
 from loom.contracts.action import Principal
 
@@ -59,6 +60,15 @@ def test_release_body_client_actor() -> None:
     section = _security_section()
     assert "no authentication" in section
     assert "client-asserted" in section
+
+
+def test_add_body_carries_no_actor() -> None:
+    # The page says anything that reaches the port can add observations, spending extraction calls
+    # within `limits`: the body is the adapter and its records, so no actor or credential rides on
+    # it. Growing it means re-reading the section.
+    assert set(AddObservationsRequest.model_fields) == {"adapter", "records"}
+    section = _security_section()
+    assert "`POST /observations`" in section and "extraction calls" in section
 
 
 class _Closable:

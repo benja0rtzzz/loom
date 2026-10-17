@@ -295,3 +295,22 @@ class CycleRecord(BaseModel):
     @classmethod
     def _require_utc(cls, dt: datetime) -> datetime:
         return require_utc(dt)  # type: ignore[return-value]
+
+
+class CycleCommandRecord(BaseModel):
+    """A keyed run-now command (`core.commands`) and how it ended: the cycle it
+    ran under, and `finished_at`/`error`. `finished_at` is `None` while the
+    cycle runs, and for good when the process died before ending it; `error` is
+    set only with `finished_at` (the table's CHECK), the failure text a cycle
+    leaves no record to carry when it raised before measuring."""
+
+    key: str
+    cycle_id: str
+    started_at: datetime
+    finished_at: datetime | None = None
+    error: str | None = None
+
+    @field_validator("started_at", "finished_at")
+    @classmethod
+    def _require_utc(cls, dt: datetime | None) -> datetime | None:
+        return require_utc(dt)

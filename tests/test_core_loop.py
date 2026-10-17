@@ -1037,6 +1037,8 @@ async def test_repoll_changed_text_re_extracts(tmp_path):
 
 
 async def test_held_field_retried_next_poll(tmp_path):
+    # A field the model failed on is final for that text: the next poll of it spends no call.
+    # Only changed text asks again, and then for the held field alone.
     bundle = _bundle()
     storage, _, _ = wire(tmp_path / "db", bundle)
     adapter = _fs_extraction_adapter(tmp_path / "in", {"p1": _PURCHASE_TEXT})
@@ -1048,6 +1050,10 @@ async def test_held_field_retried_next_poll(tmp_path):
     held = await _stored_purchase(storage, adapter)
     assert set(held.fields) == {"amount"} and set(held.unextracted) == {"merchant"}
     await _poll(adapter, storage, bundle, transport, "c2")
+    assert len(transport.calls) == 1  # same text, already failed on: no second call
+    assert (await _stored_purchase(storage, adapter)).unextracted == held.unextracted
+    (tmp_path / "in" / "p1.txt").write_text("Paid $45.00 to Acme Corp on Tuesday.")
+    await _poll(adapter, storage, bundle, transport, "c3")
 
     env = await _stored_purchase(storage, adapter)
     assert env.fields == {"amount": 45.0, "merchant": "Acme Corp"}
@@ -1056,15 +1062,32 @@ async def test_held_field_retried_next_poll(tmp_path):
     assert "the purchase amount" not in transport.calls[1][0].content
 
 
+async def test_outage_hold_heals_next_poll(tmp_path):
+    # A hold for want of an answer (the endpoint was down) is not final: the next poll asks again.
+    bundle = _bundle()
+    storage, _, _ = wire(tmp_path / "db", bundle)
+    adapter = _fs_extraction_adapter(tmp_path / "in", {"p1": _PURCHASE_TEXT})
+    transport = _ScriptedTransport([_AMOUNT_AND_MERCHANT])
+
+    await _poll(adapter, storage, bundle, _DownTransport(), "c1")
+    assert set((await _stored_purchase(storage, adapter)).unextracted) == {"amount", "merchant"}
+    await _poll(adapter, storage, bundle, transport, "c2")
+
+    env = await _stored_purchase(storage, adapter)
+    assert env.fields == {"amount": 45.0, "merchant": "Acme Corp"} and env.unextracted == {}
+    assert len(transport.calls) == 1
+
+
 async def test_repoll_outage_keeps_values(tmp_path):
     # Without the reuse, the record would be overwritten (`on_conflict: update`)
     # by one that has lost the good value to the outage -- downgraded. Here
-    # `merchant` was never read, so it alone is held, with the error.
+    # `merchant` was never read and its text has since changed, so it alone is asked and held.
     bundle = _bundle()
     storage, _, _ = wire(tmp_path / "db", bundle)
     adapter = _fs_extraction_adapter(tmp_path / "in", {"p1": _PURCHASE_TEXT})
 
     await _poll(adapter, storage, bundle, _ScriptedTransport(['{"amount": 45.0}']), "c1")
+    (tmp_path / "in" / "p1.txt").write_text("Paid $45.00 to Acme Corp on Tuesday.")
     down = _DownTransport()
     await _poll(adapter, storage, bundle, down, "c2")
 

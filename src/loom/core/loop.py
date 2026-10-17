@@ -17,6 +17,8 @@ Delivery (ADR 0010 §1) sends each cooldown-survivor once per channel via
 
 from __future__ import annotations
 
+import functools
+import hashlib
 import json
 import math
 import re
@@ -88,7 +90,12 @@ from ..util.cel_lock import CEL_COMPILE_LOCK
 from ..util.time import now_utc
 from .definition import definition_view
 
-__all__ = ["CycleResult", "run_cycle"]
+__all__ = ["CycleResult", "new_cycle_id", "run_cycle"]
+
+
+def new_cycle_id() -> str:
+    """The id one `run_cycle` turn runs under: minted here unless the caller names it."""
+    return f"cycle-{uuid.uuid4().hex}"
 
 
 @dataclass(frozen=True)
@@ -110,6 +117,21 @@ class CycleResult:
     last_notified: dict[str, datetime]
     limits: LimitsDecision
     status: AgentStatus
+
+
+def record_limit_trip(
+    storage: StorageBackend, bundle: Bundle, decision: LimitsDecision, now: datetime, cycle_id: str | None
+) -> None:
+    """Write the durable row for a tripped breaker; `check_limits` always sets both `cap`
+    and `reason` on a tripped decision (`safety/limits.py`). `cycle_id` is `None` for a
+    trip outside any cycle (`core.intake`)."""
+    assert decision.cap is not None and decision.reason is not None
+    storage.write_limit_trip(
+        LimitTripRecord(
+            timestamp=now, cap=decision.cap, window=bundle.limits.window, reason=decision.reason,
+            cycle_id=cycle_id,
+        )
+    )
 
 
 def _stream_of(envelope: Envelope) -> str:
@@ -146,6 +168,69 @@ def _tally_skip(
     )
 
 
+async def ingest_envelope(
+    envelope: Envelope,
+    config: AdapterConfig,
+    storage: StorageBackend,
+    *,
+    bundle: Bundle | None,
+    transport: ChatTransport | None,
+    now: datetime | None,
+    extraction_now: datetime,
+    cycle_id: str | None,
+    extraction_cycle_id: str | None,
+    skip_identical: bool = False,
+) -> tuple[Envelope, LimitsDecision | None] | None:
+    """The one step from a gated envelope to a stored row, shared by a fetched record
+    (`_consume`) and a handed-in one (`core.intake`): resolve its pending extraction
+    against its text (ADR 0001 §8, `limits` counting every call), then `write_envelope`.
+    Returns the envelope as stored and the breaker trip an extraction call hit, if any;
+    `None` when its stream is one `config` never declared (nothing is stored).
+    `cycle_id` stamps the row and `extraction_cycle_id` each extraction's ledger row; a
+    caller outside any cycle passes `None` for both (ADR 0013 §6).
+
+    `skip_identical` leaves a stored row alone when this record says nothing it does not
+    already say. A fetch rewrites its row every cycle (the row names the cycle that last
+    saw it) so it keeps the default; a resend must not move `ingested_at` or the cycle."""
+    recipe = _recipe_for(config, envelope)
+    if recipe is None:
+        return None
+    normalize, ingest = recipe
+    stored = (
+        storage.get_envelope(envelope.source, envelope.id)
+        if skip_identical or envelope.pending_extraction is not None
+        else None
+    )
+    tripped = None
+    if envelope.pending_extraction is not None:
+        envelope, tripped = await _resolve_extraction(
+            envelope,
+            envelope.pending_extraction,
+            adapter_config=config,
+            normalize=normalize,
+            transport=transport,
+            storage=storage,
+            bundle=bundle,
+            now=extraction_now,
+            cycle_id=extraction_cycle_id,
+            stored=stored,
+            on_conflict=ingest.on_conflict,
+        )
+    if not (skip_identical and stored is not None and _same_record(envelope, stored)):
+        storage.write_envelope(envelope, ingest.on_conflict, now=now, cycle_id=cycle_id)
+    return envelope, tripped
+
+
+def _same_record(new: Envelope, stored: Envelope) -> bool:
+    """Whether `new` is the record `stored` already holds: every field but `ingested_at`
+    (stamped on arrival) and, when neither source had an event time, `timestamp` (it is
+    that arrival time, imputed)."""
+    ignored = {"ingested_at"}
+    if new.timestamp_imputed and stored.timestamp_imputed:
+        ignored.add("timestamp")
+    return new.model_dump(exclude=ignored) == stored.model_dump(exclude=ignored)
+
+
 async def _consume(
     adapters: Sequence[Adapter],
     storage: StorageBackend,
@@ -164,9 +249,10 @@ async def _consume(
 
     `adapters` are already-constructed `Adapter` instances — mapping
     `bundle.adapters` config (transport/source -> concrete class, a
-    subprocess tap, a push HTTP receiver) to instances is a separate, unbuilt
+    subprocess tap) to instances is a separate, unbuilt
     concern (only `FilesystemPollAdapter` exists today); this loop consumes
-    whatever the caller wires up, it doesn't construct it. `now` is the cycle
+    whatever the caller wires up, it doesn't construct it. A `trigger: push`
+    adapter has no instance: its records are handed in (`core.intake`). `now` is the cycle
     clock the store's retention sweeps run on (a `--now` replay sweeps as
     that day did). `cycle_id` is `run_cycle`'s own minted id,
     passed straight through to every `write_envelope` call — never read off
@@ -187,7 +273,8 @@ async def _consume(
     every file each cycle), so the stored envelope is read first and handed
     to `_resolve_extraction`: a value that still checks is reused, and under
     `on_conflict: ignore` a stored record skips extraction -- no model call
-    spent, no good value overwritten by a held one.
+    spent, no good value overwritten by a held one. A tombstoned key (its row
+    rolled up) is held the same way, without a call: the store drops the record.
     """
     consumed = 0
     skips: dict[tuple[str, str], SkipRecord] = {}
@@ -201,31 +288,20 @@ async def _consume(
                 _tally_skip(skips, adapter.config.name, item.stream, item.record_id)
                 continue
             envelope = item
-            recipe = _recipe_for(adapter.config, envelope)
-            if recipe is None:
+            ingested = await ingest_envelope(
+                envelope, adapter.config, storage, bundle=bundle, transport=transport, now=now,
+                extraction_now=extraction_now, cycle_id=cycle_id,
+                extraction_cycle_id=extraction_cycle_id,
+            )
+            if ingested is None:
                 # A host adapter's own code built an Envelope naming a stream the
                 # bundle never declared: the same skip as a tap's undeclared
                 # stream -- counted and kept durably, never stored,
                 # never a crash on a lookup into `config.streams`.
                 _tally_skip(skips, adapter.config.name, _stream_of(envelope), envelope.id)
                 continue
-            normalize, ingest = recipe
-            if envelope.pending_extraction is not None:
-                envelope, tripped = await _resolve_extraction(
-                    envelope,
-                    envelope.pending_extraction,
-                    adapter_config=adapter.config,
-                    normalize=normalize,
-                    transport=transport,
-                    storage=storage,
-                    bundle=bundle,
-                    now=extraction_now,
-                    cycle_id=extraction_cycle_id,
-                    stored=storage.get_envelope(envelope.source, envelope.id),
-                    on_conflict=ingest.on_conflict,
-                )
-                limits_trip = limits_trip or tripped
-            storage.write_envelope(envelope, ingest.on_conflict, now=now, cycle_id=cycle_id)
+            envelope, tripped = ingested
+            limits_trip = limits_trip or tripped
             consumed += 1
             if last_signal_at is None or envelope.timestamp > last_signal_at:
                 last_signal_at = envelope.timestamp
@@ -452,6 +528,15 @@ def _catalog_type(adapter_config: AdapterConfig, type_: str, field_name: str) ->
     return field_map.get(field_name) if field_map is not None else None
 
 
+def _text_mark(text: str) -> str:
+    """What ends the reason of a field the model failed on (the reply did not match, gave
+    no value, or failed the check): a digest of that text, the only trace of it a store keeps.
+    A held field with no mark, or another text's, failed for want of a model or a transport
+    (no model, an error, the breaker) or on text since changed, so it is asked again; a
+    marked one is final for this text and spends no further call."""
+    return f" [text {hashlib.sha256(text.encode()).hexdigest()[:12]}]"
+
+
 async def _resolve_extraction(
     envelope: Envelope,
     pending_extraction: PendingExtraction,
@@ -462,7 +547,7 @@ async def _resolve_extraction(
     storage: StorageBackend,
     bundle: Bundle | None,
     now: datetime,
-    cycle_id: str,
+    cycle_id: str | None,
     stored: Envelope | None,
     on_conflict: OnConflict,
 ) -> tuple[Envelope, LimitsDecision | None]:
@@ -474,13 +559,15 @@ async def _resolve_extraction(
     field is left out. Returns the envelope and the breaker decision when an
     extraction call was blocked by `limits` (`None` otherwise).
 
-    `stored` is the record's row from an earlier poll, if any (`_consume`'s
-    re-poll note). Under `on_conflict: ignore` it is kept as first stored and
-    nothing is extracted. Otherwise a field it holds as `extracted` whose
-    value still passes E4 against the current text is reused with a fresh
-    snippet, before any transport check or model call: a re-poll of unchanged
-    text costs no call and survives an outage. A field it holds as
-    `unextracted`, or whose text changed, goes to the model as on a first poll.
+    `stored` is the record's row from an earlier poll or send, if any. Under
+    `on_conflict: ignore` it is kept as first stored and nothing is extracted.
+    Otherwise a field it holds as `extracted` whose value still passes E4
+    against the current text is reused with a fresh snippet, before any
+    transport check or model call: unchanged text costs no call and survives an
+    outage. A field it holds as `unextracted` goes to the model again unless the
+    model already failed on this very text (`_text_mark`), and so does a field
+    whose text changed. A key the store tombstoned is held with no call at all,
+    `write_envelope` dropping the record as it always did.
     """
     fields = dict(envelope.fields)
     text = pending_extraction.text
@@ -516,6 +603,10 @@ async def _resolve_extraction(
         for name in pending:
             unextracted[name] = "record already stored; on_conflict: ignore keeps it as first stored"
         return _finish()
+    if storage.is_rolled_up(envelope.source, envelope.id):
+        for name in pending:
+            unextracted[name] = "key already rolled up"
+        return _finish()
     if not isinstance(text, str) or not text:
         for name in pending:
             unextracted[name] = "extractor.from did not resolve to text on this record"
@@ -531,6 +622,7 @@ async def _resolve_extraction(
                 f"adapter '{envelope.source}' catalog declares no 'string'/'number' "
                 f"type for field '{name}' under type '{envelope.type}'"
             )
+    mark = _text_mark(text)
     if stored is not None:
         for name in list(catalog_types):
             if name in stored.extracted and name in stored.fields:
@@ -538,6 +630,9 @@ async def _resolve_extraction(
                 if ok:
                     fields[name], extracted[name] = stored.fields[name], snippet
                     del catalog_types[name]
+            elif stored.unextracted.get(name, "").endswith(mark):
+                unextracted[name] = stored.unextracted[name]  # the model failed on this text: no second call
+                del catalog_types[name]
     if not catalog_types:
         return _finish()
     if transport is None or bundle is None:
@@ -564,22 +659,22 @@ async def _resolve_extraction(
     data = _parse_json_object(completion.text)
     for name, kind in catalog_types.items():
         if data is None:
-            unextracted[name] = "model reply was not a JSON object"
+            unextracted[name] = "model reply was not a JSON object" + mark
             continue
         value = data.get(name)
         if value is None:
-            unextracted[name] = "model did not return a value for this field"
+            unextracted[name] = "model did not return a value for this field" + mark
             continue
         wrong = _wrong_type(value, schema["properties"][name])
         if wrong is not None:
-            unextracted[name] = f"model reply does not match the schema: {wrong}"
+            unextracted[name] = f"model reply does not match the schema: {wrong}" + mark
             continue
         ok, detail = _check_extracted_value(value, kind, text)
         if ok:
             fields[name] = _coerce_number(value) if kind == "number" else value
             extracted[name] = detail
         else:
-            unextracted[name] = detail
+            unextracted[name] = detail + mark
     return _finish()
 
 
@@ -813,7 +908,7 @@ class _LedgeredTransport(ChatTransport):
         storage: StorageBackend,
         bundle: Bundle,
         now: datetime,
-        cycle_id: str,
+        cycle_id: str | None,
         *,
         validate: Callable[[str], None] | None = None,
     ) -> None:
@@ -1004,6 +1099,22 @@ def _overall_objective_status(objective_status: Mapping[str, ObjectiveStatus]) -
     return ObjectiveStatus.passed
 
 
+def _one_cycle_per_store(turn: Callable[..., Any]) -> Callable[..., Any]:
+    """Run `turn` holding its store's cycle lock for the whole turn, so a cycle
+    asked for while another runs on that store, in this process or any other, is
+    refused with `CycleRunning` naming the running one (`StorageBackend.hold_cycle`).
+    Every path that runs a cycle calls `run_cycle`, so this is the one guard."""
+
+    @functools.wraps(turn)
+    async def guarded(bundle: Bundle, storage: StorageBackend, *args: Any, cycle_id: str | None = None, **kwargs: Any):
+        cycle_id = cycle_id if cycle_id is not None else new_cycle_id()
+        with storage.hold_cycle(cycle_id):
+            return await turn(bundle, storage, *args, cycle_id=cycle_id, **kwargs)
+
+    return guarded
+
+
+@_one_cycle_per_store
 async def run_cycle(
     bundle: Bundle,
     storage: StorageBackend,
@@ -1019,6 +1130,7 @@ async def run_cycle(
     secrets: SecretBackend | None = None,
     http_client: httpx.AsyncClient | None = None,
     timezone: str | None = None,
+    cycle_id: str | None = None,
 ) -> CycleResult:
     """One on-demand heartbeat turn (DESIGN.md §5's "run now" overlay).
 
@@ -1049,6 +1161,11 @@ async def run_cycle(
     `ChatTransport`) so tests inject a fake and the suite never pays for a
     real model load.
 
+    The turn holds the store's cycle lock throughout (`_one_cycle_per_store`): a cycle
+    already running on that store, in any process, raises `CycleRunning` naming it before
+    any work. `cycle_id` names the turn up front, for a caller that holds the lock itself
+    and claims a key under it (`core.commands`); omitted, the turn mints its own.
+
     `timezone` is the host's IANA zone name, required every cycle when the bundle
     declares `timezone: host` and refused otherwise (`safety/zone.py::validate_host_timezone`,
     ADR 0012); the measures' calendar periods are read in it (ADR 0004).
@@ -1071,7 +1188,7 @@ async def run_cycle(
     # `--now` replay's fixed instant and would make every cycle's duration
     # read zero.
     cycle_started_monotonic = time.monotonic()
-    context_ref = f"cycle-{uuid.uuid4().hex}"
+    context_ref = cycle_id if cycle_id is not None else new_cycle_id()
     # The one id this turn mints, reused as `context_ref` below (gated,
     # DESIGN.md §9/ADR 0013 §7's existing meaning) AND passed explicitly, as
     # `cycle_id`, to every write this cycle makes (ADR 0013 §6) --
@@ -1204,20 +1321,9 @@ async def run_cycle(
             # Today this fact only reaches `core/__main__.py`'s own
             # `_report` print -- a cycle that trips the breaker and is never
             # re-run (or whose stdout nobody kept) leaves no durable trace at
-            # all. `check_limits` always sets both `cap` and `reason` on a
-            # tripped decision (`safety/limits.py`), whichever of the two trip
-            # sites produced it (the pre-reasoning check above, or a retry
-            # blocked mid-loop via `_LimitsTripped`).
-            assert limits_decision.cap is not None and limits_decision.reason is not None
-            storage.write_limit_trip(
-                LimitTripRecord(
-                    timestamp=now,
-                    cap=limits_decision.cap,
-                    window=bundle.limits.window,
-                    reason=limits_decision.reason,
-                    cycle_id=context_ref,
-                )
-            )
+            # all. Whichever of the two trip sites produced it (the pre-reasoning
+            # check above, or a retry blocked mid-loop via `_LimitsTripped`).
+            record_limit_trip(storage, bundle, limits_decision, now, context_ref)
 
         # Every cycle, not only when the model reasoned. A rule whose
         # `when` reads `out.*` has nothing to read without an emission, so it is

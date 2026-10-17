@@ -18,7 +18,8 @@ import logging
 import math
 import re
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, AbstractContextManager, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -50,8 +51,10 @@ from .backend import (
     StorageBackend,
     StorageFull,
 )
+from . import add_lock, cycle_lock
 from .margin import compute_margin
 from .records import (
+    CycleCommandRecord,
     CycleRecord,
     DeliveryRecord,
     LimitsCap,
@@ -102,8 +105,9 @@ _TOMBSTONE_MIN_FLOOR = timedelta(days=1)
 # gain `extracted`/`unextracted` (Envelope's own new columns) --
 # a real ALTER on an existing table, so it needs a step. 7 = the `cycle_skips`
 # table -- one more brand-new table, same reason as 4 and 5: no step of
-# its own, this just records the version bump.
-_STORE_VERSION = 7
+# its own, this just records the version bump. 8 = the `cycle_commands` table,
+# the same again.
+_STORE_VERSION = 8
 
 # The closed `select` vocabulary: the envelope's own
 # columns (including the raw `fields` JSON blob, selectable whole) plus any
@@ -305,6 +309,23 @@ CREATE TABLE IF NOT EXISTS cycle_skips (
     count INTEGER NOT NULL CHECK (count >= 1),
     first_record_id TEXT NOT NULL,
     PRIMARY KEY (cycle_id, adapter, stream)
+) WITHOUT ROWID;
+"""
+
+# A keyed run-now command (`core.commands`): the key a caller names, the cycle it
+# ran, and how it ended. The PRIMARY KEY and the UNIQUE `cycle_id` make "one
+# cycle per command, one command per cycle" unspellable to break. `finished_at`
+# is NULL while the cycle runs and for good if its process died; `error` only
+# ever sits beside `finished_at`. Claimed once and finished once, never rolled
+# up (ADR 0005 §2).
+_CYCLE_COMMANDS_DDL = """
+CREATE TABLE IF NOT EXISTS cycle_commands (
+    key TEXT PRIMARY KEY,
+    cycle_id TEXT NOT NULL UNIQUE,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    error TEXT,
+    CHECK (error IS NULL OR finished_at IS NOT NULL)
 ) WITHOUT ROWID;
 """
 
@@ -516,10 +537,9 @@ class SqliteStorageBackend(StorageBackend):
             # below -- exactly the behavior wanted here: a read-only open
             # against a bundle whose loop has never run is a clear error,
             # never a silently-created empty store.
-            uri = f"file:{quote(str(self.path))}?mode=ro"
             try:
                 self._conn = sqlite3.connect(
-                    uri, uri=True, check_same_thread=not shared_across_threads
+                    self._read_only_uri(), uri=True, check_same_thread=not shared_across_threads
                 )
                 self._conn.row_factory = sqlite3.Row
                 # `mode=ro` connect() itself can succeed lazily; force the file
@@ -543,6 +563,9 @@ class SqliteStorageBackend(StorageBackend):
             self._conn.execute("PRAGMA journal_mode=WAL")
             self.bootstrap(bundle)
 
+    def _read_only_uri(self) -> str:
+        return f"file:{quote(str(self.path))}?mode=ro"
+
     # --- bootstrap / generated columns ----------------------------------------
 
     def bootstrap(self, bundle: Bundle) -> None:
@@ -561,6 +584,7 @@ class SqliteStorageBackend(StorageBackend):
         self._conn.executescript(_CYCLE_RECORDS_DDL)
         self._conn.executescript(_BUNDLE_REVISIONS_DDL)
         self._conn.executescript(_CYCLE_SKIPS_DDL)
+        self._conn.executescript(_CYCLE_COMMANDS_DDL)
         self._conn.executescript(_GENERATED_COLUMNS_META_DDL)
         self._conn.executescript(_ROLLUP_STATE_DDL)
         self._conn.executescript(_ROLLED_UP_KEYS_DDL)
@@ -701,9 +725,10 @@ class SqliteStorageBackend(StorageBackend):
         if to_add or to_drop:
             self._conn.commit()
 
-    def generated_columns(self) -> dict[str, str]:
-        """``{fields.<path> suffix: column_name}`` currently materialized — test/inspection hook."""
-        return dict(self._conn.execute("SELECT path, column_name FROM _loom_generated_columns").fetchall())
+    def generated_columns(self, conn: sqlite3.Connection | None = None) -> dict[str, str]:
+        """``{fields.<path> suffix: column_name}`` currently materialized — test/inspection hook,
+        and read by a snapshot on its own connection (`compute_measures`)."""
+        return dict((conn or self._conn).execute("SELECT path, column_name FROM _loom_generated_columns").fetchall())
 
     # --- retention circuit breaker --------------------------------
 
@@ -903,6 +928,14 @@ class SqliteStorageBackend(StorageBackend):
             self._conn.commit()
         return True
 
+    def is_rolled_up(self, source: str, id: str) -> bool:
+        return (
+            self._conn.execute(
+                "SELECT 1 FROM _rolled_up_keys WHERE source = ? AND id = ?", (source, id)
+            ).fetchone()
+            is not None
+        )
+
     def get_envelope(self, source: str, id: str) -> Envelope | None:
         row = self._conn.execute(
             "SELECT source, id, type, timestamp, ingested_at, timestamp_imputed, fields, "
@@ -982,7 +1015,7 @@ class SqliteStorageBackend(StorageBackend):
             where.append("cycle_id = ?")
             params.append(cycle_id)
 
-        # `type`/`source`/`id`/`fields` are always fetched (bare, unaliased --
+        # `type`/`source`/`id`/`fields`/`unextracted` are always fetched (bare, unaliased --
         # harmless duplicate of a user-selected column) whenever there's a
         # filter, so `row_matches` (the ONE row-verdict decider, ADR 0004) can
         # always read them regardless of what the caller asked to see;
@@ -990,7 +1023,7 @@ class SqliteStorageBackend(StorageBackend):
         # when already in `select` to avoid a pointless duplicate SQL column.
         internal = ["timestamp", "rowid"]
         if filter is not None:
-            internal += ["type", "source", "id", "fields"]
+            internal += ["type", "source", "id", "fields", "unextracted"]
         internal_cols = [c for c in internal if c not in select]
         sql = f"SELECT {', '.join(select_exprs + internal_cols)} FROM observations"
         if where:
@@ -1077,9 +1110,31 @@ class SqliteStorageBackend(StorageBackend):
             # (ADR 0004). A `host` zone is the caller's -- `run_cycle` anchors `now`
             # itself, and an unanchored one is refused by the engine, never assumed UTC.
             now = (now if now is not None else now_utc()).astimezone(ZoneInfo(zone))
-        return compute_measures(
-            self._conn, measures, generated_columns=self.generated_columns(), now=now
-        )
+        with self._snapshot() as conn:
+            return compute_measures(conn, measures, generated_columns=self.generated_columns(conn), now=now)
+
+    @contextmanager
+    def _snapshot(self) -> Iterator[sqlite3.Connection]:
+        """A connection holding one read transaction, so a multi-statement read sees one
+        committed state: an all-time measure reads the live rows and then `_rollup_state`,
+        and a sweep committing between the two (an add writes outside the cycle lock) would
+        count its rolled-up rows twice (ADR 0005 §5: rows written together are read together).
+        The store is in WAL mode (`__init__`), where the snapshot holds while a writer in
+        another process commits. A connection of its own, read-only and closed at the end: the
+        API shares one reader across threads, and a transaction begun on it would show every
+        other read on it the state the snapshot began at. A caller already in a transaction
+        keeps its own, which is its snapshot; a `:memory:` store has no other connection or
+        writer to see."""
+        if self._conn.in_transaction or str(self.path) == ":memory:":
+            yield self._conn
+            return
+        conn = sqlite3.connect(self._read_only_uri(), uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("BEGIN")
+            yield conn
+        finally:
+            conn.close()  # it only read: closing rolls the transaction back
 
     # --- status -----------------------------------------------------------------
 
@@ -1745,6 +1800,48 @@ class SqliteStorageBackend(StorageBackend):
                 label: ObjectiveOutcome(**outcome)
                 for label, outcome in json.loads(row["objectives"]).items()
             },
+            error=row["error"],
+        )
+
+    # --- the cycle lock (`storage/cycle_lock.py`) ----------------------------------
+
+    def hold_cycle(self, cycle_id: str) -> AbstractContextManager[None]:
+        return cycle_lock.hold(self.path, cycle_id)
+
+    def hold_add(self) -> AbstractAsyncContextManager[None]:
+        return add_lock.hold(self.path)
+
+    # --- cycle commands (a keyed run-now, `core.commands`) ------------------------
+
+    def claim_cycle_command(self, key: str, cycle_id: str, *, started_at: datetime) -> None:
+        try:
+            self._conn.execute(
+                "INSERT INTO cycle_commands (key, cycle_id, started_at) VALUES (?, ?, ?)",
+                (key, cycle_id, to_utc_iso(started_at)),
+            )
+        except sqlite3.IntegrityError as exc:
+            self._conn.rollback()  # the failed INSERT's implicit transaction must not keep the write lock
+            raise ValueError(f"command key {key!r} or cycle {cycle_id!r} is already claimed") from exc
+        self._conn.commit()
+
+    def finish_cycle_command(self, key: str, *, finished_at: datetime, error: str | None = None) -> None:
+        cur = self._conn.execute(
+            "UPDATE cycle_commands SET finished_at = ?, error = ? WHERE key = ? AND finished_at IS NULL",
+            (to_utc_iso(finished_at), error, key),
+        )
+        self._conn.commit()
+        if cur.rowcount != 1:
+            raise ValueError(f"command key {key!r} is not claimed, or already finished")
+
+    def get_cycle_command(self, key: str) -> CycleCommandRecord | None:
+        row = self._conn.execute("SELECT * FROM cycle_commands WHERE key = ?", (key,)).fetchone()
+        if row is None:
+            return None
+        return CycleCommandRecord(
+            key=row["key"],
+            cycle_id=row["cycle_id"],
+            started_at=from_utc_iso(row["started_at"]),
+            finished_at=from_utc_iso(row["finished_at"]) if row["finished_at"] else None,
             error=row["error"],
         )
 
