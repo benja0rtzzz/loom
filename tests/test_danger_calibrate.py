@@ -199,14 +199,14 @@ _SHIPPED = {
               "1000": [6, 1], "1010": [8, 5], "1100": [5, 4], "1110": [7, 4]},
     "noncode": [20, 0], "intercept": -2.3946,
     "weights": {"contracts_or_config": 1.4481, "churn": 0.9126, "feature": 0.7802, "mutation_unproven": 0.0},
-    "line": 0.3055, "auc": 0.8109, "history": False,
+    "line": 0.3055, "auc": 0.8109, "history": True,
 }
 
 
 def test_tracked_fit_is_frozen():
     path = _ROOT / "scripts/danger-fit.json"
     assert json.loads(path.read_text(encoding="utf-8")) == _SHIPPED
-    assert danger.load_fit(path)["history"] is False
+    assert danger.load_fit(path)["history"] is True
 
 
 # The columns Loom reads from the code index's database, spelled out, plus `git_commit`'s implicit rowid (ties break

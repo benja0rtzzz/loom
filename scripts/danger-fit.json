@@ -10,5 +10,5 @@
  "weights": {"contracts_or_config": 1.4481, "churn": 0.9126, "feature": 0.7802, "mutation_unproven": 0.0},
  "line": 0.3055,
  "auc": 0.8109,
- "history": false
+ "history": true
 }
