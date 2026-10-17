@@ -19,6 +19,7 @@ import ctypes
 
 import pytest
 from loom.inference.types import TransportError
+from minimal_bundle import minimal_bundle
 
 from loom_apple_fm._bindings import FoundationModelsLibrary, StatusCode, UnavailableReason
 from loom_apple_fm.transport import (
@@ -130,7 +131,7 @@ def test_probe_raises_model_unavailable(reason, monkeypatch):
     monkeypatch.setattr(
         FoundationModelsLibrary, "load", classmethod(lambda cls: _UnavailableLibrary(reason))
     )
-    transport = AppleFoundationModelsTransport()
+    transport = AppleFoundationModelsTransport(bundle=minimal_bundle())
 
     with pytest.raises(ModelUnavailableError) as excinfo:
         asyncio.run(transport.probe())

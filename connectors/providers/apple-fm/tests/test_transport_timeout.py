@@ -14,7 +14,6 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import inspect
-import json
 import math
 import sys
 import threading
@@ -23,7 +22,9 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
+from loom.inference.structured import format_instruction
 from loom.inference.types import Message, Role, TransportError
+from minimal_bundle import minimal_bundle, typed_capability
 
 from loom_apple_fm import _schema, transport as transport_module
 from loom_apple_fm._bindings import FoundationModelsLibrary, StatusCode
@@ -36,9 +37,11 @@ from loom_apple_fm.transport import (
 )
 
 _SCHEMA_REF = 6000
+# A bundle whose emission schema maps onto a native one, so setup keeps guided
+# generation and the "schema" path below is the one it vetted.
+_BUNDLE = minimal_bundle(typed_capability("write_budget_alert", "message"))
 _SCHEMA_MESSAGE = Message(
-    role=Role.system,
-    content=f"{transport_module._SCHEMA_MARKER}: " + json.dumps({"type": "object", "properties": {}}),
+    role=Role.system, content=format_instruction(_BUNDLE.output_schema, _BUNDLE.capabilities)
 )
 _USER_MESSAGE = Message(role=Role.user, content="hello")
 _PATHS = {
@@ -186,6 +189,7 @@ def lib(monkeypatch: pytest.MonkeyPatch) -> _StandInLibrary:
     stand_in = _StandInLibrary()
     monkeypatch.setattr(FoundationModelsLibrary, "load", classmethod(lambda cls: stand_in))
     monkeypatch.setattr(_schema, "build_generation_schema", lambda lib, schema, name: _SCHEMA_REF)
+    monkeypatch.setattr(_schema, "generation_schema_json", lambda lib, ref: "{}")
 
     register = transport_module._register
 
@@ -196,6 +200,13 @@ def lib(monkeypatch: pytest.MonkeyPatch) -> _StandInLibrary:
 
     monkeypatch.setattr(transport_module, "_register", recording_register)
     return stand_in
+
+
+def _transport(lib: _StandInLibrary, **options: Any) -> AppleFoundationModelsTransport:
+    """Set up for `_BUNDLE`; the refs setup's own dry run let go are not what these tests count."""
+    transport = AppleFoundationModelsTransport(bundle=_BUNDLE, **options)
+    lib.released.clear()
+    return transport
 
 
 @pytest.fixture()
@@ -257,7 +268,7 @@ def test_silent_callback_times_out_cancels(lib, path):
     the option stops reaching the wait (0.2 s here, not the 120 s default),
     or the callback handed native code is a per-call one instead of the
     process-lifetime one (`_bindings.py`'s comment on who keeps callbacks)."""
-    transport = AppleFoundationModelsTransport(timeout=0.2)
+    transport = _transport(lib, timeout=0.2)
 
     error, seconds = _complete(transport, lib, _PATHS[path])
 
@@ -282,7 +293,7 @@ def test_answer_in_time_returns_no_cancel(lib, path):
     left registered."""
     lib.mode = "answer"
     lib.answer = "hello back" if path == "plain" else '{"ok": true}'
-    transport = AppleFoundationModelsTransport(timeout=5)
+    transport = _transport(lib, timeout=5)
 
     completion, _ = _complete(transport, lib, _PATHS[path])
 
@@ -302,7 +313,7 @@ def test_failure_status_raises_named_error(lib, path):
     lib.mode, lib.status = "answer", StatusCode.REFUSAL
     lib.answer = "the model declined" if path == "plain" else '"the model declined"'
 
-    error, _ = _complete(AppleFoundationModelsTransport(timeout=5), lib, _PATHS[path])
+    error, _ = _complete(_transport(lib, timeout=5), lib, _PATHS[path])
 
     assert isinstance(error, RefusalError)
     assert "the model declined" in str(error)
@@ -318,7 +329,7 @@ def test_late_answer_dropped_next_call_works(lib, unraisables, path):
     (schema) fails to free the JSON string / release the content it was
     handed exactly once; or the same instance that timed out is left unable
     to answer the next call."""
-    transport = AppleFoundationModelsTransport(timeout=0.2)
+    transport = _transport(lib, timeout=0.2)
     error, _ = _complete(transport, lib, _PATHS[path])
     assert isinstance(error, RequestTimeoutError)
     [late_started] = lib.started
@@ -342,13 +353,13 @@ def test_late_answer_dropped_next_call_works(lib, unraisables, path):
 def test_old_late_answer_skips_current_call(lib, unraisables):
     """Fails if: any request state outlives its call -- a shared outcome/event,
     or a handle reused across calls -- so call A's late answer resolves call B."""
-    _complete(AppleFoundationModelsTransport(timeout=0.2), lib, _PATHS["plain"])  # A times out
+    _complete(_transport(lib, timeout=0.2), lib, _PATHS["plain"])  # A times out
     [old] = lib.started
     current: dict[str, Any] = {}
 
     def run_current() -> None:
         current["result"], _ = _complete(
-            AppleFoundationModelsTransport(timeout=10), lib, _PATHS["plain"]
+            _transport(lib, timeout=10), lib, _PATHS["plain"]
         )
 
     thread = threading.Thread(target=run_current, daemon=True)
@@ -373,7 +384,7 @@ def test_cancelled_callback_is_a_timeout(lib, unraisables):
     cancellation callback, fired inside it as the real Swift side does, would
     write its `UNKNOWN_ERROR` into the finished request)."""
     lib.cancel_fires = True
-    transport = AppleFoundationModelsTransport(timeout=0.2)
+    transport = _transport(lib, timeout=0.2)
 
     error, _ = _complete(transport, lib, _PATHS["plain"])
 
@@ -435,7 +446,7 @@ def test_refs_freed_only_by_late_callback(
     or schema ref on a timeout (the abandoned task may be using them), the
     late callback does not release what it was handed, or a second callback
     for the same handle releases anything again."""
-    transport = AppleFoundationModelsTransport(timeout=0.2)
+    transport = _transport(lib, timeout=0.2)
     error, _ = _complete(transport, lib, _PATHS[path])
     assert isinstance(error, RequestTimeoutError)
     [started] = lib.started
@@ -467,7 +478,7 @@ def test_hung_token_count_gives_no_usage(
     after it, or the count callback is a per-call one."""
     lib.mode, lib.answer = "answer", "the answer"
     lib.answer_counts = answered_counts
-    transport = AppleFoundationModelsTransport(timeout=0.2)
+    transport = _transport(lib, timeout=0.2)
 
     completion, seconds = _complete(transport, lib, _PATHS["plain"])
 
@@ -499,7 +510,7 @@ def test_host_cancel_cancels_native_task(lib, unraisables):
     cancelled (the default 120 s limit is the only thing left, so the
     watchdog trips), the interrupt does not abandon the request, or the
     refs are released under the task or not after its late callback."""
-    transport = AppleFoundationModelsTransport()  # the 120 s default: only the host can end this
+    transport = _transport(lib)  # the 120 s default: only the host can end this
     box: dict[str, Any] = {}
 
     async def scenario() -> None:
@@ -533,7 +544,7 @@ def test_host_cancel_cancels_native_task(lib, unraisables):
 def test_cancel_before_start_still_stops(lib):
     """Fails if: `attach` forgets a cancel that landed before the request
     existed (the worker would wait out the whole limit)."""
-    transport = AppleFoundationModelsTransport(timeout=30)
+    transport = _transport(lib, timeout=30)
     asyncio.run(transport.probe())
     call = _Call(lib.raw)
     call.cancel()
@@ -557,7 +568,7 @@ def test_the_default_limit_is_120_seconds():
     (on-device answers ran 7-8 s: that is a hang, not a slow answer)."""
     default = inspect.signature(AppleFoundationModelsTransport).parameters["timeout"].default
     assert default == 120.0
-    assert AppleFoundationModelsTransport()._timeout == 120.0
+    assert AppleFoundationModelsTransport(bundle=minimal_bundle())._timeout == 120.0
 
 
 @pytest.mark.parametrize("bad", [0, -1, math.inf, math.nan])
@@ -565,7 +576,7 @@ def test_non_positive_or_inf_limit_refused(bad):
     """Fails if: the constructor accepts a limit that means "no bound" (or
     an instant one) -- the hang this exists to rule out, spellable again."""
     with pytest.raises(ValueError, match="timeout"):
-        AppleFoundationModelsTransport(timeout=bad)
+        AppleFoundationModelsTransport(bundle=minimal_bundle(), timeout=bad)
 
 
 # -- what the token counts are taken on ----------------------------------------
@@ -579,7 +590,7 @@ def test_tokens_are_counted_on_the_reply(lib, path):
     lib.mode = "answer"
     lib.answer = "hello back" if path == "plain" else '{"ok":   true,"n": 1}'
 
-    completion, _ = _complete(AppleFoundationModelsTransport(timeout=5), lib, _PATHS[path])
+    completion, _ = _complete(_transport(lib, timeout=5), lib, _PATHS[path])
 
     assert lib.prompt_texts == ["hello", lib.answer]  # the user's message, then the reply
     assert completion.text == lib.answer

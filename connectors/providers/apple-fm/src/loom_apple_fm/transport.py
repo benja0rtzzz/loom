@@ -17,11 +17,13 @@ import asyncio
 import ctypes
 import itertools
 import json
+import logging
 import math
 import threading
 from typing import Any, Sequence
 
-from loom.contracts.bundle import Locality
+from loom.contracts.bundle import Bundle, Locality
+from loom.inference.schema import emission_json_schema
 from loom.inference.transport import ChatTransport
 from loom.inference.types import Completion, Message, Role, TokenUsage, TransportError
 
@@ -42,9 +44,14 @@ from ._bindings import (
 #: hook this module has into "what schema is the model being asked for"
 #: without `complete()` growing a schema parameter of its own (out of
 #: `ChatTransport`'s contract). A message that doesn't carry it, or whose
-#: schema `_schema.build_generation_schema` can't spell exactly, gets plain
-#: `respond()`; `_schema.py`'s module docstring says what maps.
+#: schema is not the one setup dry-ran, gets plain `respond()`;
+#: `_schema.py`'s module docstring says what maps.
 _SCHEMA_MARKER = "It must validate against this JSON Schema"
+
+#: The native name of the emission schema, in the dry run and in every request.
+_SCHEMA_NAME = "LoomEmission"
+
+_log = logging.getLogger(__name__)
 
 
 class ModelUnavailableError(TransportError):
@@ -289,6 +296,12 @@ class AppleFoundationModelsTransport(ChatTransport):
     session's `instructions`; everything else is folded, role-labelled,
     into one `FMComposedPrompt` (Foundation Models' prompt is one turn, not
     a transcript).
+
+    Setup dry-runs the `bundle`'s emission schema through the native builder
+    once: guided generation if it builds, else `prompt_fallback` for every
+    request, with `fallback_reason` saying why. A native `invalid_schema` on
+    the schema it vetted retries that request the same way and moves every
+    later one there too: the decision only ever moves toward the fallback.
     """
 
     locality = Locality.local  # ADR 0012 `HostTransport` self-declaration
@@ -296,6 +309,7 @@ class AppleFoundationModelsTransport(ChatTransport):
     def __init__(
         self,
         *,
+        bundle: Bundle,
         use_case: UseCase = UseCase.GENERAL,
         guardrails: Guardrails = Guardrails.DEFAULT,
         timeout: float = 120.0,
@@ -314,6 +328,40 @@ class AppleFoundationModelsTransport(ChatTransport):
         self._library: FoundationModelsLibrary | None = None
         self._model: int | None = None  # FMSystemLanguageModelRef, +1 retained once
         self._setup_lock = threading.Lock()
+        # Decided once, for this bundle, before any cycle: a native build failure
+        # inside a cycle fails it on the phone.
+        schema = emission_json_schema(bundle.output_schema, bundle.capabilities)
+        self.fallback_reason: str | None = None  # why prompt_fallback, once it is
+        self._vetted: dict[str, Any] | None = schema
+        reason = self._dry_run(schema)
+        if reason is not None:
+            self._fall_back(reason)
+
+    def _fall_back(self, reason: str) -> None:
+        """The one way the decision changes, and only toward `prompt_fallback`:
+        nothing sets `_vetted` again, so it never moves back. The first reason stays."""
+        if self.fallback_reason is None:
+            self.fallback_reason = reason
+        self._vetted = None
+        _log.warning("Foundation Models: prompt_fallback, %s", reason)
+
+    def _dry_run(self, schema: dict[str, Any]) -> str | None:
+        """Builds `schema` natively as a request would and reads it back through
+        the native builder, which is what rejects it; the reason it cannot, else
+        `None`. Never raises: any failure here picks `prompt_fallback`, which
+        validates identically (DESIGN.md §5)."""
+        if not _schema.maps_cleanly(schema):
+            return "the schema does not map cleanly onto a native generation schema"
+        try:
+            library = self._lib()
+            ref = _schema.build_generation_schema(library, schema, name=_SCHEMA_NAME)
+            try:
+                _schema.generation_schema_json(library, ref)
+            finally:
+                library.raw.FMRelease(ref)
+        except Exception as error:  # noqa: BLE001 -- whatever it was, the fallback is safe
+            return f"{type(error).__name__}: {error}"
+        return None
 
     def _lib(self) -> FoundationModelsLibrary:
         if self._library is None:
@@ -411,25 +459,32 @@ class AppleFoundationModelsTransport(ChatTransport):
                 schema = json.loads(m.content[start:])
             except ValueError:
                 continue
-            return _schema.build_generation_schema(self._lib(), schema, name="LoomEmission")
+            if schema != self._vetted:
+                return None  # only what the dry run built reaches the native builder
+            return _schema.build_generation_schema(self._lib(), schema, name=_SCHEMA_NAME)
         return None
 
+    def _session(self, call: _Call, instructions: str | None) -> int:
+        return call.own(
+            call.raw.FMLanguageModelSessionCreateFromSystemLanguageModel(
+                self._model, instructions.encode("utf-8") if instructions else None, None, 0
+            )
+        )
+
     def _complete_sync(self, messages: list[Message], call: _Call) -> Completion:
-        raw = call.raw
         try:
             instructions, prompt = self._compose(messages)
             call.own(prompt)
-            session = call.own(
-                raw.FMLanguageModelSessionCreateFromSystemLanguageModel(
-                    self._model, instructions.encode("utf-8") if instructions else None, None, 0
-                )
-            )
+            session = self._session(call, instructions)
             schema_ref = self._schema_for(messages)
-            if schema_ref is None:
-                text = self._respond(call, session, prompt)
-            else:
+            text = None
+            if schema_ref is not None:
                 call.own(schema_ref)
                 text = self._respond_with_schema(call, session, prompt, schema_ref)
+                if text is None:  # refused: the fallback gets a session the refusal never touched
+                    session = self._session(call, instructions)
+            if text is None:
+                text = self._respond(call, session, prompt)
             usage = self._usage(call, prompt, text)
         finally:
             call.release_refs()  # a no-op for refs an abandoned request took over
@@ -462,13 +517,20 @@ class AppleFoundationModelsTransport(ChatTransport):
 
     def _respond_with_schema(
         self, call: _Call, session: int, prompt: int, schema_ref: int
-    ) -> str:
+    ) -> str | None:
+        """The guided answer; `None` when the native layer refused the schema
+        the dry run vetted, after moving to `prompt_fallback` for good (a schema
+        only the device can reject must not fail the cycle)."""
         raw = call.raw
         request, handle = _register(call)
         task = raw.FMLanguageModelSessionRespondWithSchema(
             session, prompt, schema_ref, None, handle, _on_structured_response
         )
         status, text = self._finish(task, request)
+        if status == StatusCode.INVALID_SCHEMA:
+            detail = _unwrap_text(text) or StatusCode.INVALID_SCHEMA.name.lower()
+            self._fall_back(f"the native respond refused the vetted schema ({detail})")
+            return None
         if status != StatusCode.SUCCESS:
             _raise_for_status(status, _unwrap_text(text) or None)
         return text

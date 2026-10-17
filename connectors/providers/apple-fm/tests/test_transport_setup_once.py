@@ -15,6 +15,8 @@ from __future__ import annotations
 import threading
 import time
 
+from minimal_bundle import minimal_bundle
+
 from loom_apple_fm._bindings import FoundationModelsLibrary, Guardrails, UseCase
 from loom_apple_fm.transport import AppleFoundationModelsTransport
 
@@ -51,7 +53,7 @@ def test_setup_runs_once_under_concurrency(monkeypatch):
         FoundationModelsLibrary, "load", classmethod(lambda cls: _CountingSetupLibrary(calls))
     )
 
-    transport = AppleFoundationModelsTransport()
+    transport = AppleFoundationModelsTransport(bundle=minimal_bundle())
     threads = [threading.Thread(target=transport._probe_sync) for _ in range(8)]
     for t in threads:
         t.start()
@@ -69,6 +71,7 @@ def test_setup_forwards_use_case_guardrails(monkeypatch):
     )
 
     transport = AppleFoundationModelsTransport(
+        bundle=minimal_bundle(),
         use_case=UseCase.CONTENT_TAGGING,
         guardrails=Guardrails.PERMISSIVE_CONTENT_TRANSFORMATIONS,
     )
