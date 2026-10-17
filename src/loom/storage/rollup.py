@@ -419,20 +419,31 @@ def compact_observations(
     and ``tombstone_floor`` set the tombstones' wall-clock prune horizon (`_tombstone`)."""
     plan = describe_rollup(measures)
     cutoff_iso = to_utc_iso(cutoff)
-    rows = conn.execute(
-        # (timestamp, rowid)-ascending: the executor's last_value tie-break relies
-        # on this order to reproduce the live engine's insertion-order tie rule.
-        "SELECT source, id, type, timestamp, fields, unextracted FROM observations "
-        "WHERE timestamp < ? ORDER BY timestamp, rowid",
-        (cutoff_iso,),
-    ).fetchall()
-    for mp in plan.measures:
-        if mp.preserve != "none":
-            _roll_up_measure(conn, mp, measures[mp.measure], rows)
-    if rows:
-        _tombstone(conn, rows, now, tombstone_floor)
-    conn.execute("DELETE FROM observations WHERE timestamp < ?", (cutoff_iso,))
-    conn.commit()
+    # The write lock is taken before the read: a sweep in another process, an
+    # add's write outside the cycle lock, would otherwise read the same rows, fold them into the
+    # state a second time and delete one written after this read. It waits here, then finds none.
+    begun = not conn.in_transaction
+    if begun:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        rows = conn.execute(
+            # (timestamp, rowid)-ascending: the executor's last_value tie-break relies
+            # on this order to reproduce the live engine's insertion-order tie rule.
+            "SELECT source, id, type, timestamp, fields, unextracted FROM observations "
+            "WHERE timestamp < ? ORDER BY timestamp, rowid",
+            (cutoff_iso,),
+        ).fetchall()
+        for mp in plan.measures:
+            if mp.preserve != "none":
+                _roll_up_measure(conn, mp, measures[mp.measure], rows)
+        if rows:
+            _tombstone(conn, rows, now, tombstone_floor)
+        conn.execute("DELETE FROM observations WHERE timestamp < ?", (cutoff_iso,))
+        conn.commit()
+    except BaseException:
+        if begun:
+            conn.rollback()  # a sweep that fails midway leaves no half-folded state to be committed later
+        raise
     return plan
 
 

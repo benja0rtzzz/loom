@@ -18,8 +18,8 @@ import logging
 import math
 import re
 import sqlite3
-from collections.abc import Mapping, Sequence
-from contextlib import AbstractContextManager
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, AbstractContextManager, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -51,7 +51,7 @@ from .backend import (
     StorageBackend,
     StorageFull,
 )
-from . import cycle_lock
+from . import add_lock, cycle_lock
 from .margin import compute_margin
 from .records import (
     CycleCommandRecord,
@@ -537,10 +537,9 @@ class SqliteStorageBackend(StorageBackend):
             # below -- exactly the behavior wanted here: a read-only open
             # against a bundle whose loop has never run is a clear error,
             # never a silently-created empty store.
-            uri = f"file:{quote(str(self.path))}?mode=ro"
             try:
                 self._conn = sqlite3.connect(
-                    uri, uri=True, check_same_thread=not shared_across_threads
+                    self._read_only_uri(), uri=True, check_same_thread=not shared_across_threads
                 )
                 self._conn.row_factory = sqlite3.Row
                 # `mode=ro` connect() itself can succeed lazily; force the file
@@ -563,6 +562,9 @@ class SqliteStorageBackend(StorageBackend):
             self._conn.row_factory = sqlite3.Row
             self._conn.execute("PRAGMA journal_mode=WAL")
             self.bootstrap(bundle)
+
+    def _read_only_uri(self) -> str:
+        return f"file:{quote(str(self.path))}?mode=ro"
 
     # --- bootstrap / generated columns ----------------------------------------
 
@@ -723,9 +725,10 @@ class SqliteStorageBackend(StorageBackend):
         if to_add or to_drop:
             self._conn.commit()
 
-    def generated_columns(self) -> dict[str, str]:
-        """``{fields.<path> suffix: column_name}`` currently materialized — test/inspection hook."""
-        return dict(self._conn.execute("SELECT path, column_name FROM _loom_generated_columns").fetchall())
+    def generated_columns(self, conn: sqlite3.Connection | None = None) -> dict[str, str]:
+        """``{fields.<path> suffix: column_name}`` currently materialized — test/inspection hook,
+        and read by a snapshot on its own connection (`compute_measures`)."""
+        return dict((conn or self._conn).execute("SELECT path, column_name FROM _loom_generated_columns").fetchall())
 
     # --- retention circuit breaker --------------------------------
 
@@ -1107,9 +1110,31 @@ class SqliteStorageBackend(StorageBackend):
             # (ADR 0004). A `host` zone is the caller's -- `run_cycle` anchors `now`
             # itself, and an unanchored one is refused by the engine, never assumed UTC.
             now = (now if now is not None else now_utc()).astimezone(ZoneInfo(zone))
-        return compute_measures(
-            self._conn, measures, generated_columns=self.generated_columns(), now=now
-        )
+        with self._snapshot() as conn:
+            return compute_measures(conn, measures, generated_columns=self.generated_columns(conn), now=now)
+
+    @contextmanager
+    def _snapshot(self) -> Iterator[sqlite3.Connection]:
+        """A connection holding one read transaction, so a multi-statement read sees one
+        committed state: an all-time measure reads the live rows and then `_rollup_state`,
+        and a sweep committing between the two (an add writes outside the cycle lock) would
+        count its rolled-up rows twice (ADR 0005 §5: rows written together are read together).
+        The store is in WAL mode (`__init__`), where the snapshot holds while a writer in
+        another process commits. A connection of its own, read-only and closed at the end: the
+        API shares one reader across threads, and a transaction begun on it would show every
+        other read on it the state the snapshot began at. A caller already in a transaction
+        keeps its own, which is its snapshot; a `:memory:` store has no other connection or
+        writer to see."""
+        if self._conn.in_transaction or str(self.path) == ":memory:":
+            yield self._conn
+            return
+        conn = sqlite3.connect(self._read_only_uri(), uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("BEGIN")
+            yield conn
+        finally:
+            conn.close()  # it only read: closing rolls the transaction back
 
     # --- status -----------------------------------------------------------------
 
@@ -1782,6 +1807,9 @@ class SqliteStorageBackend(StorageBackend):
 
     def hold_cycle(self, cycle_id: str) -> AbstractContextManager[None]:
         return cycle_lock.hold(self.path, cycle_id)
+
+    def hold_add(self) -> AbstractAsyncContextManager[None]:
+        return add_lock.hold(self.path)
 
     # --- cycle commands (a keyed run-now, `core.commands`) ------------------------
 

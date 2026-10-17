@@ -33,8 +33,7 @@ reserved value of a live field, is refused when it loads, naming it; what is not
 **AdapterConfig** (each adapter)
 
 - transport 'mcp' has no runtime reader yet
-- trigger.mode <mode> has no runtime reader yet
-- trigger.route has no runtime reader yet
+- trigger.mode 'stream' has no runtime reader yet
 - trigger.options has no runtime reader yet
 - auth.type <type>: type-specific auth (encoding/refresh) is not built -- declare api_token to pass the secret through
 - ingest.durability 'transient' has no runtime reader yet
@@ -55,7 +54,7 @@ reserved value of a live field, is refused when it loads, naming it; what is not
 | `storage.options` | `path` | any other key |
 | `inference.structured_output` | `prompt_fallback` | `grammar`, `native` |
 | `adapters[].transport` | `native`, `singer`, `host` | `mcp` |
-| `adapters[].trigger.mode` | `poll` | `push`, `stream` |
+| `adapters[].trigger.mode` | `poll`, `push` | `stream` |
 | `adapters[].auth.type` | `none`, `api_token` | `basic`, `oauth2` |
 | `adapters[].ingest.durability` | `durable` | `transient` |
 | `adapters[].normalize.mode` | `passthrough`, `declarative`, `envelope` | `custom` |
@@ -78,9 +77,9 @@ reserved value of a live field, is refused when it loads, naming it; what is not
 | `ingest` | `IngestSpec \| None` | `null` | Persistence policy for this adapter's records: durability + on_conflict. Set only when `streams` is empty (today's single-recipe path; `None` there means today's defaults); refused alongside a non-empty `streams`, which carries its own ingest per stream instead. |
 | `name` | `str` | required |  |
 | `normalize` | `NormalizeSpec \| None` | `null` | Today's single-recipe path; set this or `streams` (never neither, never both). `None` only when `streams` is non-empty, which carries its own normalize per stream instead. |
-| `options` | `dict` | `{}` | Adapter-specific settings; keys the transport's adapter does not read are refused at load (`HONORED_OPTIONS`), and so is a missing required one: 'native' needs `path`, 'singer' a non-empty `command` argv list. A native `format` must be one it reads (`NATIVE_FORMATS`). |
-| `streams` | `dict[str, StreamSpec]` | `{}` | stream name -> its own normalize/ingest recipe, declared instead of the top-level `normalize`/`ingest`, never alongside them. One fetch per adapter per cycle; each record is routed to its stream's recipe by name (Singer's own `RECORD.stream`, native's `options.stream_from` JSONPath, a host adapter's own code) and stored with source '<adapter>.<stream>' -- its own (source, id) space. A record naming an undeclared stream is skipped, never stored: counted per cycle and kept durably with it (ADR 0005 §6), never silently lost. '.' is refused in both adapter and stream names (it is how a stored source is split back apart). Empty (default) keeps today's single-normalize adapter unchanged. |
-| `transport` | `Transport` | `"native"` | How records are fetched; orthogonal to normalization. |
+| `options` | `dict` | `{}` | Adapter-specific settings; keys the transport's adapter does not read are refused at load (`HONORED_OPTIONS`), and so is a missing required one: 'native' needs `path`, 'singer' a non-empty `command` argv list. A native `format` must be one it reads (`NATIVE_FORMATS`). A `trigger: push` adapter takes none. |
+| `streams` | `dict[str, StreamSpec]` | `{}` | stream name -> its own normalize/ingest recipe, declared instead of the top-level `normalize`/`ingest`, never alongside them. One fetch per adapter per cycle; each record is routed to its stream's recipe by name (Singer's own `RECORD.stream`, native's `options.stream_from` JSONPath, a host adapter's own code) and stored with source '<adapter>.<stream>' -- its own (source, id) space. A record naming an undeclared stream is skipped, never stored: counted per cycle and kept durably with it (ADR 0005 §6), never silently lost. '.' is refused in both adapter and stream names (it is how a stored source is split back apart). Empty (default) keeps today's single-normalize adapter unchanged; a `trigger: push` adapter declares none. |
+| `transport` | `Transport` | `"native"` | How records are fetched; orthogonal to normalization. A `trigger: push` adapter fetches nothing (an app hands it records), so it declares none: leave this out. |
 | `trigger` | `TriggerSpec` | required |  |
 
 ## AgentsSpec
@@ -1185,7 +1184,7 @@ No warm (summarized) tier: summarization is `summary_buffer`'s. Cold embeddings
 **Values:**
 
 - `poll` = `poll`
-- `push` = `push` — **reserved**, refused at load
+- `push` = `push` — an app hands records to POST /observations naming the adapter; Loom fetches nothing
 - `stream` = `stream` — **reserved**, refused at load
 
 ## TriggerSpec
@@ -1197,4 +1196,3 @@ No warm (summarized) tier: summarization is `summary_buffer`'s. Cold embeddings
 | `interval` | `Duration \| None` | `null` | poll mode: cadence hint for the external scheduler (e.g. '5m', '1h'); one heartbeat cycle polls each adapter once, so an interval other than goal.evaluate_every (shorter or longer) is refused at load. |
 | `mode` | `TriggerMode` | required |  |
 | `options` | `dict` | `{}` | stream/other config. |
-| `route` | `str \| None` | `null` | push mode: webhook path. |

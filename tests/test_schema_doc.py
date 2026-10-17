@@ -170,7 +170,7 @@ def test_refused_at_load_is_one_section() -> None:
     )
     assert len(bullets) == declared > 15
     for reason in ("transport 'mcp' has no runtime reader yet", "audit.archive_after has no runtime reader yet",
-                   "memory.embed_cold: true has no runtime reader yet", "trigger.route has no runtime reader yet"):
+                   "memory.embed_cold: true has no runtime reader yet", "trigger.mode 'stream' has no runtime reader yet"):
         assert f"- {reason}" in section
 
 
@@ -266,7 +266,7 @@ def test_live_and_reserved_values_are_named() -> None:
     table = _table(_section(_render(), "Refused at load"))
     assert table["`audit.erasure`"] == ("`none`", "`surface`")
     assert table["`inference.structured_output`"] == ("`prompt_fallback`", "`grammar`, `native`")
-    assert table["`adapters[].trigger.mode`"] == ("`poll`", "`push`, `stream`")
+    assert table["`adapters[].trigger.mode`"] == ("`poll`, `push`", "`stream`")
     assert table["`adapters[].transport`"] == ("`native`, `singer`, `host`", "`mcp`")
     assert table["`adapters[].normalize.extractor.slm`"] == ("`inference`", "any other value")
     assert table["`storage.options`"] == ("`path`", "any other key")
@@ -291,8 +291,10 @@ def _bundle(**overrides: object) -> dict:
 
 
 def _adapter(**trigger: object) -> dict:
-    return {"adapters": [{"name": "feed", "transport": "native", "trigger": {"mode": "poll", **trigger},
-                          "normalize": {"mode": "passthrough", "type": "tick"}, "options": {"path": "inbox"}}]}
+    adapter = {"name": "feed", "trigger": {"mode": "poll", **trigger}, "normalize": {"mode": "passthrough", "type": "tick"}}
+    if trigger.get("mode") != "push":  # a push adapter fetches nothing: it sets no transport and no option
+        adapter |= {"transport": "native", "options": {"path": "inbox"}}
+    return {"adapters": [adapter]}
 
 
 # (the table's row, how a value of it is set in a bundle)
@@ -300,7 +302,7 @@ _SETTERS = {
     "audit.erasure": lambda v: {"audit": {"erasure": v}},
     "inference.structured_output": lambda v: {"inference": {"provider": "local", "model": "m", "location": "local",
                                                             "structured_output": v}},
-    "adapters[].trigger.mode": lambda v: _adapter(mode=v, **({"interval": "1d"} if v == "poll" else {"route": "/hook"} if v == "push" else {})),
+    "adapters[].trigger.mode": lambda v: _adapter(mode=v, **({"interval": "1d"} if v == "poll" else {})),
     "memory.policy": lambda v: {"memory": {"policy": v, **({"entity_key": "fields.id"} if v == "entity" else {})}},
     "storage.options": lambda v: {"storage": {"options": {"path": "a.db", v: "x"}}},
 }
@@ -356,7 +358,7 @@ def test_reserved_enum_members_are_marked() -> None:
     for enum_name, live, reserved in (("ErasureScope", ["none"], ["surface"]),
                                       ("AuthType", ["none", "api_token"], ["basic", "oauth2"]),
                                       ("StructuredOutputMode", ["prompt_fallback"], ["grammar", "native"]),
-                                      ("TriggerMode", ["poll"], ["push", "stream"]),
+                                      ("TriggerMode", ["poll", "push"], ["stream"]),
                                       ("SourceDurability", ["durable"], ["transient"])):
         members = {line.split("`")[1]: line for line in _section(doc, enum_name).splitlines() if line.startswith("- `")}
         for name in reserved:

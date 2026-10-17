@@ -92,7 +92,7 @@
     if (!sources || sources.length === 0) return emptyNote("no sources declared");
     const list = node("ul", "def-sources");
     for (const s of sources) {
-      list.append(node("li", null, s.name + "  (" + s.transport + ", " + s.auth_type + ")"));
+      list.append(node("li", null, s.name + "  (" + (s.transport || "push") + ", " + s.auth_type + ")"));
     }
     return list;
   }

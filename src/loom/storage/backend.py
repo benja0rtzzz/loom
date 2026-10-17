@@ -17,7 +17,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from collections.abc import Mapping, Sequence
-from contextlib import AbstractContextManager
+from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
@@ -70,9 +70,9 @@ class CycleRunning(LoomError):
 
 
 class CycleLockUnavailable(LoomError):
-    """The store's cycle lock cannot be taken on this platform, so no cycle may start on
-    it: refused with the reason, never run unguarded (ADR 0012 §2: refuse where a
-    capability is missing)."""
+    """The store's cycle lock, or its add lock, cannot be taken on this platform, so no cycle
+    or add may start on it: refused with the reason, never run unguarded (ADR 0012 §2: refuse
+    where a capability is missing)."""
 
 
 @dataclass(frozen=True)
@@ -609,6 +609,12 @@ class StorageBackend(ABC):
         `core.loop.run_cycle` takes it for its whole turn, so every path that
         runs a cycle passes it; the same process asking again for the id it
         holds passes through (`core.commands` claims its key under the lock)."""
+
+    @abstractmethod
+    def hold_add(self) -> AbstractAsyncContextManager[None]:
+        """Hold this store's one-add-at-a-time lock for the ``async with`` block, waiting for
+        any other add on it, in this process or another (`core.intake` takes it for a whole
+        call). Never the cycle lock: an add lands while a cycle runs. A crash frees it."""
 
     # --- cycle commands (a keyed run-now, `core.commands`) --------------------------
     @abstractmethod

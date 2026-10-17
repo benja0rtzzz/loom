@@ -220,19 +220,7 @@ _SLM = {"slm": "some-slm", "from": "$.text"}
 # (case id, adapter overrides, spelling the reason must name, what it says next)
 _ADAPTER_REFUSED = [
     ("transport_mcp", {"transport": "mcp"}, "transport 'mcp'", _UNREAD),
-    (
-        "trigger_push",
-        {"trigger": {"mode": "push", "route": "/in"}},
-        "trigger.mode 'push'",
-        _UNREAD,
-    ),
     ("trigger_stream", {"trigger": {"mode": "stream"}}, "trigger.mode 'stream'", _UNREAD),
-    (
-        "trigger_route_on_poll",
-        {"trigger": {"mode": "poll", "interval": "5m", "route": "/in"}},
-        "trigger.route",
-        _UNREAD,
-    ),
     (
         "trigger_options_on_poll",
         {"trigger": {"mode": "poll", "interval": "5m", "options": {"topic": "t"}}},

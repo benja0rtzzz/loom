@@ -9,18 +9,21 @@ kept in the store (`cycle_commands`): a resend returns the first command's resul
 and starts no second cycle, across a restart too. A command that arrives while a
 cycle runs on the store, in any process, is refused naming it (`CycleRunning`),
 never queued, and spends no key. It holds the store's cycle lock while it claims
-its key and runs the cycle; a second kind of command joins by holding it too.
+its key and runs the cycle. `Commands.add_observations` is the other command and
+holds no cycle lock: it is not a cycle (`core.intake`).
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import httpx
 
+from ..adapters.gate import NormalizeGate
 from ..contracts.action import Principal
-from ..contracts.adapter import Adapter
+from ..contracts.adapter import Adapter, TriggerMode
 from ..contracts.bundle import Bundle
 from ..inference.embeddings import Embedder
 from ..inference.transport import ChatTransport
@@ -31,6 +34,7 @@ from ..secrets import SecretBackend
 from ..storage.backend import CycleRunning, StorageBackend
 from ..storage.records import CycleCommandRecord
 from ..util.time import now_utc
+from .intake import ObservationsResult, add_observations
 from .loop import new_cycle_id, run_cycle
 
 __all__ = ["MAX_KEY_LENGTH", "Commands", "CommandsUnavailable", "CycleCommandResult", "CycleRunning", "LazyCommands"]
@@ -79,6 +83,10 @@ class Commands:
             "transport": transport, "adapters": adapters, "embedder": embedder,
             "secrets": secrets, "http_client": http_client,
         }
+        # A push adapter is never fetched, so it is not among `adapters`: its gate is built here.
+        self._gates = {
+            a.name: NormalizeGate(a) for a in bundle.adapters if a.trigger.mode is TriggerMode.push
+        }
 
     async def run_now(
         self, key: str, *, actor: Principal, timezone: str | None = None
@@ -120,6 +128,15 @@ class Commands:
         assert ended is not None  # claimed above, one row for good
         return self._result(ended)
 
+    async def add_observations(self, adapter: str, records: Sequence[Any]) -> ObservationsResult:
+        """Store `records`, the source's raw records, for the `trigger: push` adapter
+        `adapter`, and name each one's outcome (`core.intake`). Not a cycle: it takes no
+        cycle lock, so it lands while a cycle runs, and it evaluates and proposes nothing."""
+        return await add_observations(
+            self._bundle, self._storage, self._gates, adapter, records,
+            transport=self._wiring["transport"], adapters=self._wiring["adapters"],
+        )
+
     def _result(self, command: CycleCommandRecord) -> CycleCommandResult:
         error = command.error
         if command.finished_at is None:  # claimed and never finished, with nothing running: its process ended
@@ -142,12 +159,18 @@ class LazyCommands:
         self._build = build
         self._commands: Commands | None = None
 
-    async def run_now(
-        self, key: str, *, actor: Principal, timezone: str | None = None
-    ) -> CycleCommandResult:
+    def _built(self) -> Commands:
         if self._commands is None:
             try:
                 self._commands = self._build()
             except Exception as exc:
                 raise CommandsUnavailable(f"{type(exc).__name__}: {exc}") from exc
-        return await self._commands.run_now(key, actor=actor, timezone=timezone)
+        return self._commands
+
+    async def run_now(
+        self, key: str, *, actor: Principal, timezone: str | None = None
+    ) -> CycleCommandResult:
+        return await self._built().run_now(key, actor=actor, timezone=timezone)
+
+    async def add_observations(self, adapter: str, records: Sequence[Any]) -> ObservationsResult:
+        return await self._built().add_observations(adapter, records)

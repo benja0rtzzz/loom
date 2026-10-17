@@ -116,6 +116,8 @@ async def test_no_model_holds_notify(rig, capsys):
 async def test_extracted_record_stops_counting(rig):
     first = await rig.cycle()
     second = await rig.cycle(_ScriptedTransport([_BOTH, _BOTH, _BOTH, _NEITHER]))
+    memo = Path(rig.bundle.adapters[0].options["path"]) / "txn-4.json"  # its text changes: the model failed on the old
+    memo.write_text(json.dumps({**json.loads(memo.read_text()), "memo": _MEMO + ", receipt attached"}))
     third = await rig.cycle(_ScriptedTransport([_BOTH]))
 
     assert [r.measures["held_records"] for r in (first, second, third)] == [4, 1, 0]

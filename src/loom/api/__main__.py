@@ -6,7 +6,7 @@ a real deployment's scheduler) writes to — `storage` is a `PendingStorage`
 docstring for what it answers until then. Not a scheduler itself: nothing here
 turns the heartbeat loop on a cadence — but `POST /proposals/{id}/approve` does
 execute on demand, when an operator releases a proposal the gate parked, and
-`POST /cycles` runs one cycle, on a store `python -m loom.core` already created.
+`POST /cycles` and `POST /observations` act, on a store `python -m loom.core` created.
 
 `uvicorn`/`.app` are `sys_platform != 'ios'` (ADR 0012 §1), so a missing host gets
 this module's own one-line reason, never a bare `import uvicorn` traceback.
@@ -107,8 +107,9 @@ def main(argv: list[str] | None = None) -> int:
     # deliberate non-loopback bind stays reachable under that address; a
     # wildcard bind admits only what `--allow-host` names (ADR 0008, fail-closed).
     allowed = list(dict.fromkeys([*LOOPBACK_HOSTS, args.host, *args.allow_host]))
-    # `POST /cycles` starts a cycle with the dependencies `python -m loom.core` builds (shared),
-    # built on the first command: the server starts as it always did, however they turn out.
+    # `POST /cycles` and `POST /observations` run with the dependencies `python -m loom.core`
+    # builds (shared), built on the first command: the server starts as it always did, however
+    # they turn out.
     commands = LazyCommands(lambda: build_commands(bundle, storage))
     app =create_app(bundle, storage, allowed_hosts=allowed, viewer_dir=viewer_dir, commands=commands)
     uvicorn.run(app, host=args.host, port=args.port)

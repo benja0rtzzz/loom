@@ -717,7 +717,7 @@ def test_fallback_extract_needs_path(kw, match):
     "kw, match",
     [
         ({"mode": TriggerMode.poll}, "requires an interval"),  # poll w/o interval
-        ({"mode": TriggerMode.push}, "requires a route"),  # push w/o route
+        ({"mode": TriggerMode.push, "interval": "5m"}, "has no cadence"),  # push has no cadence
     ],
 )
 def test_trigger_mode_requirements_enforced(kw, match):

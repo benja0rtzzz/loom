@@ -7,13 +7,13 @@ you have before you serve the API.
 
 - The model cannot approve. Its output is only ever a proposal; a capability
   whose gate resolves to `approval: human` is parked, and nothing in the
-  cycle releases it — only `POST /proposals/{id}/approve` does.
+  cycle releases it; only `POST /proposals/{id}/approve` does.
 - Approval releases exactly what was parked. The request body carries only
   the approving `actor`; the method and params come from the proposal the
   ledger recorded. Approval re-runs validation and the gate before executing,
   so a condition that now denies still stops it. A second approve, or an
   approve after a reject, is refused (`409`).
-- Every release — approve or reject — is written to the audit ledger with
+- Every release (approve or reject) is written to the audit ledger with
   the actor it named.
 - The model never chooses where a handler writes. A capability that declares
   `workspace: true` gets a folder Loom made, and neither the declaration nor the
@@ -25,16 +25,17 @@ you have before you serve the API.
 **What it does not guarantee.**
 
 - The agent API has no authentication. Anything that can send an HTTP request
-  to its port can list proposals, read status, approve or reject, and start a
-  cycle (`POST /cycles`) — `curl` is enough. A started cycle spends model calls,
-  within the bundle's `limits`, and the gate still governs what it may do.
-- The approving actor is client-asserted. The body's `actor` (for example
+  to its port can list proposals, read status, approve or reject, start a cycle
+  (`POST /cycles`) or add observations (`POST /observations`); `curl` is enough.
+  A cycle spends model calls, and an added record extraction calls,
+  within the bundle's `limits`; the gate still governs what a cycle may do.
+- The approving actor is client-asserted. The body's `actor` (e.g.
   `{"id": "me", "kind": "human", "authenticated": true}`) is accepted as
   sent: nothing checks that a human made the call, the ledger records
   whatever the caller claimed, and a capability `condition` on `actor.*` is
   re-evaluated at approval against that same claim.
-- So the gate is not a boundary between processes on your machine: any local
-  process — including a handler you bind that can make HTTP requests — can
+- So the gate is no boundary between processes on your machine: any local
+  process (including a handler you bind that can make HTTP requests) can
   release a parked `dangerous` proposal while the API is running.
 - The workspace is where Loom tells a handler to write, not a sandbox. A
   handler is code you bind: it can open any path its process can, Loom's own
@@ -48,7 +49,7 @@ you have before you serve the API.
   `--host` overrides it, and binding a non-loopback address (e.g. `0.0.0.0`)
   hands approval to every host that can reach the port, over plain HTTP.
 - Requests are refused (`400`) unless their `Host` header is loopback, the
-  bound `--host`, or a name passed with `--allow-host` (repeatable) — a guard
+  bound `--host`, or a name passed with `--allow-host` (repeatable); a guard
   against DNS rebinding, not authentication. A wildcard bind admits no LAN
   address by itself: serve LAN clients with, e.g.,
   `--host 0.0.0.0 --allow-host 192.168.1.20`. IPv6 hosts are refused.

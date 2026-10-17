@@ -3,11 +3,11 @@ heartbeat once.
 
 The on-demand overlay DESIGN.md §5 names ("a consumer invokes 'run now'"), not
 a scheduler: one bundle, one `run_cycle` turn, then exit (1 if a cycle already runs
-on the store, naming it). `transport: native`
-(`FilesystemPollAdapter`) and `transport: singer` (`SingerAdapter`) are the
-constructable ones; `mcp`, push/stream and custom normalize are refused at
-load, and so is an adapter missing an option its constructor requires
-— every adapter a loaded bundle declares is built.
+on the store, naming it). `transport: native` (`FilesystemPollAdapter`) and
+`transport: singer` (`SingerAdapter`) are the constructable ones; `mcp`, stream and
+custom normalize are refused at load, and so is an adapter missing an option its
+constructor requires — every adapter a loaded bundle declares is built, except a
+`trigger: push` one, never fetched (`Commands.add_observations` takes its records).
 
 `--now` threads straight to `run_cycle`'s existing `now=`: a
 deterministic-replay override, byte-identical to wall-clock when absent.
@@ -28,7 +28,7 @@ from pathlib import Path
 from ..adapters import FilesystemPollAdapter, SingerAdapter
 from ..config import load_bundle
 from ..contracts.action import Principal, PrincipalKind
-from ..contracts.adapter import Adapter, AdapterConfig, Transport
+from ..contracts.adapter import Adapter, AdapterConfig, Transport, TriggerMode
 from ..inference.transport import ChatTransport, build_transport
 from ..inference.types import TransportError
 from ..safety.executor import Executor
@@ -54,7 +54,8 @@ def _build_adapter(cfg: AdapterConfig, bundle) -> Adapter:
 
 
 def _build_adapters(bundle) -> list[Adapter]:
-    return [_build_adapter(cfg, bundle) for cfg in bundle.adapters]
+    # A push adapter is never fetched: its records are handed in (`Commands.add_observations`).
+    return [_build_adapter(cfg, bundle) for cfg in bundle.adapters if cfg.trigger.mode is not TriggerMode.push]
 
 
 @dataclass(frozen=True)

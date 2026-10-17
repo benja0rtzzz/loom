@@ -5,7 +5,7 @@ never DDL, so this can never race a cycle's own first ``bootstrap()`` (the
 reopened bounce: the old write-mode "become ready" open did exactly that,
 racing `_reconcile_generated_columns`'s unlocked ``ALTER TABLE``). Writes
 open writable lazily, only once reached: to release a proposal a real cycle
-already wrote, or to start one (``POST /cycles``, refused unless the store exists).
+already wrote, or to run a command (``POST /cycles``, ``/observations``) on a store that exists.
 
 A missing file answers every read empty, silently; one that exists but
 won't even open read-only (permissions, a non-sqlite file) raises loudly
@@ -20,7 +20,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 from collections.abc import Mapping, Sequence
-from contextlib import AbstractContextManager
+from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, TypeVar
@@ -191,13 +191,13 @@ class PendingStorage(StorageBackend):
                 return self._writer
             # Reached only through `_require()`, which needs a ready store: either a
             # read found real data to act on (`GET /proposals`' `pending_release()`
-            # is empty until a cycle has written one), or a command (`POST /cycles`)
-            # was let through, which `api/commands.py` does only for a store that
-            # exists at the current version. Either way `python -m loom.core` already
-            # made the file and ran its first `bootstrap()`, so this writable open,
-            # and the `bootstrap()` call `SqliteStorageBackend.__init__` always makes,
-            # never races a first one -- though a command's cycle can be the first to
-            # write to it. A later bundle-revision reconcile race is a pre-existing,
+            # is empty until a cycle has written one), or a command (`POST /cycles`,
+            # `POST /observations`) was let through, which `api/commands.py` does only
+            # for a store that exists at the current version. Either way `python -m
+            # loom.core` already made the file and ran its first `bootstrap()`, so this
+            # writable open, and the `bootstrap()` call `SqliteStorageBackend.__init__`
+            # always makes, never races a first one -- though a command can be the first
+            # to write to it. A later bundle-revision reconcile race is a pre-existing,
             # separate risk this does not newly create.
             self._writer = SqliteStorageBackend(
                 self._bundle, self._base_dir, shared_across_threads=True
@@ -458,6 +458,8 @@ class PendingStorage(StorageBackend):
     def hold_cycle(self, cycle_id: str) -> AbstractContextManager[None]:
         return self._require().hold_cycle(cycle_id)
 
+    def hold_add(self) -> AbstractAsyncContextManager[None]:
+        return self._require().hold_add()
 
     def claim_cycle_command(self, key: str, cycle_id: str, *, started_at: datetime) -> None:
         self._require().claim_cycle_command(key, cycle_id, started_at=started_at)

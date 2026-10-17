@@ -12,7 +12,7 @@ discriminated capability-invocation ``POST`` — deferred to the capabilities
 ledger. The line: lifecycle is uniform (every bundle
 has proposals), that POST is agent-specific (keyed on the bundle's registry).
 Given `Commands` (`core.commands`), the app also serves ``POST /cycles``, run a
-cycle now (`api/commands.py`).
+cycle now, and ``POST /observations``, add observations (`api/commands.py`).
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ from starlette.staticfiles import StaticFiles
 from ..contracts.bundle import Bundle
 from ..contracts.runtime import AgentStatus, Liveness, ObjectiveStatusView
 from ..core.commands import Commands, LazyCommands
+from ..core.definition import fetch_transport
 from ..safety.executor import Executor
 from ..safety.registry import Registry
 from ..storage.backend import StorageBackend
@@ -104,7 +105,8 @@ def create_app(
     `allowed_hosts` is the Host-header allow-list every route (HTTP and
     WebSocket) enforces; anything else gets 400 (`LOOPBACK_HOSTS` note).
     `commands` is opt-in the same way: the model transport and adapters a cycle
-    needs are the caller's, so ``POST /cycles`` exists only when it hands them in.
+    needs are the caller's, so ``POST /cycles`` and ``POST /observations`` exist only
+    when it hands them in.
     `viewer_dir` is opt-in: the API is
     headless by default (lane goal "UIs stay clients"), so `/viewer` exists
     only when a caller names a directory -- never inferred from where this
@@ -128,7 +130,10 @@ def create_app(
             "name": bundle.name,
             "revision": bundle.revision,
             "uptime_seconds": (now_utc() - app.state.started_at).total_seconds(),
-            "adapters": [{"name": a.name, "transport": a.transport.value} for a in bundle.adapters],
+            "adapters": [
+                {"name": a.name, "transport": t.value if (t := fetch_transport(a)) else None}
+                for a in bundle.adapters
+            ],
         }
 
     @app.get("/status", response_model=AgentStatus)
