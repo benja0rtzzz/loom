@@ -1,10 +1,15 @@
 """Core harness — the reasoning seam.
 
 Thin orchestration: move data, the model thinks. Holds the reasoning loop
-(`loop.run_cycle`), the runner/task abstraction (in-process now; process pool
-/ distributed later), and the context assembler. See DESIGN.md §5, §10.
+(`loop.run_cycle`), the command entry point a host or the API calls to run it
+now (`commands.Commands`), the runner/task abstraction (in-process now; process
+pool / distributed later), and the context assembler. See DESIGN.md §5, §10.
 """
 
+from .commands import Commands, CommandsUnavailable, CycleCommandResult, CycleRunning, LazyCommands
 from .loop import CycleResult, run_cycle
 
-__all__ = ["CycleResult", "run_cycle"]
+__all__ = [
+    "Commands", "CommandsUnavailable", "CycleCommandResult", "CycleResult", "CycleRunning",
+    "LazyCommands", "run_cycle",
+]

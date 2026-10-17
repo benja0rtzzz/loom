@@ -19,6 +19,7 @@ import math
 import re
 import sqlite3
 from collections.abc import Mapping, Sequence
+from contextlib import AbstractContextManager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -50,8 +51,10 @@ from .backend import (
     StorageBackend,
     StorageFull,
 )
+from . import cycle_lock
 from .margin import compute_margin
 from .records import (
+    CycleCommandRecord,
     CycleRecord,
     DeliveryRecord,
     LimitsCap,
@@ -102,8 +105,9 @@ _TOMBSTONE_MIN_FLOOR = timedelta(days=1)
 # gain `extracted`/`unextracted` (Envelope's own new columns) --
 # a real ALTER on an existing table, so it needs a step. 7 = the `cycle_skips`
 # table -- one more brand-new table, same reason as 4 and 5: no step of
-# its own, this just records the version bump.
-_STORE_VERSION = 7
+# its own, this just records the version bump. 8 = the `cycle_commands` table,
+# the same again.
+_STORE_VERSION = 8
 
 # The closed `select` vocabulary: the envelope's own
 # columns (including the raw `fields` JSON blob, selectable whole) plus any
@@ -305,6 +309,23 @@ CREATE TABLE IF NOT EXISTS cycle_skips (
     count INTEGER NOT NULL CHECK (count >= 1),
     first_record_id TEXT NOT NULL,
     PRIMARY KEY (cycle_id, adapter, stream)
+) WITHOUT ROWID;
+"""
+
+# A keyed run-now command (`core.commands`): the key a caller names, the cycle it
+# ran, and how it ended. The PRIMARY KEY and the UNIQUE `cycle_id` make "one
+# cycle per command, one command per cycle" unspellable to break. `finished_at`
+# is NULL while the cycle runs and for good if its process died; `error` only
+# ever sits beside `finished_at`. Claimed once and finished once, never rolled
+# up (ADR 0005 §2).
+_CYCLE_COMMANDS_DDL = """
+CREATE TABLE IF NOT EXISTS cycle_commands (
+    key TEXT PRIMARY KEY,
+    cycle_id TEXT NOT NULL UNIQUE,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    error TEXT,
+    CHECK (error IS NULL OR finished_at IS NOT NULL)
 ) WITHOUT ROWID;
 """
 
@@ -561,6 +582,7 @@ class SqliteStorageBackend(StorageBackend):
         self._conn.executescript(_CYCLE_RECORDS_DDL)
         self._conn.executescript(_BUNDLE_REVISIONS_DDL)
         self._conn.executescript(_CYCLE_SKIPS_DDL)
+        self._conn.executescript(_CYCLE_COMMANDS_DDL)
         self._conn.executescript(_GENERATED_COLUMNS_META_DDL)
         self._conn.executescript(_ROLLUP_STATE_DDL)
         self._conn.executescript(_ROLLED_UP_KEYS_DDL)
@@ -1745,6 +1767,45 @@ class SqliteStorageBackend(StorageBackend):
                 label: ObjectiveOutcome(**outcome)
                 for label, outcome in json.loads(row["objectives"]).items()
             },
+            error=row["error"],
+        )
+
+    # --- the cycle lock (`storage/cycle_lock.py`) ----------------------------------
+
+    def hold_cycle(self, cycle_id: str) -> AbstractContextManager[None]:
+        return cycle_lock.hold(self.path, cycle_id)
+
+    # --- cycle commands (a keyed run-now, `core.commands`) ------------------------
+
+    def claim_cycle_command(self, key: str, cycle_id: str, *, started_at: datetime) -> None:
+        try:
+            self._conn.execute(
+                "INSERT INTO cycle_commands (key, cycle_id, started_at) VALUES (?, ?, ?)",
+                (key, cycle_id, to_utc_iso(started_at)),
+            )
+        except sqlite3.IntegrityError as exc:
+            self._conn.rollback()  # the failed INSERT's implicit transaction must not keep the write lock
+            raise ValueError(f"command key {key!r} or cycle {cycle_id!r} is already claimed") from exc
+        self._conn.commit()
+
+    def finish_cycle_command(self, key: str, *, finished_at: datetime, error: str | None = None) -> None:
+        cur = self._conn.execute(
+            "UPDATE cycle_commands SET finished_at = ?, error = ? WHERE key = ? AND finished_at IS NULL",
+            (to_utc_iso(finished_at), error, key),
+        )
+        self._conn.commit()
+        if cur.rowcount != 1:
+            raise ValueError(f"command key {key!r} is not claimed, or already finished")
+
+    def get_cycle_command(self, key: str) -> CycleCommandRecord | None:
+        row = self._conn.execute("SELECT * FROM cycle_commands WHERE key = ?", (key,)).fetchone()
+        if row is None:
+            return None
+        return CycleCommandRecord(
+            key=row["key"],
+            cycle_id=row["cycle_id"],
+            started_at=from_utc_iso(row["started_at"]),
+            finished_at=from_utc_iso(row["finished_at"]) if row["finished_at"] else None,
             error=row["error"],
         )
 

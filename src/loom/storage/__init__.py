@@ -13,7 +13,9 @@ from .backend import (
     GENESIS_CURSOR,
     AuditWindowUsage,
     CycleCursor,
+    CycleLockUnavailable,
     CyclePage,
+    CycleRunning,
     ObservationCursor,
     ObservationPage,
     ObservationQueryError,
@@ -22,6 +24,7 @@ from .backend import (
 )
 from .margin import compute_margin
 from .records import (
+    CycleCommandRecord,
     CycleRecord,
     DeliveryRecord,
     LimitsCap,
@@ -52,7 +55,9 @@ __all__ = [
     "AuditWindowUsage",
     "CheckpointStage",
     "CycleCursor",
+    "CycleLockUnavailable",
     "CyclePage",
+    "CycleRunning",
     "GENESIS_CURSOR",
     "ObservationCursor",
     "ObservationPage",
@@ -60,6 +65,7 @@ __all__ = [
     "StorageBackend",
     "StorageFull",
     "SqliteStorageBackend",
+    "CycleCommandRecord",
     "CycleRecord",
     "DeliveryRecord",
     "LimitsCap",

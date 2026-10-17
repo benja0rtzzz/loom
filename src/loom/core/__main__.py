@@ -2,7 +2,8 @@
 heartbeat once.
 
 The on-demand overlay DESIGN.md §5 names ("a consumer invokes 'run now'"), not
-a scheduler: one bundle, one `run_cycle` turn, then exit. `transport: native`
+a scheduler: one bundle, one `run_cycle` turn, then exit (1 if a cycle already runs
+on the store, naming it). `transport: native`
 (`FilesystemPollAdapter`) and `transport: singer` (`SingerAdapter`) are the
 constructable ones; `mcp`, push/stream and custom normalize are refused at
 load, and so is an adapter missing an option its constructor requires
@@ -19,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import sys
 import uuid
+from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -27,12 +29,13 @@ from ..adapters import FilesystemPollAdapter, SingerAdapter
 from ..config import load_bundle
 from ..contracts.action import Principal, PrincipalKind
 from ..contracts.adapter import Adapter, AdapterConfig, Transport
-from ..inference.transport import build_transport
+from ..inference.transport import ChatTransport, build_transport
 from ..inference.types import TransportError
 from ..safety.executor import Executor
 from ..safety.registry import Registry
-from ..secrets import FileSecretBackend
-from ..storage import SqliteStorageBackend, workspace_dir
+from ..secrets import FileSecretBackend, SecretBackend
+from ..storage import CycleRunning, SqliteStorageBackend, StorageBackend, workspace_dir
+from .commands import Commands
 from .loop import CycleResult, run_cycle
 
 
@@ -52,6 +55,50 @@ def _build_adapter(cfg: AdapterConfig, bundle) -> Adapter:
 
 def _build_adapters(bundle) -> list[Adapter]:
     return [_build_adapter(cfg, bundle) for cfg in bundle.adapters]
+
+
+@dataclass(frozen=True)
+class Wiring:
+    """What a cycle runs with besides its model, as this CLI builds it. The API server
+    builds its `Commands` through `build_commands`, so the two construct it one way."""
+
+    registry: Registry
+    executor: Executor
+    adapters: list[Adapter]
+    secrets: SecretBackend
+
+
+def build_wiring(bundle, storage: StorageBackend) -> Wiring:
+    registry = Registry(bundle)
+    return Wiring(
+        registry=registry,
+        executor=Executor(
+            registry, storage, audit=bundle.audit, workspace_for=partial(workspace_dir, bundle)
+        ),
+        adapters=_build_adapters(bundle),
+        secrets=FileSecretBackend(),  # the default adapter auth resolves through (ADR 0008 §2)
+    )
+
+
+def _model_transport(bundle, who: str) -> ChatTransport | None:
+    """The bundle's model transport, or `None` with a warning when it names none this
+    process can build: a cycle then fails only if it must reason."""
+    try:
+        return build_transport(bundle.inference)
+    except ValueError as exc:
+        print(f"{who}: no transport available ({exc}); reasoning will fail if needed", file=sys.stderr)
+        return None
+
+
+def build_commands(bundle, storage: StorageBackend) -> Commands:
+    """`Commands` over `storage`, wired as this CLI wires a cycle, for `python -m loom.api`.
+    The model is not probed here: the server starts without one, as it starts without a
+    store, and a cycle that needs a missing model reports it."""
+    wiring = build_wiring(bundle, storage)
+    return Commands(
+        bundle, storage, wiring.registry, wiring.executor,
+        transport=_model_transport(bundle, "loom api"), adapters=wiring.adapters, secrets=wiring.secrets,
+    )
 
 
 def _report(bundle_path: str, result: CycleResult) -> None:
@@ -85,18 +132,9 @@ def _report(bundle_path: str, result: CycleResult) -> None:
 async def _run(bundle_path: str, *, now: datetime | None = None) -> int:
     bundle = load_bundle(bundle_path)
     storage = SqliteStorageBackend(bundle)
-    registry = Registry(bundle)
-    executor = Executor(
-        registry, storage, audit=bundle.audit, workspace_for=partial(workspace_dir, bundle)
-    )
-    adapters = _build_adapters(bundle)
+    wiring = build_wiring(bundle, storage)
 
-    transport = None
-    try:
-        transport = build_transport(bundle.inference)
-    except ValueError as exc:
-        print(f"loom run: no transport available ({exc}); reasoning will fail if needed", file=sys.stderr)
-
+    transport = _model_transport(bundle, "loom run")
     if transport is not None:
         try:
             await transport.probe()
@@ -105,11 +143,15 @@ async def _run(bundle_path: str, *, now: datetime | None = None) -> int:
             return 1
 
     actor = Principal(id=f"cli-{uuid.uuid4().hex[:8]}", kind=PrincipalKind.schedule)
-    result = await run_cycle(
-        bundle, storage, registry, executor,
-        actor=actor, transport=transport, adapters=adapters, now=now,
-        secrets=FileSecretBackend(),  # the default adapter auth resolves through (ADR 0008 §2)
-    )
+    try:
+        result = await run_cycle(
+            bundle, storage, wiring.registry, wiring.executor,
+            actor=actor, transport=transport, adapters=wiring.adapters, now=now,
+            secrets=wiring.secrets,
+        )
+    except CycleRunning as exc:  # another cycle holds the store, so this scheduled tick yields
+        print(f"loom run {bundle_path}: refused: {exc}", file=sys.stderr)
+        return 1
     _report(bundle_path, result)
     return 0
 

@@ -17,6 +17,7 @@ Delivery (ADR 0010 §1) sends each cooldown-survivor once per channel via
 
 from __future__ import annotations
 
+import functools
 import json
 import math
 import re
@@ -88,7 +89,12 @@ from ..util.cel_lock import CEL_COMPILE_LOCK
 from ..util.time import now_utc
 from .definition import definition_view
 
-__all__ = ["CycleResult", "run_cycle"]
+__all__ = ["CycleResult", "new_cycle_id", "run_cycle"]
+
+
+def new_cycle_id() -> str:
+    """The id one `run_cycle` turn runs under: minted here unless the caller names it."""
+    return f"cycle-{uuid.uuid4().hex}"
 
 
 @dataclass(frozen=True)
@@ -1004,6 +1010,22 @@ def _overall_objective_status(objective_status: Mapping[str, ObjectiveStatus]) -
     return ObjectiveStatus.passed
 
 
+def _one_cycle_per_store(turn: Callable[..., Any]) -> Callable[..., Any]:
+    """Run `turn` holding its store's cycle lock for the whole turn, so a cycle
+    asked for while another runs on that store, in this process or any other, is
+    refused with `CycleRunning` naming the running one (`StorageBackend.hold_cycle`).
+    Every path that runs a cycle calls `run_cycle`, so this is the one guard."""
+
+    @functools.wraps(turn)
+    async def guarded(bundle: Bundle, storage: StorageBackend, *args: Any, cycle_id: str | None = None, **kwargs: Any):
+        cycle_id = cycle_id if cycle_id is not None else new_cycle_id()
+        with storage.hold_cycle(cycle_id):
+            return await turn(bundle, storage, *args, cycle_id=cycle_id, **kwargs)
+
+    return guarded
+
+
+@_one_cycle_per_store
 async def run_cycle(
     bundle: Bundle,
     storage: StorageBackend,
@@ -1019,6 +1041,7 @@ async def run_cycle(
     secrets: SecretBackend | None = None,
     http_client: httpx.AsyncClient | None = None,
     timezone: str | None = None,
+    cycle_id: str | None = None,
 ) -> CycleResult:
     """One on-demand heartbeat turn (DESIGN.md §5's "run now" overlay).
 
@@ -1049,6 +1072,11 @@ async def run_cycle(
     `ChatTransport`) so tests inject a fake and the suite never pays for a
     real model load.
 
+    The turn holds the store's cycle lock throughout (`_one_cycle_per_store`): a cycle
+    already running on that store, in any process, raises `CycleRunning` naming it before
+    any work. `cycle_id` names the turn up front, for a caller that holds the lock itself
+    and claims a key under it (`core.commands`); omitted, the turn mints its own.
+
     `timezone` is the host's IANA zone name, required every cycle when the bundle
     declares `timezone: host` and refused otherwise (`safety/zone.py::validate_host_timezone`,
     ADR 0012); the measures' calendar periods are read in it (ADR 0004).
@@ -1071,7 +1099,7 @@ async def run_cycle(
     # `--now` replay's fixed instant and would make every cycle's duration
     # read zero.
     cycle_started_monotonic = time.monotonic()
-    context_ref = f"cycle-{uuid.uuid4().hex}"
+    context_ref = cycle_id if cycle_id is not None else new_cycle_id()
     # The one id this turn mints, reused as `context_ref` below (gated,
     # DESIGN.md §9/ADR 0013 §7's existing meaning) AND passed explicitly, as
     # `cycle_id`, to every write this cycle makes (ADR 0013 §6) --

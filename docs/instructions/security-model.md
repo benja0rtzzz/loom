@@ -25,8 +25,9 @@ you have before you serve the API.
 **What it does not guarantee.**
 
 - The agent API has no authentication. Anything that can send an HTTP request
-  to its port can list proposals, read status, and approve or reject — `curl`
-  is enough.
+  to its port can list proposals, read status, approve or reject, and start a
+  cycle (`POST /cycles`) — `curl` is enough. A started cycle spends model calls,
+  within the bundle's `limits`, and the gate still governs what it may do.
 - The approving actor is client-asserted. The body's `actor` (for example
   `{"id": "me", "kind": "human", "authenticated": true}`) is accepted as
   sent: nothing checks that a human made the call, the ledger records

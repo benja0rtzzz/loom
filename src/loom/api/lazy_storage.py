@@ -4,8 +4,8 @@ run. Reads go through a read-only connection, always —
 never DDL, so this can never race a cycle's own first ``bootstrap()`` (the
 reopened bounce: the old write-mode "become ready" open did exactly that,
 racing `_reconcile_generated_columns`'s unlocked ``ALTER TABLE``). Writes
-open writable lazily, only once reached — structurally only after a real
-cycle already wrote the proposal being approved/rejected, never first.
+open writable lazily, only once reached: to release a proposal a real cycle
+already wrote, or to start one (``POST /cycles``, refused unless the store exists).
 
 A missing file answers every read empty, silently; one that exists but
 won't even open read-only (permissions, a non-sqlite file) raises loudly
@@ -20,6 +20,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 from collections.abc import Mapping, Sequence
+from contextlib import AbstractContextManager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, TypeVar
@@ -32,6 +33,7 @@ from ..contracts.runtime import Notification
 from ..safety.measures import NO_DATA, MeasureValue
 from ..storage import (
     AuditWindowUsage,
+    CycleCommandRecord,
     CycleCursor,
     CyclePage,
     CycleRecord,
@@ -119,6 +121,14 @@ class PendingStorage(StorageBackend):
             "it is migrated when python -m loom.core next runs"
         )
 
+    def unusable_reason(self) -> str | None:
+        """Why a command cannot run on this store now: none exists yet, or it is behind
+        this Loom's version. This process never creates or migrates one (ADR 0005 §10),
+        so both wait for `python -m loom.core`. ``None`` when the store is usable."""
+        if self._ready() is not None:
+            return None
+        return self.not_ready_reason() or f"not ready: no store at {self._path}"
+
     def _open_reader(self) -> SqliteStorageBackend | None:
         """A read-only connection to the real store, or `None` before `loom.core`
         has ever created the file — cached forever once opened (a WAL
@@ -179,14 +189,16 @@ class PendingStorage(StorageBackend):
         with self._lock:
             if self._writer is not None:
                 return self._writer
-            # Reached only through `_require()`, i.e. only after a read already
-            # found real data to act on (`GET /proposals`' `pending_release()`
-            # is empty until a cycle has written one) -- the file is long past
-            # its first `bootstrap()` by construction, so this writable open,
-            # and the `bootstrap()` call `SqliteStorageBackend.__init__` always
-            # makes, is never racing a cycle's first-ever one. A later
-            # bundle-revision reconcile race is a pre-existing, separate risk
-            # this does not newly create.
+            # Reached only through `_require()`, which needs a ready store: either a
+            # read found real data to act on (`GET /proposals`' `pending_release()`
+            # is empty until a cycle has written one), or a command (`POST /cycles`)
+            # was let through, which `api/commands.py` does only for a store that
+            # exists at the current version. Either way `python -m loom.core` already
+            # made the file and ran its first `bootstrap()`, so this writable open,
+            # and the `bootstrap()` call `SqliteStorageBackend.__init__` always makes,
+            # never races a first one -- though a command's cycle can be the first to
+            # write to it. A later bundle-revision reconcile race is a pre-existing,
+            # separate risk this does not newly create.
             self._writer = SqliteStorageBackend(
                 self._bundle, self._base_dir, shared_across_threads=True
             )
@@ -437,6 +449,21 @@ class PendingStorage(StorageBackend):
 
     def query_cycle_records(self, limit: int | None = None, cycle_id: str | None = None) -> list[CycleRecord]:
         return self._read([], lambda real: real.query_cycle_records(limit, cycle_id))
+
+    # --- the cycle lock, then cycle commands (a keyed run-now, `core.commands`) -------
+
+    def hold_cycle(self, cycle_id: str) -> AbstractContextManager[None]:
+        return self._require().hold_cycle(cycle_id)
+
+
+    def claim_cycle_command(self, key: str, cycle_id: str, *, started_at: datetime) -> None:
+        self._require().claim_cycle_command(key, cycle_id, started_at=started_at)
+
+    def finish_cycle_command(self, key: str, *, finished_at: datetime, error: str | None = None) -> None:
+        self._require().finish_cycle_command(key, finished_at=finished_at, error=error)
+
+    def get_cycle_command(self, key: str) -> CycleCommandRecord | None:
+        return self._read(None, lambda real: real.get_cycle_command(key))
 
     def get_revision(self, revision: str) -> RevisionRecord | None:
         return self._read(None, lambda real: real.get_revision(revision))

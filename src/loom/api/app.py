@@ -11,6 +11,8 @@ Still NOT the write surface DESIGN.md §12 also names — the generic
 discriminated capability-invocation ``POST`` — deferred to the capabilities
 ledger. The line: lifecycle is uniform (every bundle
 has proposals), that POST is agent-specific (keyed on the bundle's registry).
+Given `Commands` (`core.commands`), the app also serves ``POST /cycles``, run a
+cycle now (`api/commands.py`).
 """
 
 from __future__ import annotations
@@ -26,12 +28,14 @@ from starlette.staticfiles import StaticFiles
 
 from ..contracts.bundle import Bundle
 from ..contracts.runtime import AgentStatus, Liveness, ObjectiveStatusView
+from ..core.commands import Commands, LazyCommands
 from ..safety.executor import Executor
 from ..safety.registry import Registry
 from ..storage.backend import StorageBackend
 from ..storage.workspace import workspace_dir
 from ..util.time import now_utc
 from . import observations
+from .commands import build_router as build_commands_router
 from .cycles import build_router as build_cycles_router
 from .definition import build_router as build_definition_router
 from .lazy_storage import PendingStorage
@@ -84,6 +88,7 @@ def create_app(
     *,
     allowed_hosts: Sequence[str] = LOOPBACK_HOSTS,
     viewer_dir: Path | None = None,
+    commands: Commands | LazyCommands | None = None,
 ) -> FastAPI:
     """One agent, one app: `bundle` + the `storage` its loop already writes to.
     `storage`'s lifecycle (including `close()`) stays caller-owned, never this
@@ -98,6 +103,8 @@ def create_app(
 
     `allowed_hosts` is the Host-header allow-list every route (HTTP and
     WebSocket) enforces; anything else gets 400 (`LOOPBACK_HOSTS` note).
+    `commands` is opt-in the same way: the model transport and adapters a cycle
+    needs are the caller's, so ``POST /cycles`` exists only when it hands them in.
     `viewer_dir` is opt-in: the API is
     headless by default (lane goal "UIs stay clients"), so `/viewer` exists
     only when a caller names a directory -- never inferred from where this
@@ -144,6 +151,8 @@ def create_app(
     app.include_router(build_stream_router(storage))
     app.include_router(build_cycles_router(storage))
     app.include_router(build_lifecycle_router(bundle, storage, registry, executor))
+    if commands is not None:
+        app.include_router(build_commands_router(bundle, storage, commands))
 
     if viewer_dir is not None:
         # The live viewer (`clients/viewer/`): plain HTML/JS/CSS,

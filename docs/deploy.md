@@ -1,14 +1,14 @@
 # Cold-start deploy
 
 Walking a fresh machine from `git clone` to a Loom agent turning its
-heartbeat and serving its read surface. This is the *sequence* and its
+heartbeat and serving its API. This is the *sequence* and its
 verification steps only — command flags live in `CLAUDE.md`'s Commands
 section, plist mechanics live in `deploy/launchd/README.md`; neither is
 restated here.
 
 **What this is not.** Not an installer: Loom is a tenant, not an admin
-(`CLAUDE.md`). Every step below either runs a command already documented
-elsewhere, or is explicitly the human's own manual action.
+(`CLAUDE.md`). Every step below runs a command documented
+elsewhere, or is the human's own manual action.
 
 ## Prerequisites — the human's job, not Loom's
 
@@ -23,9 +23,8 @@ normally would on your machine:
   `inference.provider: codex-cli` (the subprocess transport,
   `src/loom/inference/codex.py`) — or whatever else your bundle's
   `inference.provider` needs (a local HTTP server, a cloud API key in the
-  environment, etc.). Loom does not check any of this until step 4 below,
-  and it never checks it by asking you to run a command up front — the
-  *probe* is the check (see step 4).
+  environment, etc.). Loom checks none of this until step 4,
+  where the *probe* is the check.
 
 ## 1. Clone and install dependencies
 
@@ -87,27 +86,26 @@ working" check — there is no separate manual verification step, by design
    `src/loom/core/loop.py::run_cycle`. A brand-new deployment with no
    observations yet evaluates its objectives `no_data`, so the *first* cold
    cycle typically probes your provider without spending a real inference
-   call. That is a property of your bundle's objectives, not a Loom
-   guarantee: an objective already failed on cycle one reasons for real
-   immediately.
+   call. That depends on your bundle's objectives: one already
+   failed on cycle one reasons for real.
 
 Expect one line per objective plus a `reasoned: True/False` line
 (`_report` in `__main__.py`) — `reasoned: False` on a quiet cycle confirms
 step 3's default without you needing to read logs.
 
-## 5. Serve the read surface
+## 5. Serve the agent API
 
 ```sh
 uv run --offline python -m loom.api <bundle.yaml> [--host H] [--port P]
 ```
 
 Reads the same SQLite file step 4 writes (`SqliteStorageBackend`'s default
-`./.loom/data/<bundle-name>.sqlite3`, resolved from the current working
-directory — run steps 4 and 5 from the same directory, or set
-`storage.options.path` in the bundle). It serves the agent API
-(DESIGN.md §12, `src/loom/api/app.py`), reading stored state and never
-recomputing a cycle; `/health`, `/info` and `/status` are the first reads to
-try, and `tests/test_api.py` holds their shapes.
+`./.loom/data/<bundle-name>.sqlite3`, from the current working directory — run
+steps 4 and 5 from one directory, or set `storage.options.path` in the bundle).
+It serves the agent API (DESIGN.md §12, `src/loom/api/app.py`): reads never
+recompute a cycle, and `POST /cycles` starts one on demand once step 4 has
+created the store. `/health`, `/info` and `/status` are the first reads to try;
+`tests/test_api.py` holds their shapes.
 
 ## 6. Optional (macOS): install as launchd services
 
