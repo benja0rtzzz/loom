@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -352,6 +352,26 @@ def test_skips_forwarded_with_record(tmp_path):
     )
 
     assert storage.query_skips("cycle-1") == skips
+
+
+def test_rolled_up_lookup_forwarded(tmp_path):
+    # The lookup is a read: it answers from the read-only connection, never
+    # opens the writer, and says False before any store exists. Fails if the
+    # forwarding is dropped.
+    db_path = tmp_path / "tombstone.sqlite3"
+    bundle = _bundle(db_path)
+    absent = PendingStorage(_bundle(tmp_path / "none.sqlite3"))
+    assert absent.is_rolled_up("s", "o1") is False
+    store = SqliteStorageBackend(bundle)
+    store.write_envelope(_envelope("o1"), OnConflict.update)
+    store.compact({}, _TS + timedelta(days=1))
+    store.close()
+    storage = PendingStorage(bundle)
+
+    assert storage.is_rolled_up("s", "o1") is True
+    assert storage.is_rolled_up("s", "o2") is False
+    assert storage._writer is None
+    storage.close()
 
 
 def test_write_behind_version_refused(tmp_path):

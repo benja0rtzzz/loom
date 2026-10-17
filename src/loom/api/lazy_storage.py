@@ -233,6 +233,9 @@ class PendingStorage(StorageBackend):
     def get_envelope(self, source: str, id: str) -> Envelope | None:
         return self._read(None, lambda real: real.get_envelope(source, id))
 
+    def is_rolled_up(self, source: str, id: str) -> bool:
+        return self._read(False, lambda real: real.is_rolled_up(source, id))
+
     def last_observation_at(self) -> datetime | None:
         return self._read(None, lambda real: real.last_observation_at())
 

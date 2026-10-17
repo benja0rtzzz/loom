@@ -193,7 +193,8 @@ async def _consume(
     every file each cycle), so the stored envelope is read first and handed
     to `_resolve_extraction`: a value that still checks is reused, and under
     `on_conflict: ignore` a stored record skips extraction -- no model call
-    spent, no good value overwritten by a held one.
+    spent, no good value overwritten by a held one. A tombstoned key (its row
+    rolled up) is held the same way, without a call: the store drops the record.
     """
     consumed = 0
     skips: dict[tuple[str, str], SkipRecord] = {}
@@ -487,6 +488,8 @@ async def _resolve_extraction(
     snippet, before any transport check or model call: a re-poll of unchanged
     text costs no call and survives an outage. A field it holds as
     `unextracted`, or whose text changed, goes to the model as on a first poll.
+    A key the store tombstoned is held with no call at all, `write_envelope`
+    dropping the record as it always did.
     """
     fields = dict(envelope.fields)
     text = pending_extraction.text
@@ -521,6 +524,10 @@ async def _resolve_extraction(
     if stored is not None and on_conflict is OnConflict.ignore:
         for name in pending:
             unextracted[name] = "record already stored; on_conflict: ignore keeps it as first stored"
+        return _finish()
+    if storage.is_rolled_up(envelope.source, envelope.id):
+        for name in pending:
+            unextracted[name] = "key already rolled up"
         return _finish()
     if not isinstance(text, str) or not text:
         for name in pending:

@@ -925,6 +925,14 @@ class SqliteStorageBackend(StorageBackend):
             self._conn.commit()
         return True
 
+    def is_rolled_up(self, source: str, id: str) -> bool:
+        return (
+            self._conn.execute(
+                "SELECT 1 FROM _rolled_up_keys WHERE source = ? AND id = ?", (source, id)
+            ).fetchone()
+            is not None
+        )
+
     def get_envelope(self, source: str, id: str) -> Envelope | None:
         row = self._conn.execute(
             "SELECT source, id, type, timestamp, ingested_at, timestamp_imputed, fields, "

@@ -203,6 +203,13 @@ class StorageBackend(ABC):
     def get_envelope(self, source: str, id: str) -> Envelope | None: ...
 
     @abstractmethod
+    def is_rolled_up(self, source: str, id: str) -> bool:
+        """True when ``(source, id)`` is tombstoned: its row rolled up
+        (`rollup._tombstone`) and ``write_envelope`` drops a record with that key.
+        A key search, never a scan, and a pure read: only a write refreshes a
+        tombstone."""
+
+    @abstractmethod
     def last_observation_at(self) -> datetime | None:
         """The most recent envelope ``timestamp`` across the whole log, or
         ``None`` if it is empty. The durable, cross-restart liveness signal

@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -119,6 +119,17 @@ def test_query_cycles_uses_cycle_index(backend):
     _assert_index_matters(
         backend, "status_history", "idx_status_history_cycle", lambda: backend.query_cycles(limit=50)
     )
+
+
+# --- is_rolled_up: the tombstone lookup `core` makes per record pending extraction ---------
+
+
+def test_rolled_up_lookup_uses_index(backend):
+    # A key search on the primary key, never a table scan.
+    backend.compact({}, _T0 + timedelta(days=1))
+    sql = _capture_sql(backend, "_rolled_up_keys", lambda: backend.is_rolled_up("s", "o7"))
+    plan = _explain(backend._conn, sql)
+    assert "sqlite_autoindex__rolled_up_keys_1" in plan and "SCAN _rolled_up_keys" not in plan, plan
 
 
 # --- query_observations, narrowed to one cycle ---------------------------------------------
