@@ -54,11 +54,13 @@ from .backend import (
 from . import add_lock, cycle_lock
 from .margin import compute_margin
 from .records import (
+    ChildExit,
     CycleCommandRecord,
     CycleRecord,
     DeliveryRecord,
     LimitsCap,
     LimitTripRecord,
+    LineageRecord,
     MeasureSample,
     ObjectiveOutcome,
     ObjectiveStatus,
@@ -67,6 +69,7 @@ from .records import (
     StatsFidelity,
     StatsRow,
     StatusRecord,
+    TerminalState,
 )
 from .rollup import RollupPlan, RollupState, compact_observations, compile_row_predicate, describe_rollup, row_matches
 
@@ -106,8 +109,8 @@ _TOMBSTONE_MIN_FLOOR = timedelta(days=1)
 # a real ALTER on an existing table, so it needs a step. 7 = the `cycle_skips`
 # table -- one more brand-new table, same reason as 4 and 5: no step of
 # its own, this just records the version bump. 8 = the `cycle_commands` table,
-# the same again.
-_STORE_VERSION = 8
+# the same again. 9 = the `objective_state` and `child_lineage` tables, the same again.
+_STORE_VERSION = 9
 
 # The closed `select` vocabulary: the envelope's own
 # columns (including the raw `fields` JSON blob, selectable whole) plus any
@@ -327,6 +330,49 @@ CREATE TABLE IF NOT EXISTS cycle_commands (
     error TEXT,
     CHECK (error IS NULL OR finished_at IS NOT NULL)
 ) WITHOUT ROWID;
+"""
+
+# What the engine keeps to resolve a terminal objective (DESIGN.md §5), one row per
+# objective label, written in `write_status`'s own transaction: the `condition` the
+# deadline clock is pinned to, the pinned absolute `deadline_at`, the run of passing
+# evaluations so far, and the bundle revision a met or expired objective resolved under.
+# A row whose `condition` is NULL belongs to an objective that is no longer terminal.
+# Not history: `status_history` carries each cycle's lifecycle, never these pins.
+_OBJECTIVE_STATE_DDL = """
+CREATE TABLE IF NOT EXISTS objective_state (
+    objective TEXT PRIMARY KEY,
+    condition TEXT,
+    deadline_at TEXT,
+    streak_since TEXT,
+    streak_count INTEGER NOT NULL DEFAULT 0,
+    resolved_revision TEXT
+);
+"""
+
+# The children a parent spawned (`core.children`), one row per spawn, in the parent's own
+# store. `instance` is the per-spawn identity and `alias` the one restrictions attach to.
+# A row is open until `reaped_at` and `exit_state` are set together (the CHECK), once;
+# whether an open row's child lives is the runner's to say, so no column records it.
+# `exit_state` mirrors `ChildExit` 1:1. Never rolled up: a spawn is not recomputable.
+_CHILD_LINEAGE_DDL = f"""
+CREATE TABLE IF NOT EXISTS child_lineage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    alias TEXT NOT NULL,
+    instance TEXT NOT NULL UNIQUE,
+    bundle TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    composed_revision TEXT NOT NULL,
+    handle TEXT NOT NULL,
+    api TEXT,
+    store TEXT,
+    depth_remaining INTEGER NOT NULL CHECK (depth_remaining >= 0),
+    spawned_at TEXT NOT NULL,
+    reaped_at TEXT,
+    exit_state TEXT CHECK (exit_state IS NULL OR exit_state IN ({",".join(f"'{e.value}'" for e in ChildExit)})),
+    archive TEXT,
+    CHECK ((reaped_at IS NULL) = (exit_state IS NULL))
+);
+CREATE INDEX IF NOT EXISTS idx_child_lineage_open ON child_lineage(reaped_at);
 """
 
 # A `bundle.revision`'s definition (ADR 0005 §8), stored once however many
@@ -585,6 +631,8 @@ class SqliteStorageBackend(StorageBackend):
         self._conn.executescript(_BUNDLE_REVISIONS_DDL)
         self._conn.executescript(_CYCLE_SKIPS_DDL)
         self._conn.executescript(_CYCLE_COMMANDS_DDL)
+        self._conn.executescript(_OBJECTIVE_STATE_DDL)
+        self._conn.executescript(_CHILD_LINEAGE_DDL)
         self._conn.executescript(_GENERATED_COLUMNS_META_DDL)
         self._conn.executescript(_ROLLUP_STATE_DDL)
         self._conn.executescript(_ROLLED_UP_KEYS_DDL)
@@ -1139,6 +1187,16 @@ class SqliteStorageBackend(StorageBackend):
     # --- status -----------------------------------------------------------------
 
     def write_status(self, record: StatusRecord, *, cycle_id: str | None = None) -> None:
+        # The status row, its history row and a terminal objective's pins are one fact:
+        # all three commit together, or a failure leaves none of them.
+        try:
+            self._write_status_rows(record, cycle_id)
+        except BaseException:
+            self._conn.rollback()
+            raise
+        self._conn.commit()
+
+    def _write_status_rows(self, record: StatusRecord, cycle_id: str | None) -> None:
         params = (
             record.objective,
             record.status.value,
@@ -1171,14 +1229,47 @@ class SqliteStorageBackend(StorageBackend):
             """,
             params,
         )
-        self._conn.commit()
+        # The terminal bookkeeping rides the same transaction: a reader sees a lifecycle
+        # and the pins it was resolved under together, or neither.
+        terminal = record.terminal
+        if terminal is not None:
+            self._conn.execute(
+                """
+                INSERT INTO objective_state
+                    (objective, condition, deadline_at, streak_since, streak_count, resolved_revision)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(objective) DO UPDATE SET
+                    condition=excluded.condition, deadline_at=excluded.deadline_at,
+                    streak_since=excluded.streak_since, streak_count=excluded.streak_count,
+                    resolved_revision=excluded.resolved_revision
+                """,
+                (
+                    record.objective, terminal.condition,
+                    to_utc_iso(terminal.deadline_at) if terminal.deadline_at else None,
+                    to_utc_iso(terminal.streak_since) if terminal.streak_since else None,
+                    terminal.streak_count, terminal.resolved_revision,
+                ),
+            )
+        else:  # no longer terminal: forget its pins (cleared, not deleted)
+            self._conn.execute(
+                "UPDATE objective_state SET condition = NULL, deadline_at = NULL, streak_since = NULL, "
+                "streak_count = 0, resolved_revision = NULL WHERE objective = ?",
+                (record.objective,),
+            )
+
+    _STATUS_JOIN = """
+        SELECT s.*, o.condition AS t_condition, o.deadline_at AS t_deadline_at,
+               o.streak_since AS t_streak_since, o.streak_count AS t_streak_count,
+               o.resolved_revision AS t_resolved_revision
+        FROM status s LEFT JOIN objective_state o ON o.objective = s.objective
+    """
 
     def get_status(self, objective: str) -> StatusRecord | None:
-        row = self._conn.execute("SELECT * FROM status WHERE objective = ?", (objective,)).fetchone()
+        row = self._conn.execute(f"{self._STATUS_JOIN} WHERE s.objective = ?", (objective,)).fetchone()
         return self._row_to_status(row) if row is not None else None
 
     def list_status(self) -> list[StatusRecord]:
-        rows = self._conn.execute("SELECT * FROM status ORDER BY objective").fetchall()
+        rows = self._conn.execute(f"{self._STATUS_JOIN} ORDER BY s.objective").fetchall()
         return [self._row_to_status(r) for r in rows]
 
     def query_status_history(
@@ -1234,6 +1325,8 @@ class SqliteStorageBackend(StorageBackend):
 
     @staticmethod
     def _row_to_status(row: sqlite3.Row) -> StatusRecord:
+        # A history row carries no pins (it is not joined); a current row joins them.
+        has_pins = "t_condition" in row.keys() and row["t_condition"] is not None
         return StatusRecord(
             objective=row["objective"],
             status=row["status"],
@@ -1242,6 +1335,13 @@ class SqliteStorageBackend(StorageBackend):
             activated_at=from_utc_iso(row["activated_at"]) if row["activated_at"] else None,
             updated_at=from_utc_iso(row["updated_at"]),
             cycle_id=row["cycle_id"],
+            terminal=TerminalState(
+                condition=row["t_condition"],
+                deadline_at=from_utc_iso(row["t_deadline_at"]) if row["t_deadline_at"] else None,
+                streak_since=from_utc_iso(row["t_streak_since"]) if row["t_streak_since"] else None,
+                streak_count=row["t_streak_count"],
+                resolved_revision=row["t_resolved_revision"],
+            ) if has_pins else None,
         )
 
     # --- audit ledger (append-only) -----------------------------------------------
@@ -1845,6 +1945,72 @@ class SqliteStorageBackend(StorageBackend):
             error=row["error"],
         )
 
+    # --- child lineage (`core.children`) -----------------------------------------------
+
+    def record_spawn(self, record: LineageRecord) -> LineageRecord:
+        try:
+            cur = self._conn.execute(
+                """
+                INSERT INTO child_lineage
+                    (alias, instance, bundle, revision, composed_revision, handle, api, store,
+                     depth_remaining, spawned_at, reaped_at, exit_state, archive)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.alias, record.instance, record.bundle, record.revision,
+                    record.composed_revision, record.handle, record.api, record.store,
+                    record.depth_remaining, to_utc_iso(record.spawned_at),
+                    to_utc_iso(record.reaped_at) if record.reaped_at else None,
+                    record.exit_state.value if record.exit_state else None, record.archive,
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            self._conn.rollback()
+            raise ValueError(f"instance {record.instance!r} already has a lineage row") from exc
+        self._conn.commit()
+        return record.model_copy(update={"id": cur.lastrowid})
+
+    def update_lineage_endpoint(self, instance: str, *, handle: str, api: str | None) -> None:
+        cur = self._conn.execute(
+            "UPDATE child_lineage SET handle = ?, api = ? WHERE instance = ? AND reaped_at IS NULL",
+            (handle, api, instance),
+        )
+        self._conn.commit()
+        if cur.rowcount != 1:
+            raise ValueError(f"instance {instance!r} has no open lineage row")
+
+    def get_lineage(self, instance: str) -> LineageRecord | None:
+        row = self._conn.execute("SELECT * FROM child_lineage WHERE instance = ?", (instance,)).fetchone()
+        return self._row_to_lineage(row) if row is not None else None
+
+    def query_lineage(self, *, open_only: bool = False) -> list[LineageRecord]:
+        where = " WHERE reaped_at IS NULL" if open_only else ""
+        rows = self._conn.execute(f"SELECT * FROM child_lineage{where} ORDER BY id").fetchall()
+        return [self._row_to_lineage(r) for r in rows]
+
+    def close_lineage(
+        self, instance: str, *, reaped_at: datetime, exit_state: ChildExit, archive: str | None = None
+    ) -> None:
+        cur = self._conn.execute(
+            "UPDATE child_lineage SET reaped_at = ?, exit_state = ?, archive = ? "
+            "WHERE instance = ? AND reaped_at IS NULL",
+            (to_utc_iso(reaped_at), exit_state.value, archive, instance),
+        )
+        self._conn.commit()
+        if cur.rowcount != 1:
+            raise ValueError(f"instance {instance!r} has no open lineage row")
+
+    @staticmethod
+    def _row_to_lineage(row: sqlite3.Row) -> LineageRecord:
+        return LineageRecord(
+            id=row["id"], alias=row["alias"], instance=row["instance"], bundle=row["bundle"],
+            revision=row["revision"], composed_revision=row["composed_revision"],
+            handle=row["handle"], api=row["api"], store=row["store"],
+            depth_remaining=row["depth_remaining"], spawned_at=from_utc_iso(row["spawned_at"]),
+            reaped_at=from_utc_iso(row["reaped_at"]) if row["reaped_at"] else None,
+            exit_state=row["exit_state"], archive=row["archive"],
+        )
+
     def get_revision(self, revision: str) -> RevisionRecord | None:
         row = self._conn.execute(
             "SELECT * FROM bundle_revisions WHERE revision = ?", (revision,)
@@ -1869,3 +2035,17 @@ class SqliteStorageBackend(StorageBackend):
 
     def close(self) -> None:
         self._conn.close()
+
+
+def read_lineage(source: Path, *, open_only: bool = True) -> list[LineageRecord]:
+    """The lineage rows of the store file at `source`, read straight off the file (read-only, no
+    backend, no migration): how a parent finds what a child it stopped had spawned in its own
+    store. ``sqlite3.Error`` when `source` is not a store this version wrote."""
+    conn = sqlite3.connect(f"file:{quote(str(source))}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        where = " WHERE reaped_at IS NULL" if open_only else ""
+        rows = conn.execute(f"SELECT * FROM child_lineage{where} ORDER BY id").fetchall()
+        return [SqliteStorageBackend._row_to_lineage(r) for r in rows]
+    finally:
+        conn.close()

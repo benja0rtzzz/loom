@@ -1485,8 +1485,10 @@ def test_bundle_gets_its_own_sqlite_file(tmp_path):
 # three more WAL frames (399_456 fresh), spending that too, so the cap moves to
 # 420_000 (~20KB of room), without hardcoding an exact write count (WAL
 # growth-per-commit is a real-environment number, not a designed constant) and
-# without papering over the next schema addition's need to retune.
-_SMALL_MAX_BYTES = 420_000
+# without papering over the next schema addition's need to retune. The
+# `objective_state` and `child_lineage` tables were that addition (469_496 fresh), so
+# the cap moves to 490_000, the same ~20KB of room.
+_SMALL_MAX_BYTES = 490_000
 
 
 def test_effective_raw_window_explicit(tmp_path):

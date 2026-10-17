@@ -1,8 +1,7 @@
 # Loom bundle — FULL fixture: MIGRATION / debt-paydown agent
 #
-# Stress-test shape: a full `Objective` mapping beside the bare-CEL shorthand
-# (`terminal: true` + `deadline` are refused at load until the
-# met/expired/served lifecycle is built). Uses `rolling_window` memory (`summary_buffer` is refused at load
+# Stress-test shape: a terminal `Objective` mapping with a `deadline` beside the
+# bare-CEL shorthand. Uses `rolling_window` memory (`summary_buffer` is refused at load
 # until it is built). Also deliberately declares one
 # measure NO objective/condition/notification reads (`rows_migrated_total`) to
 # exercise the advisory `UnusedMeasureWarning` path — captured by the
@@ -16,14 +15,15 @@ name: legacy-data-migration
 schema_version: v1
 
 # --- goal ----------------------------------------------------------------------
-# Both objectives are invariants: `legacy_rows_cleared` spells the full
-# {condition} mapping, `error_budget` the bare-CEL shorthand. Once the terminal
-# lifecycle ships, `legacy_rows_cleared` gains `terminal: true` +
-# `deadline: 90d` — met retires it, an unmet deadline expires it (DESIGN.md §5).
+# `legacy_rows_cleared` is terminal with a `deadline: 90d` — stably met retires it, an
+# unmet deadline expires it (DESIGN.md §5) — and `error_budget` is the bare-CEL
+# invariant shorthand, so the agent never parks.
 goal:
   objectives:
     legacy_rows_cleared:
       condition: "m.rows_remaining <= 0"
+      terminal: true
+      deadline: 90d
     error_budget: "m.error_rate <= 0.02"      # invariant shorthand (bare CEL)
   evaluate_every: 1h
 

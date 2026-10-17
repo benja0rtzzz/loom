@@ -20,8 +20,6 @@ reserved value of a live field, is refused when it loads, naming it; what is not
 - memory.policy <policy> has no runtime reader yet
 - memory.policy 'retrieval' has no runtime reader yet
 - memory.embed_cold: true has no runtime reader yet
-- a non-default agents section has no runtime reader yet
-- goal.objectives <label> <spelled> -- the met/expired/served lifecycle has no runtime reader yet
 - audit.archive_after has no runtime reader yet
 - audit.erasure <erasure> has no runtime reader yet
 - capability <method> <unread> has no runtime reader yet
@@ -243,7 +241,7 @@ small on-device model's context budget. See DESIGN.md §11.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `adapters` | `list[AdapterConfig]` | `[]` |  |
-| `agents` | `AgentsSpec` | all defaults | Parent-side policy for child agents this bundle may spawn (depth/width caps + alias -> ChildRef). The child's own bundle stays the base truth for its goal/measures/capabilities; this is restriction only. Anything but the default is refused at load until the engine runtime (spawn_agent, lineage, reaping) is built. |
+| `agents` | `AgentsSpec` | all defaults | Parent-side policy for child agents this bundle may spawn (depth/width caps + alias -> ChildRef). The child's own bundle stays the base truth for its goal/measures/capabilities; this is restriction only. |
 | `audit` | `AuditConfig` | all defaults |  |
 | `behavior` | `BehaviorSpec` | required |  |
 | `capabilities` | `list[Capability]` | `[]` |  |
@@ -815,8 +813,8 @@ See DESIGN.md §5.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `condition` | `str` | required | CEL over {m, state, now}; the single source of truth for any threshold. |
-| `deadline` | `Duration \| None` | `null` | Terminal-only expiry horizon relative to activation; resolved to an absolute UTC deadline once by the engine. Past it unmet -> `expired`. Refused at load with its terminal objective. |
-| `terminal` | `bool` | `false` | Reach-once achievement (retire on met) vs invariant maintain (default). `true` is refused at load until the lifecycle ships. |
+| `deadline` | `Duration \| None` | `null` | Terminal-only expiry horizon relative to activation; resolved to an absolute UTC deadline once by the engine, keyed by `condition`. Past it unmet -> `expired`. |
+| `terminal` | `bool` | `false` | Reach-once achievement (retire on met) vs invariant maintain (default). |
 
 ## ObjectiveSpec
 

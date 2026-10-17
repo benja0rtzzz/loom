@@ -33,12 +33,14 @@ from ..contracts.runtime import Notification
 from ..safety.measures import NO_DATA, MeasureValue
 from ..storage import (
     AuditWindowUsage,
+    ChildExit,
     CycleCommandRecord,
     CycleCursor,
     CyclePage,
     CycleRecord,
     DeliveryRecord,
     LimitTripRecord,
+    LineageRecord,
     MeasureSample,
     ObjectiveStatus,
     ObservationCursor,
@@ -469,6 +471,25 @@ class PendingStorage(StorageBackend):
 
     def get_cycle_command(self, key: str) -> CycleCommandRecord | None:
         return self._read(None, lambda real: real.get_cycle_command(key))
+
+    # --- child lineage (a parent served from here keeps its lineage in this store) ---
+
+    def record_spawn(self, record: LineageRecord) -> LineageRecord:
+        return self._require().record_spawn(record)
+
+    def update_lineage_endpoint(self, instance: str, *, handle: str, api: str | None) -> None:
+        self._require().update_lineage_endpoint(instance, handle=handle, api=api)
+
+    def get_lineage(self, instance: str) -> LineageRecord | None:
+        return self._read(None, lambda real: real.get_lineage(instance))
+
+    def query_lineage(self, *, open_only: bool = False) -> list[LineageRecord]:
+        return self._read([], lambda real: real.query_lineage(open_only=open_only))
+
+    def close_lineage(
+        self, instance: str, *, reaped_at: datetime, exit_state: ChildExit, archive: str | None = None
+    ) -> None:
+        self._require().close_lineage(instance, reaped_at=reaped_at, exit_state=exit_state, archive=archive)
 
     def get_revision(self, revision: str) -> RevisionRecord | None:
         return self._read(None, lambda real: real.get_revision(revision))

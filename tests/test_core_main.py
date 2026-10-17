@@ -209,6 +209,8 @@ def _fake_cycle_result() -> SimpleNamespace:
         notifications=[],
         deliveries=[],
         limits=SimpleNamespace(tripped=False, reason=None),
+        served=False,
+        reaped=(),
     )
 
 
@@ -237,6 +239,18 @@ def test_report_no_skip_line(capsys):
     _report("bundle.yaml", _fake_cycle_result())
 
     assert "skipped" not in capsys.readouterr().out
+
+
+def test_report_names_served_and_reaped(capsys):
+    from loom.core.__main__ import _report
+
+    result = _fake_cycle_result()
+    result.served, result.reaped = True, ("a1b2c3",)
+
+    _report("bundle.yaml", result)
+
+    out = capsys.readouterr().out
+    assert "served: nothing is active" in out and "reaped child a1b2c3" in out
 
 
 _PINNED = datetime(2026, 8, 13, 20, 0, 0, tzinfo=timezone.utc)

@@ -3,8 +3,7 @@
 # Stress-test shape: two Singer poll taps feeding one goal (push/stream triggers
 # and `mcp` are refused at load), a `dangerous` capability
 # gated by a CEL `condition` with `approval: human`, and severity/cooldown
-# notifications. Validates against the REAL `Bundle.model_validate`; a
-# non-default `agents:` is refused at load.
+# notifications. Validates against the REAL `Bundle.model_validate`.
 
 name: fleet-monitor
 schema_version: v1

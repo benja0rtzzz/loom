@@ -134,7 +134,7 @@ def _refuse_stats_without_embeddings(bundle: Bundle, path: str | Path) -> None:
         )
 
 
-def load_bundle(path: str | Path, *, allow_host: bool = False) -> Bundle:
+def load_bundle(path: str | Path, *, allow_host: bool = False, check_children: bool = True) -> Bundle:
     """Parse + validate a bundle file, translating pydantic's ``ValidationError``
     into :class:`~loom.errors.BundleInvalid` — the one seam where config invalidity
     surfaces for callers (the Agent API foremost) that only want to catch
@@ -150,7 +150,14 @@ def load_bundle(path: str | Path, *, allow_host: bool = False) -> Bundle:
     extra is missing (``_refuse_stats_without_embeddings``). Tests that want
     the raw ``ValidationError`` with no host/schema-version pre-checks at all
     still call ``Bundle.model_validate(load_config(path))`` directly — this
-    wrap is for the loader seam only, not a replacement for that path."""
+    wrap is for the loader seam only, not a replacement for that path.
+
+    A bundle that declares ``agents.children`` is dry-spawned here (``core.compose.dry_spawn``,
+    DESIGN.md §5): each child must load from beside ``path``, match its ``revision`` pin and
+    compose under the parent's restrictions, or the parent is refused with
+    ``ChildBundleInvalid``, so every entry point that loads a bundle refuses one that could not
+    spawn what it declares. ``check_children=False`` is for dry-spawn's own loading of a
+    child, which walks the lineage to the depth it allows itself."""
     data = load_config(path)
     _check_schema_version(data)
     try:
@@ -160,6 +167,10 @@ def load_bundle(path: str | Path, *, allow_host: bool = False) -> Bundle:
     if not allow_host:
         _refuse_host(bundle, path)
         _refuse_stats_without_embeddings(bundle, path)
+    if check_children and bundle.agents.children:
+        from ..core.compose import dry_spawn  # lazy: core imports this module
+
+        dry_spawn(bundle, Path(path).resolve().parent, bundle.agents.max_depth)
     return bundle
 
 

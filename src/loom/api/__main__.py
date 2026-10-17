@@ -23,6 +23,7 @@ from pathlib import Path
 
 from ..config import load_bundle
 from ..core.__main__ import build_commands
+from ..core.children import Supervision
 from ..core.commands import LazyCommands
 from .lazy_storage import PendingStorage
 
@@ -46,6 +47,19 @@ except ModuleNotFoundError as _exc:
     LOOPBACK_HOSTS = None  # type: ignore[assignment]
     create_app = None  # type: ignore[assignment]
     _SERVER_IMPORT_ERROR = _exc
+
+
+def _supervision(bundle, bundle_path: str, host: str, port: int) -> Supervision | None:
+    """What a parent served from here needs to supervise its children: where their bundles sit
+    (beside its own file) and the address they report back to, which only a fixed port names.
+    Built with the first command, like the rest of the wiring, so a bundle that cannot be wired is
+    a 503 saying why, and the server still starts."""
+    if not bundle.agents.children:
+        return None
+    if port == 0:
+        raise ValueError("a bundle that declares agents.children needs a fixed --port: its children report back to it there")
+    reply_host = "127.0.0.1" if host == "0.0.0.0" else host  # children are local processes
+    return Supervision(base_dir=Path(bundle_path).resolve().parent, self_api=f"http://{reply_host}:{port}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -94,6 +108,7 @@ def main(argv: list[str] | None = None) -> int:
             # API with no indication the flag was even noticed.
             parser.error(f"--viewer is not a directory: {viewer_dir}")
 
+    # A parent that declares children is refused here, by `load_bundle`, if any could not spawn.
     bundle = load_bundle(args.bundle_path)
     # No fail-fast probe here anymore: a bundle whose
     # loop has never run once was previously refused at startup, which also
@@ -110,7 +125,9 @@ def main(argv: list[str] | None = None) -> int:
     # `POST /cycles` and `POST /observations` run with the dependencies `python -m loom.core`
     # builds (shared), built on the first command: the server starts as it always did, however
     # they turn out.
-    commands = LazyCommands(lambda: build_commands(bundle, storage))
+    commands = LazyCommands(
+        lambda: build_commands(bundle, storage, supervision=_supervision(bundle, args.bundle_path, args.host, args.port))
+    )
     app =create_app(bundle, storage, allowed_hosts=allowed, viewer_dir=viewer_dir, commands=commands)
     uvicorn.run(app, host=args.host, port=args.port)
     return 0

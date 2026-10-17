@@ -6,7 +6,7 @@ wrapper the inference transport (:mod:`loom.inference.codex`) and, later, the
 M2 ``codex-chat-scrape`` adapter both use — ``claude_cli`` mirrors that same
 primitive/transport split for :mod:`loom.inference.claude`, its own single
 caller today); or a coded capability handler a bundle names by dotted path
-(``files``, resolved at `Registry` build time via `Capability.handler` — see
+(``files`` and ``children``, resolved at `Registry` build time via `Capability.handler` — see
 `src/loom/safety/registry.py`), which has exactly one caller by design but
 still isn't domain logic. ``git`` reads a harness's staged change for both harnesses
 (:mod:`loom.harness`).

@@ -88,7 +88,9 @@ from ..storage.records import (
 )
 from ..util.cel_lock import CEL_COMPILE_LOCK
 from ..util.time import now_utc
+from .children import Boundary, Supervisor
 from .definition import definition_view
+from .lifecycle import is_served, resolve_objective
 
 __all__ = ["CycleResult", "new_cycle_id", "run_cycle"]
 
@@ -117,6 +119,8 @@ class CycleResult:
     last_notified: dict[str, datetime]
     limits: LimitsDecision
     status: AgentStatus
+    served: bool = False
+    reaped: tuple[str, ...] = ()
 
 
 def record_limit_trip(
@@ -679,30 +683,19 @@ async def _resolve_extraction(
 
 
 def _status_records(
-    storage: StorageBackend, objective_status: Mapping[str, ObjectiveStatus], now: datetime
+    storage: StorageBackend, bundle: Bundle, objective_status: Mapping[str, ObjectiveStatus], now: datetime
 ) -> list[StatusRecord]:
-    """Per-objective status rows for this cycle. Lifecycle carries forward
-    unchanged (default `active`) — the terminal met/expired/served state
-    machine (DESIGN.md §5's stable-met-over-a-window / deadline-pinning
-    logic) is not implemented by this loop yet. An invariant-only bundle
-    (e.g. the reference bundle) never needs it; `terminal: true` (and the
-    `deadline` spellable only beside it) is refused at load until the
-    lifecycle is built, so no loaded bundle reaches here with one.
-    """
-    records = []
-    for label, status in objective_status.items():
-        prior = storage.get_status(label)
-        records.append(
-            StatusRecord(
-                objective=label,
-                status=status,
-                lifecycle=prior.lifecycle if prior is not None else ObjectiveLifecycle.active,
-                evaluated_at=now,
-                activated_at=prior.activated_at if prior is not None else now,
-                updated_at=now,
-            )
+    """Per-objective status rows for this cycle: each objective's lifecycle is resolved from
+    its stored row and this cycle's evaluation (`core.lifecycle`, DESIGN.md §5)."""
+    objectives = bundle.goal.resolved()
+    window = parse_duration(bundle.goal.evaluate_every)
+    return [
+        resolve_objective(
+            label, objectives[label], status, storage.get_status(label),
+            now=now, revision=bundle.revision, window=window,
         )
-    return records
+        for label, status in objective_status.items()
+    ]
 
 
 def _capability_catalog_lines(bundle: Bundle) -> list[str]:
@@ -842,6 +835,20 @@ def _validate_host_wiring(
             f"host-supplied adapter(s) {extra} have no matching 'host' "
             "declaration in bundle.adapters (ADR 0012)"
         )
+
+
+def _validate_children_wiring(bundle: Bundle, supervisor: Supervisor | None) -> None:
+    """A bundle that declares `agents.children` runs with the supervisor that spawns and
+    reaps them, and one that declares none runs without: either mismatch is refused before the
+    first cycle, as a host mismatch is (`_validate_host_wiring`), never trusted blind."""
+    declared = bool(bundle.agents.children)
+    if declared and supervisor is None:
+        raise ValueError(
+            "bundle declares agents.children but no `supervisor` was given -- its children would "
+            "never be reaped (core.children.Supervisor, built with the bundle's wiring)"
+        )
+    if supervisor is not None and not declared:
+        raise ValueError("a `supervisor` was given but the bundle declares no agents.children")
 
 
 def _validate_stats_embedder(bundle: Bundle, embedder: Embedder | None) -> None:
@@ -1131,6 +1138,7 @@ async def run_cycle(
     http_client: httpx.AsyncClient | None = None,
     timezone: str | None = None,
     cycle_id: str | None = None,
+    supervisor: Supervisor | None = None,
 ) -> CycleResult:
     """One on-demand heartbeat turn (DESIGN.md §5's "run now" overlay).
 
@@ -1176,12 +1184,22 @@ async def run_cycle(
     that channel's delivery to `ok=False`, never raises past this function).
     Only touched when a firing survives cooldown; a cycle that notifies
     nothing constructs no HTTP client (mirrors the `embedder` gating above).
+
+    `supervisor` is the agent's children (`core.children`), required exactly when the bundle
+    declares `agents.children`. A cycle reaps at its boundaries and nowhere else (DESIGN.md §5):
+    at the start, children that ended on their own, ran past their `ttl` or were left by a cycle
+    that ended without reaping them; at the end, those and every child whose policy is `reap`.
+    The ones reaped are `CycleResult.reaped`.
     """
     _validate_host_wiring(bundle, transport, adapters)
+    _validate_children_wiring(bundle, supervisor)
     host_zone = validate_host_timezone(bundle, timezone, caller="run_cycle")
     _validate_stats_embedder(bundle, embedder)
     live = now is None  # no pinned `now` -- a real "run now" turn, not a replay/test/host
     now = now if now is not None else now_utc()
+    reaped: list[str] = []
+    if supervisor is not None:
+        reaped += await supervisor.reap_boundary(Boundary.start, now)
     # Wall-clock elapsed, measured the same way
     # `_LedgeredTransport` already measures one model-call attempt's own
     # duration (`time.monotonic()`) -- never from `now`, which may be a
@@ -1219,8 +1237,13 @@ async def run_cycle(
         measures_now = measures_now.astimezone(host_zone)
     measures = storage.compute_measures(bundle.measures, now=measures_now)
     objective_status = evaluate_objectives(bundle.goal, measures)
-    for record in _status_records(storage, objective_status, now):
+    records = _status_records(storage, bundle, objective_status, now)
+    for record in records:
         storage.write_status(record, cycle_id=context_ref)
+    # A met or expired objective is retired: the model neither sees it nor is asked to fix it
+    # (DESIGN.md §5), and with nothing active left the agent is served and reasons no more.
+    active = {r.objective for r in records if r.lifecycle is ObjectiveLifecycle.active}
+    served = is_served(records)
 
     # A cycle that raises past this
     # point (measures/objective_status already final -- a `TransportError`
@@ -1232,7 +1255,7 @@ async def run_cycle(
     error_text: str | None = None
     original_exc: BaseException | None = None
     try:
-        off_target = any(s is ObjectiveStatus.failed for s in objective_status.values())
+        off_target = any(objective_status[label] is ObjectiveStatus.failed for label in active)
 
         emission: CycleEmission | None = None
         emission_errors: list[str] = []
@@ -1268,7 +1291,9 @@ async def run_cycle(
                         "cycle is off-target and needs to reason, but no `transport` was given"
                     )
                 reasoned = True
-                messages = _build_messages(bundle, measures, objective_status, storage)
+                messages = _build_messages(
+                    bundle, measures, {k: v for k, v in objective_status.items() if k in active}, storage
+                )
                 try:
                     result = await request_emission(
                         _LedgeredTransport(transport, storage, bundle, now, context_ref),
@@ -1398,7 +1423,14 @@ async def run_cycle(
         # clause above when this turn raised; `None` on an ordinary cycle --
         # either way this `finally` runs exactly once, success or failure,
         # because reaching this `try` already means measures/objective_status
-        # exist.
+        # exist. The boundary reap comes first so a failing record write cannot skip it,
+        # and its own failure is held until the record is written.
+        reap_error: Exception | None = None
+        if supervisor is not None:
+            try:
+                reaped += await supervisor.reap_boundary(Boundary.end, now)
+            except Exception as exc:
+                reap_error = exc
         measure_samples = {
             name: MeasureSample(no_data=True) if value is NO_DATA else MeasureSample(value=value)
             for name, value in measures.items()
@@ -1441,6 +1473,10 @@ async def run_cycle(
                 )
             else:
                 raise
+        if reap_error is not None:
+            if original_exc is None:
+                raise reap_error
+            original_exc.add_note(f"reaping children also failed: {type(reap_error).__name__}: {reap_error}")
 
     status = AgentStatus(
         name=bundle.name,
@@ -1473,4 +1509,6 @@ async def run_cycle(
         last_notified=updated_last_notified,
         limits=limits_decision,
         status=status,
+        served=served,
+        reaped=tuple(reaped),
     )

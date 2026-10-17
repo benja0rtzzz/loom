@@ -21,7 +21,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from ..contracts.bundle import NotificationTransport
 from ..util.time import now_utc, require_utc
@@ -44,12 +44,34 @@ class ObjectiveLifecycle(str, Enum):
     served = "served"
 
 
+class TerminalState(BaseModel):
+    """What the engine keeps to resolve one terminal objective (DESIGN.md §5): the
+    `condition` its clock is pinned to, the pinned absolute `deadline_at`, the run of
+    passing evaluations so far (`streak_since`, `streak_count`) and the bundle
+    `resolved_revision` a met or expired objective was resolved under, which only a
+    different revision re-arms. Engine bookkeeping beside the status row, not part of
+    the per-cycle history (`status_history` carries lifecycle, not pins)."""
+
+    condition: str
+    deadline_at: datetime | None = None
+    streak_since: datetime | None = None
+    streak_count: int = Field(default=0, ge=0)
+    resolved_revision: str | None = None
+
+    @field_validator("deadline_at", "streak_since")
+    @classmethod
+    def _require_utc(cls, dt: datetime | None) -> datetime | None:
+        return require_utc(dt)
+
+
 class StatusRecord(BaseModel):
     """One row of the status table — what the loop last concluded for one objective.
     Single stored source the Agent API later reads verbatim (DESIGN.md §12); the
     engine overwrites this row every cycle it evaluates that objective (upsert, not
     append — the observation log and audit ledger are the append-only history, this
-    is the current-state projection).
+    is the current-state projection). `terminal` is the engine's bookkeeping for a
+    terminal objective and `None` for an invariant one; it is written in the same
+    transaction as the row.
     """
 
     objective: str
@@ -58,6 +80,7 @@ class StatusRecord(BaseModel):
     evaluated_at: datetime
     activated_at: datetime | None = None
     updated_at: datetime = Field(default_factory=now_utc)
+    terminal: TerminalState | None = None
     cycle_id: str | None = Field(
         default=None,
         description=(
@@ -295,6 +318,52 @@ class CycleRecord(BaseModel):
     @classmethod
     def _require_utc(cls, dt: datetime) -> datetime:
         return require_utc(dt)  # type: ignore[return-value]
+
+
+class ChildExit(str, Enum):
+    """How a child's lineage row came to close (ADR 0007: a closed vocabulary)."""
+
+    ttl = "ttl"  # its time-to-live ran out
+    parent_exit = "parent_exit"  # its parent's cycle ended and its policy is `reap`
+    orphaned = "orphaned"  # a parent cycle ended without reaping it (a crash): reaped at the next start
+    exited = "exited"  # found gone: it ended on its own
+    stopped = "stopped"  # reaped on request
+
+
+class LineageRecord(BaseModel):
+    """One child a parent spawned (DESIGN.md §5, `core.children`): identity is the
+    `alias` the parent's restrictions attach to plus the per-spawn `instance` its history
+    attaches to. `revision` is the child's own `Bundle.revision` and `composed_revision`
+    the one it ran under (the parent's restrictions applied). `handle` is the runner's
+    opaque handle and `api` the child's Agent API address. A row is open until `reaped_at`
+    and `exit_state` are set together; whether an open row's child still lives is asked
+    of the runner, never read from here."""
+
+    id: int | None = None
+    alias: str
+    instance: str
+    bundle: str
+    revision: str
+    composed_revision: str
+    handle: str
+    api: str | None = None
+    store: str | None = None
+    depth_remaining: int = Field(ge=0)
+    spawned_at: datetime
+    reaped_at: datetime | None = None
+    exit_state: ChildExit | None = None
+    archive: str | None = None
+
+    @field_validator("spawned_at", "reaped_at")
+    @classmethod
+    def _require_utc(cls, dt: datetime | None) -> datetime | None:
+        return require_utc(dt)
+
+    @model_validator(mode="after")
+    def _closed_together(self) -> LineageRecord:
+        if (self.reaped_at is None) != (self.exit_state is None):
+            raise ValueError("reaped_at and exit_state are set together, or neither is")
+        return self
 
 
 class CycleCommandRecord(BaseModel):

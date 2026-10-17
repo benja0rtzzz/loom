@@ -114,14 +114,13 @@ class Objective(BaseModel):
     )
     terminal: bool = Field(
         default=False,
-        description="Reach-once achievement (retire on met) vs invariant maintain (default). "
-        "`true` is refused at load until the lifecycle ships.",
+        description="Reach-once achievement (retire on met) vs invariant maintain (default).",
     )
     deadline: Duration | None = Field(
         default=None,
         description="Terminal-only expiry horizon relative to activation; resolved to an "
-        "absolute UTC deadline once by the engine. Past it unmet -> `expired`. "
-        "Refused at load with its terminal objective.",
+        "absolute UTC deadline once by the engine, keyed by `condition`. Past it unmet -> "
+        "`expired`.",
     )
 
     @model_validator(mode="after")
@@ -1647,9 +1646,7 @@ class Bundle(BaseModel):
         default_factory=AgentsSpec,
         description="Parent-side policy for child agents this bundle may spawn "
         "(depth/width caps + alias -> ChildRef). The child's own bundle stays the "
-        "base truth for its goal/measures/capabilities; this is restriction only. "
-        "Anything but the default is refused at load until the engine runtime "
-        "(spawn_agent, lineage, reaping) is built.",
+        "base truth for its goal/measures/capabilities; this is restriction only.",
     )
     revision: str = Field(
         default="",
@@ -1926,17 +1923,6 @@ class Bundle(BaseModel):
             refused.append("memory.policy 'retrieval' has no runtime reader yet")
         if isinstance(self.memory, TieredMemory) and self.memory.embed_cold:
             refused.append("memory.embed_cold: true has no runtime reader yet")
-        if self.agents != AgentsSpec():
-            refused.append("a non-default agents section has no runtime reader yet")
-        # `deadline` is spellable only beside `terminal: true` (Objective's own
-        # validator), so the terminal check is the whole gate; the reason names both.
-        for label, obj in self.goal.resolved().items():
-            if obj.terminal:
-                spelled = "terminal: true + deadline" if obj.deadline else "terminal: true"
-                refused.append(
-                    f"goal.objectives {label!r} {spelled} -- the met/expired/served "
-                    "lifecycle has no runtime reader yet"
-                )
         if self.audit.archive_after is not None:
             refused.append("audit.archive_after has no runtime reader yet")
         if self.audit.erasure is not ErasureScope.none:

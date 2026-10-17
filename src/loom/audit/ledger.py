@@ -21,6 +21,7 @@ import gzip
 import json
 import os
 import sqlite3
+from collections.abc import Iterable, Mapping
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
@@ -402,6 +403,24 @@ SELECT proposal_id FROM (
 """
 
 
+def write_cold_file(rows: Iterable[Mapping[str, Any]], dest: Path) -> Path:
+    """Write `rows` to `dest` as a gzip'd JSONL cold file: one JSON object per row, keyed by
+    column name, stored values verbatim (:func:`row_to_entry` reads a parsed line back). The
+    file is written beside `dest`, fsynced and renamed into place, so `dest` is either whole or
+    absent, and a caller that removes the source afterwards has the record. Archiving an
+    `audit_ledger` row anywhere (`archive_settled` here, `storage.archive_audit` for a reaped
+    child's) goes through this one writer. `dest`'s folder must exist."""
+    tmp = dest.with_name(dest.name + ".tmp")
+    with open(tmp, "wb") as raw:
+        with gzip.GzipFile(fileobj=raw, mode="wb") as gz:
+            for row in rows:
+                gz.write(json.dumps(dict(row), sort_keys=True).encode() + b"\n")
+        raw.flush()
+        os.fsync(raw.fileno())
+    os.replace(tmp, dest)
+    return dest
+
+
 def archive_settled(conn: sqlite3.Connection, before: datetime, dest_dir: Path, stem: str) -> Path | None:
     """Move every row of each *settled* proposal -- latest stage terminal (so
     never one `recoverable_proposals` would resume) and no row at/after
@@ -421,15 +440,7 @@ def archive_settled(conn: sqlite3.Connection, before: datetime, dest_dir: Path, 
     ids = [r["id"] for r in rows]
     # AUTOINCREMENT ids are never reused, so the id range names a file no
     # earlier archive can have claimed.
-    dest = dest_dir / f"{stem}.audit-archive.{ids[0]}-{ids[-1]}.jsonl.gz"
-    tmp = dest.with_name(dest.name + ".tmp")
-    with open(tmp, "wb") as raw:
-        with gzip.GzipFile(fileobj=raw, mode="wb") as gz:
-            for r in rows:
-                gz.write(json.dumps(dict(r), sort_keys=True).encode() + b"\n")
-        raw.flush()
-        os.fsync(raw.fileno())
-    os.replace(tmp, dest)
+    dest = write_cold_file(rows, dest_dir / f"{stem}.audit-archive.{ids[0]}-{ids[-1]}.jsonl.gz")
     conn.execute("DELETE FROM audit_ledger WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(ids),))
     conn.commit()
     return dest

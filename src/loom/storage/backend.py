@@ -28,10 +28,12 @@ from ..contracts.envelope import Envelope
 from ..contracts.runtime import Notification
 from ..errors import LoomError
 from .records import (
+    ChildExit,
     CycleCommandRecord,
     CycleRecord,
     DeliveryRecord,
     LimitTripRecord,
+    LineageRecord,
     MeasureSample,
     ObjectiveStatus,
     RevisionRecord,
@@ -165,6 +167,9 @@ class AuditWindowUsage:
 
     calls: int
     tokens: int
+
+
+_NO_LINEAGE = "this store handle keeps no child lineage: spawn children over a SqliteStorageBackend"
 
 
 class StorageBackend(ABC):
@@ -633,6 +638,36 @@ class StorageBackend(ABC):
     @abstractmethod
     def get_cycle_command(self, key: str) -> CycleCommandRecord | None:
         """The command recorded under ``key``, or ``None``."""
+
+    # --- child lineage (the parent's own store, `core.children`) ----------------------
+    # Concrete, not abstract: only a backend that keeps a parent's lineage overrides them,
+    # and a handle that answers reads alone (`api.lazy_storage.PendingStorage`) is not one.
+    def record_spawn(self, record: LineageRecord) -> LineageRecord:
+        """Append the lineage row of a child just spawned, open, and return it with its id.
+        One row per `instance` (``ValueError`` when it already has one)."""
+        raise NotImplementedError(_NO_LINEAGE)
+
+    def update_lineage_endpoint(self, instance: str, *, handle: str, api: str | None) -> None:
+        """Replace the `handle` and `api` of `instance`'s open row: a parent writes the row before
+        it starts the child (so a parent killed meanwhile leaves a row that names the child) and
+        fills in what the start returned. ``ValueError`` for an unknown or closed row."""
+        raise NotImplementedError(_NO_LINEAGE)
+
+    def get_lineage(self, instance: str) -> LineageRecord | None:
+        """The row of `instance`, open or closed, or ``None``."""
+        raise NotImplementedError(_NO_LINEAGE)
+
+    def query_lineage(self, *, open_only: bool = False) -> list[LineageRecord]:
+        """Every child ever spawned, oldest first; ``open_only`` keeps the rows not yet closed.
+        An open row is a child its parent has not reaped, not proof it lives: the runner decides that."""
+        raise NotImplementedError(_NO_LINEAGE)
+
+    def close_lineage(
+        self, instance: str, *, reaped_at: datetime, exit_state: ChildExit, archive: str | None = None
+    ) -> None:
+        """Close the open row of `instance`, once: ``ValueError`` for an unknown or already
+        closed one. `archive` names where its audit record was kept."""
+        raise NotImplementedError(_NO_LINEAGE)
 
     @abstractmethod
     def get_revision(self, revision: str) -> RevisionRecord | None:
