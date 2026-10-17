@@ -1,6 +1,6 @@
 # Module lanes
 
-One goal file per lane; the routine that runs them is
+One goal file per lane; the routine running them is
 `docs/protocols/module-routine.md`. A lane file holds what the lane is FOR
 (goal, scope, restriction). Work state lives on the tracker (a goal issue's
 checklist, PRs), never here.
@@ -21,7 +21,7 @@ its state, its goal issues as `#N (open)` or `#N (done)`. The open caps are the 
 | [schema](schema.md) | `src/loom/contracts/`, `src/loom/config/` |
 | [safety](safety.md) | `src/loom/safety/`, `src/loom/secrets/` |
 | [persistence](persistence.md) | `src/loom/storage/`, `audit/`, `memory/`, `export/` |
-| [harness](harness.md) | `src/loom/core/`, `inference/`, `tools/`, `util/` |
+| [harness](harness.md) | `src/loom/core/`, `harness/`, `inference/`, `tools/`, `util/` |
 | [io](io.md) | `src/loom/adapters/`, `signals/`, `triggers/` |
 | [api](api.md) | `src/loom/api/` |
 | [connectors](connectors.md) | `connectors/` |
