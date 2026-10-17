@@ -16,7 +16,10 @@ members = [
     "loom-adapter-gmail",
     "loom-apple-fm",
     "loom-bridge-kit",
+    "loom-tap-git",
+    "loom-tap-github",
     "loom-tap-kit",
+    "loom-tap-suite-results",
     "loom-tests",
     "tap-example",
 ]
@@ -818,6 +821,44 @@ dev = [
 ]
 
 [[package]]
+name = "loom-tap-git"
+version = "0.1.0"
+source = { editable = "connectors/adapters/git" }
+
+[package.dev-dependencies]
+dev = [
+    { name = "loom-tap-kit" },
+    { name = "pytest" },
+]
+
+[package.metadata]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "loom-tap-kit", editable = "connectors/adapters/kit" },
+    { name = "pytest", specifier = ">=8.0" },
+]
+
+[[package]]
+name = "loom-tap-github"
+version = "0.1.0"
+source = { editable = "connectors/adapters/github" }
+
+[package.dev-dependencies]
+dev = [
+    { name = "loom-tap-kit" },
+    { name = "pytest" },
+]
+
+[package.metadata]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "loom-tap-kit", editable = "connectors/adapters/kit" },
+    { name = "pytest", specifier = ">=8.0" },
+]
+
+[[package]]
 name = "loom-tap-kit"
 version = "0.1.0"
 source = { editable = "connectors/adapters/kit" }
@@ -834,6 +875,25 @@ dev = [
 dev = [
     { name = "pytest", specifier = ">=8.0" },
     { name = "tap-example", editable = "connectors/adapters/tap-example" },
+]
+
+[[package]]
+name = "loom-tap-suite-results"
+version = "0.1.0"
+source = { editable = "connectors/adapters/suite-results" }
+
+[package.dev-dependencies]
+dev = [
+    { name = "loom-tap-kit" },
+    { name = "pytest" },
+]
+
+[package.metadata]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "loom-tap-kit", editable = "connectors/adapters/kit" },
+    { name = "pytest", specifier = ">=8.0" },
 ]
 
 [[package]]

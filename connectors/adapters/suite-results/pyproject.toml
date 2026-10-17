@@ -1,0 +1,11 @@
+[project]
+name = "loom-tap-suite-results"
+version = "0.1.0"
+requires-python = ">=3.11"
+[project.scripts]
+loom-tap-suite-results = "loom_tap_suite_results.tap:main"
+[dependency-groups]
+dev = ["pytest>=8.0", "loom-tap-kit"]
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

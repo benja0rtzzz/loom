@@ -65,10 +65,8 @@ allow-direct-references = true
 packages = ["src/loom", "src/loom_example", "src/loom_finance"]
 
 [tool.uv.workspace]
-# Connector packages (connectors/CLAUDE.md): each a member of its own, never a
-# dependency of the core, so a plain `uv sync` installs the core alone and a
-# member's dependencies arrive only through `--package <member>`. `tests` is
-# the suite's own virtual member, `loom-tests`: the one declarer of coverage.
+# Members: connectors/CLAUDE.md. `tests` is the suite's own virtual member,
+# `loom-tests`: the one declarer of coverage.
 members = ["connectors/adapters/*", "connectors/providers/*", "tests"]
 
 [tool.uv.sources]
@@ -79,6 +77,9 @@ loom-adapter-gmail = { workspace = true }
 loom-bridge-kit = { workspace = true }
 bridge-example = { workspace = true }
 loom-apple-fm = { workspace = true }
+loom-tap-github = { workspace = true }
+loom-tap-git = { workspace = true }
+loom-tap-suite-results = { workspace = true }
 
 [dependency-groups]
 dev = [

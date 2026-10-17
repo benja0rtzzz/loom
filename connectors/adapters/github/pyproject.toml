@@ -1,0 +1,11 @@
+[project]
+name = "loom-tap-github"
+version = "0.1.0"
+requires-python = ">=3.11"
+[project.scripts]
+loom-tap-github = "loom_tap_github.tap:main"
+[dependency-groups]
+dev = ["pytest>=8.0", "loom-tap-kit"]
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
