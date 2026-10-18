@@ -147,7 +147,7 @@ def test_a_pr_is_not_sized():
 
 
 # Reviews are not split: one blind reviewer reads a PR whatever its size or the lanes it touches (the maintainer's
-# ruling: more than one costs too much). "1 worker per lane" is about workers and stays.
+# ruling: more than one costs too much). A phrase about workers per lane is no split of reviews.
 _SPLIT = re.compile(r"(?i)\bper area\b|\beach area\b|\bseveral (?:areas|lanes)\b|\btop folder\b|"
                     r"\b(?:judges?|reviewers?) (?:per|for each) (?:area|lane)\b|\ba judge per\b|\bone judge per\b")
 _REVIEW_FILES = ("docs/protocols/module-routine.md", "docs/protocols/judge-protocol.md", ".claude/agents/loom-judge.md",
@@ -969,6 +969,83 @@ def test_a_goal_gets_gates_when_filed():
     assert ("which the governor sets when it files the goal (`tracker.sh create goal … --label gates`) and only the "
             "maintainer adds later") in section
     assert _door_const("pr_open.py", "GATES_LABEL") == "gates"
+
+
+def test_a_schema_goal_is_filed_with_gates():
+    """A spec that changes the schema names each entry under `## Schema`, and the door files it, or accepts an edit that
+    adds entries, only with the `gates` label the PR door reads (the door's own cases: tests/test_tracker_contract.py)."""
+    routine = _ROUTINE.read_text(encoding="utf-8")
+    assert "A goal whose spec changes the schema is filed with it too." in _section(routine, "Goals and units")
+    shape = _section(routine, "Issues and bodies")
+    for needle in ("(`## Decided`, `## Open` and `## Schema` optional: a spec that changes the schema names each entry under "
+                   "`## Schema`, since the schema doc's gate test is how we work)",
+                   "`tracker.sh` refuses a body missing a section or a checklist line without its proof, and schema entries "
+                   "without the `gates` label, at filing or added by an edit"):
+        assert needle in shape, f"the goal shape no longer says '{needle}'"
+    assert tracker.GATES_LABEL == _door_const("pr_open.py", "GATES_LABEL")
+    assert "schema" not in {name for names in tracker.SECTIONS for name in names}, "`## Schema` is optional, like Decided and Open"
+
+
+def test_apps_are_named_by_role():
+    """Loom's texts call an outside app by what it is to Loom, never by its product name (the maintainer's rule)."""
+    routine = _ROUTINE.read_text(encoding="utf-8")
+    assert "a named driver (an iOS app that embeds Loom, a tutor app, the dev loop, the Loom app, release)" in " ".join(routine.split())
+    assert "Apps (the first two drivers) are low-ceremony" in _section(routine, "Loom and its apps")
+    for path in (_ROUTINE, _JUDGE, _AGENT, _JUDGE_FILE, _ROOT / ".claude" / "agents" / "loom-contractor.md", _ROOT / "README.md"):
+        assert not re.search(r"(?i)\b(?:oka|suwai)\b", path.read_text(encoding="utf-8")), f"{path.name} names an app by its product"
+    assert "The first is an iOS finance app" in " ".join((_ROOT / "README.md").read_text(encoding="utf-8").split())
+
+
+def test_reports_fit_the_lane_rule():
+    """The lane count is gone from the stop that goes out at once; a recorded question's Context is plain facts, as a
+    question to the maintainer is; and a sitting still reviews the usage and session limits."""
+    routine = _ROUTINE.read_text(encoding="utf-8")
+    reports = _section(routine, "Reports and the outcome line")
+    assert "A critical stop, or every running unit blocked on a question, goes out at once." in reports
+    assert "(or a recorded Question, Context as plain facts, Options with cost, Recommendation)" in reports
+    assert "both lanes" not in routine and "file:line" not in reports
+    assert "reviewing state (usage and session limits included) and setting direction" in _section(routine, "Sittings and runs")
+
+
+def test_questions_are_plain_words():
+    """A question to the maintainer is plain words with a trade-off and a recommendation and names no code; a decision's
+    new wording is asked with it, once; a step only the maintainer can take is one ready command."""
+    section = _section(_ROUTINE.read_text(encoding="utf-8"), "Questions: critical or decided")
+    for needle in ("A question to the maintainer is plain words a non-coder answers yes or no, with its trade-off and a "
+                   "recommendation, and names no path, file, function, flag, constant or command.",
+                   "A question whose answer changes decision text or this routine carries the new words, so a decision and its "
+                   "wording are asked once and the same words never again (the landing's hold on them is answered by the merge).",
+                   "A step only the maintainer can take (a merge, a deletion, an install, a settings or sandbox change) is one "
+                   "ready command in its own block; a merge carries the full head SHA read at that moment."):
+        assert needle in section, f"the routine no longer says '{needle}'"
+
+
+def test_the_lane_rule_fits_waves():
+    """A lane names an area, not a limit on workers: a wave runs as many as the budget breaker allows, split by files; the
+    old count of lanes and workers is gone."""
+    routine = _ROUTINE.read_text(encoding="utf-8")
+    lanes = _section(routine, "Lanes")
+    for needle in ("names its goal and scope: an area, not a limit on workers",
+                   "A wave runs as many workers as the budget breaker allows (`goal-loop.md`), split by files: units of one goal that "
+                   "must share a file publish in turn, the later restaging onto the goal branch's tip, and goals open together "
+                   "never share files."):
+        assert needle in lanes, f"the Lanes paragraph no longer says '{needle}'"
+    assert "## Budget breaker" in _LOOP.read_text(encoding="utf-8")
+    assert not re.search(r"(?i)\d+ lanes active|\d+ worker per lane|a third opens", routine)
+
+
+def test_briefs_carry_outside_tool_cases():
+    """The worker's file (every spawn carries it) and the goal shape name an outside tool's error, a timeout, a revoked
+    credential and malformed output, and the judge counts a missing test of them as missing proof."""
+    worker = " ".join(_AGENT.read_text(encoding="utf-8").split())
+    shape = _section(_ROUTINE.read_text(encoding="utf-8"), "Issues and bodies")
+    protocol = " ".join(_JUDGE.read_text(encoding="utf-8").split())
+    assert ("Test each outside tool your change calls (a CLI, a host, a model) for its error, a timeout, a revoked credential "
+            "and malformed output") in worker
+    assert ("Tricky cases to test, for each outside tool the change calls (a CLI, a host, a model) its error, a timeout, a "
+            "revoked credential and malformed output, each with a test") in shape
+    assert ("a called outside tool (a CLI, a host, a model) with no test of its error, a timeout, a revoked credential or "
+            "malformed output") in protocol
 
 
 def test_routine_describes_the_gates():

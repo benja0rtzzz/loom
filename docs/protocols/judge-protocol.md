@@ -8,7 +8,7 @@ governor confirms bounces the unit; the judge gates nothing itself: what asks fo
 maintainer is computed (`scripts/danger.py`).
 
 The governor counts the findings it confirmed into the goal's outcome line as
-`findings=`, which `pr-land.sh` writes into the PR body.
+`findings=`.
 
 ## Allowed inputs — the complete list
 
@@ -39,8 +39,7 @@ allowed inputs.
 
 ## Reading repo files — the pinned ref, never the working tree
 
-The working tree lags origin by several landings (a judge once called a passing
-test broken from a stale copy). Read every repo file from a fetched commit,
+The working tree lags origin by several landings. Read every repo file from a fetched commit,
 one command per file:
 
 - **A unit's commit is named:** `git fetch -q origin <goal branch> && git show <sha>:<path>`
@@ -56,7 +55,8 @@ back to the working tree.
 
 One list, **missing proof:** each claim the diff makes that nothing in it settles: "no
 behavior change" with no equivalence argument, a gate or refusal with no test of the
-refusal, a changed line no test reaches, a test case the review reasons name as removed or
+refusal, a called outside tool (a CLI, a host, a model) with no test of its error, a timeout, a
+revoked credential or malformed output, a changed line no test reaches, a test case the review reasons name as removed or
 altered that still-live code needs, a schema path whose spelling the spec did not approve. The
 goal issue's Rules that must hold, each checklist line's proof, its Tricky cases and Done, and the cited
 contract/ADR text are the measure, and tests in the same change
@@ -81,5 +81,5 @@ Your final message, and nothing written anywhere else:
 
 The governor spawns the judge for **every** unit whose verdict reads `review: needed`, and for no
 other: code decides when to be judged, because discretion would let the judged party choose.
-One judge reads a unit, whatever its size (`module-routine.md`), once: after a bounce no judge runs
+One judge reads a unit, whatever its size, once: after a bounce no judge runs
 again; the governor checks each fix against the test and the killed mutation the worker names.

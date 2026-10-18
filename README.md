@@ -71,7 +71,7 @@ answer on both, or the phone refuses it at load with a reason. Nothing behaves
 differently in silence, and nothing added for the phone changes Loom on a Mac.
 
 The apps that embed Loom live in their own repositories and are clients, not
-part of Loom. The first is Oka, a finance app whose agent runs on Apple
+part of Loom. The first is an iOS finance app whose agent runs on Apple
 Foundation Models. What comes next is in the [milestones](docs/modules/README.md).
 
 ## Technologies

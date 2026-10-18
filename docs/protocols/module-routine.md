@@ -17,22 +17,22 @@ squash-merged at demo acceptance into one commit. Binding with this file: CLAUDE
 
 ## Lanes
 
-One goal file per module (`docs/modules/<lane>.md`) names its goal and scope. A lane
-owns no worktree: the governor makes one per unit (`git worktree add -b <lane>/<N>-<slug>
-.claude/worktrees/<unit> <base>`, the goal branch's tip, or origin/main for a goal's first unit)
-and it goes when the unit lands. Paths outside every lane's scope are the governor's, and a
-change to how we work (the class table in `scripts/danger.py`) is a review trigger or a decision
-question (Landing). **2 lanes active, 1 worker per lane**: a third opens only when both wait on
-the maintainer.
+One goal file per module (`docs/modules/<lane>.md`) names its goal and scope: an area, not a
+limit on workers. A lane owns no worktree: the governor makes one per unit (`git worktree add -b
+<lane>/<N>-<slug> .claude/worktrees/<unit> <base>`, the goal branch's tip, or origin/main for a
+goal's first unit) and it goes when the unit lands. Paths outside every lane's scope are the
+governor's. A wave runs as many workers as the budget breaker allows (`goal-loop.md`), split by
+files: units of one goal that must share a file publish in turn, the later restaging onto the goal
+branch's tip, and goals open together never share files.
 
 ## Goals and units
 
-A goal is about 2 days at 10,000–15,000 source lines. A new goal needs all five: a demo the
-maintainer accepts; a named driver (Oka, the tutor, the dev loop, the Loom app, release); that
-size; any schema change named in its spec; at most 4 goals open at once, in separate areas.
+A goal is about 2 days at 10,000–15,000 source lines. A new goal needs all four: a demo the
+maintainer accepts; a named driver (an iOS app that embeds Loom, a tutor app, the dev loop, the Loom app, release); that
+size; at most 4 goals open at once, in separate areas.
 Its goal issue sits in a milestone unless filed outside on purpose: a theme with as many
 goals as it needs (at most 2 milestones open), its description the theme's text, never a
-checklist or estimate (those live in goal issues); `tracker.sh create|edit|close milestone`
+checklist or estimate; `tracker.sh create|edit|close milestone`
 keep it. `docs/modules/README.md` indexes them.
 
 - **One goal issue per goal, the only issue kind:** the spec, in the shape under Issues and
@@ -42,34 +42,35 @@ keep it. `docs/modules/README.md` indexes them.
   commit header `type(#N)` names the issue and the goal PR says `Refs #N`, never
   `Closes`. A lane boundary never splits a line: the governor authorizes the
   cross-lane edits in the same commit, as a ruling (Issues and bodies). No line count
-  caps a unit, and one reviewer reads it whatever its size (The unit flow). Never bundle a
-  refactor with a feature. A goal's units cannot touch how we work: gate changes come only from
+  caps a unit, and one reviewer reads it whatever its size (The unit flow). A goal's units
+  cannot touch how we work: gate changes come only from
   a goal opened for them, and `pr-open.sh` refuses the rest. That goal carries the `gates`
   label, which the governor sets when it files the goal (`tracker.sh create goal … --label gates`)
-  and only the maintainer adds later.
+  and only the maintainer adds later. A goal whose spec changes the schema is filed with it too.
 - **Findings and follow-ups are checklist lines on the goal issue**, never issues; there is no tracker.
 - **Governor docs batch per conversation** into one unit of a goal; trivial doc
   fixes ride along with the next related unit.
 
 ## Issues and bodies
 
-`scripts/tracker.sh` and the two PR doors refuse a breach, `scripts/tracker-guard.sh`
-denies raw tracker writes, a subagent the three doors and every agent a raw push (the
-maintainer pushes by hand), and `tests/test_goal_docs.py` keeps these numbers in step with the
-scripts' constants.
+`scripts/tracker.sh` and the two PR doors refuse a breach, `scripts/tracker-guard.sh` denies the
+raw writes, and `tests/test_goal_docs.py` keeps these numbers in step with the scripts' constants.
 
 The delete fence (`scripts/path_guard.py`) is a seatbelt for a subagent's common accidents.
-It reads command text, so what a program deletes itself, or a path built at run time, passes
-it (its header names what it cannot see). What enforces is Claude Code's OS sandbox, which the
+It reads command text (its header names what it cannot see). What enforces is Claude Code's OS sandbox, which the
 maintainer turns on in their own settings; no agent changes its own permissions.
 
 - **Issues:** one kind, the goal issue. Title at most 60
   characters, body at most 400 words. A body takes at most 3 edits; an edit that
-  only ticks `[ ]` boxes is exempt (the script diffs the old body against the new).
+  only ticks `[ ]` boxes is exempt.
 - **The shape of a goal issue:** Why; Rules that must hold; Checklist, each line with its
   proof (the test that fails without it, on real data wherever real data exists); Tricky
-  cases to test; Never; Done (`## Decided` and `## Open` optional). `tracker.sh` refuses a body
-  missing a section or a checklist line without its proof.
+  cases to test, for each outside tool the change calls (a CLI, a host, a model) its error, a
+  timeout, a revoked credential and malformed output, each with a test; Never; Done (`## Decided`,
+  `## Open` and `## Schema` optional: a spec that changes the schema names each entry under
+  `## Schema`, since the schema doc's gate test is how we work). `tracker.sh` refuses a body
+  missing a section or a checklist line without its proof, and schema entries without the `gates`
+  label, at filing or added by an edit.
 - **No comments**, on an issue or a PR: the doors and the guard refuse one. Evidence goes
   in a PR body or `scripts/govlog.py`.
 - **Word caps** live in the scripts: `MAX_MILESTONE_WORDS` (a milestone's description,
@@ -86,8 +87,7 @@ maintainer turns on in their own settings; no agent changes its own permissions.
   none per unit); `pr-land.sh` rereads the issue's `## Decided`, fills `## Decision` and the
   Verified line; it is main's one commit message. After it opens no unit is published; an `--amend` leaves it alone. At most 3
   edits; `pr-land.sh` spends one.
-- Read edit counts with `scripts/tracker.sh edits <number>` (a GraphQL query typed
-  by an agent is refused); the original revision GitHub lists is no edit.
+- Read edit counts with `scripts/tracker.sh edits <number>`.
 
 ## Questions: critical or decided
 
@@ -105,17 +105,23 @@ leaves untouched in the schema, the goal line it serves, and what breaks later i
 it is wrong. A worker stops and reports a *meaning* the issue leaves open, and
 decides a mechanism and says so. A ruling never edits an ADR or a protocol file.
 
+A question to the maintainer is plain words a non-coder answers yes or no, with its trade-off and
+a recommendation, and names no path, file, function, flag, constant or command. A question whose
+answer changes decision text or this routine carries the new words, so a decision and its wording
+are asked once and the same words never again (the landing's hold on them is answered by the
+merge). A step only the maintainer can take (a merge, a deletion, an install, a settings or
+sandbox change) is one ready command in its own block; a merge carries the full head SHA read at
+that moment.
+
 ## Sittings and runs
 
 A **sitting** is the maintainer and the governor reviewing state (usage and
 session limits included) and setting direction. A **run** is the governor
-orchestrating alone: anything unusual (a deviation, a finding, a ruling taken, a
-blocker, a noteworthy outcome) goes to `scripts/govlog.py`, not into chat, and the
+orchestrating alone: anything unusual goes to `scripts/govlog.py`, not into chat, and the
 maintainer reviews it at the next sitting; a critical stop goes up at once, logged
 with `--severity urgent`. A line parked on the maintainer does not stop a run.
 
-Every session logs to one SQLite file under its own `--project` (`govlog.py -h`
-names the file). An entry is a plain sentence, 400 characters at most (a note, 300) and a note needs `--ref`. A ruling
+Every session logs under its own `--project`. An entry is a plain sentence, 400 characters at most (a note, 300) and a note needs `--ref`. A ruling
 attributed to the maintainer carries their words (`--by maintainer --quote`). `strike` marks an
 entry (the goal end's prune deletes it, after saving it in the report), and only the maintainer strikes their ruling. Only the maintainer marks an
 urgent entry reviewed (`review --mark --by maintainer`), and `review` counts the unreviewed entries
@@ -123,15 +129,13 @@ the governor struck. `review --for maintainer` is the sitting's brief, and `govl
 `goal-loop.md` holds the rest of the log: the record and the notes, how an entry is closed, the session start and the goal end's prune.
 
 The same file holds each worker's resume checkpoint, the `units` table: a worker
-runs `govlog.py unit set <unit> ...` after every step (`unit set -h` lists the
-fields), the governor resumes from `unit list` after `unit verify`, and `unit close`
+runs `govlog.py unit set <unit> ...` after every step, and `unit close`
 ends a row, `unit drop` one never published. A row is disposable: the work
 lives on the branch and worktree. `goal-loop.md` holds the rest of a run.
 
 ## The unit flow
 
-1. **Goal ready.** The governor files the goal issue (`tracker.sh create goal --title
-   <t> --body-file <f> --milestone <theme>`);
+1. **Goal ready.** The governor files the goal issue (`tracker.sh create goal`);
    the maintainer approves it before anything spawns. The issue body IS the brief: a worker
    gets the issue number and its checklist lines. A meaning left open means it is not ready.
 2. **Worker,** in its unit worktree, on `<lane>/<N>-<slug>` (N is the goal issue), branched from the
@@ -194,9 +198,8 @@ lives on the branch and worktree. `goal-loop.md` holds the rest of a run.
    - **Ask:** a decision question is one plain sentence a non-coder can answer yes or no, like
      "raises the tooling budget from 170 s to 200 s". Code asks one for: decision text, the words of
      `DESIGN.md`, `docs/decisions/`, `connectors/CLAUDE.md` or the charters
-     `connectors/adapters/CHARTER.md` and `connectors/providers/CHARTER.md`; how we work, in prose: `docs/protocols/`, `CLAUDE.md`,
-     `.claude/agents/*.md`; a cap or budget raised (`kinds.toml` totals, `tests/budget.py`, the doors'
-     `MAX_*`), named with old and new; new access (credentials, scopes, signing), said as what Loom
+     `connectors/adapters/CHARTER.md` and `connectors/providers/CHARTER.md`; how we work, in prose; a cap or budget
+     raised, named with old and new; new access (credentials, scopes, signing), said as what Loom
      can now reach. `pr-land.sh` holds a goal PR with one open under `needs-maintainer`, the only label
      it sets: the questions reach the maintainer in the report, and they merge once they have answered;
      the governor resolves no hold. `--record` also holds a PR the governor distrusts
@@ -218,27 +221,23 @@ lives on the branch and worktree. `goal-loop.md` holds the rest of a run.
 ## Authority and harm
 
 **Authority** is a diff that changes a decision: a decision question. A change decides by the class it
-touches, read from a path's spelling alone, folded to one case: `scripts/danger.py` `CLASSES`
+touches: `scripts/danger.py` `CLASSES`
 is the one table, and `test_every_gate_test_is_classed` guards its gate test files. A path
 decides because reading a file for what changed cannot be complete; content is read only where a
-miss is cheap, and that is the words of decision text (a rewrap changes none).
+miss is cheap, and that is the words of decision text.
 
-**Harm** is an estimate, from the rule in `scripts/danger-fit.json` over four signals of the diff:
-contracts or config touched, recent churn of the touched files, a feature, a mutation
-not killed (the Outcome line's): how likely a later fix is to trace back to the change, a review
-trigger when over its line (ADR 0015 has the evidence). A diff with no executable file, a test included, has
-the rate of such commits, not a reading of its edit. The frozen fit is the only
-number: a guess is an input no code can check, so landing reads only what code computes. `run stop --reason done`
-runs `scripts/danger_calibrate.py` `--check` at each goal's end (`goal-loop.md`), verifying its
-counts against the retained code-index rows; a disagreement is logged; a landing never blocks on
-the fit's age.
+**Harm** is an estimate, from the rule in `scripts/danger-fit.json`: how likely a later fix is to
+trace back to the change, a review trigger when over its line (ADR 0015 has the evidence). The
+frozen fit is the only number: a guess is an input no code can check, so landing reads only what
+code computes. `scripts/danger_calibrate.py` `--check` verifies it at each goal's end
+(`goal-loop.md`); a landing never blocks on the fit's age.
 
 ## Reports and the outcome line
 
 The maintainer gets one plain report per goal, no per-unit ping: how to watch the demo, then each
-decision question as its one sentence (or a recorded Question, Context with file:line facts,
+decision question as its one sentence (or a recorded Question, Context as plain facts,
 Options with cost, Recommendation), what the reviews found, then what the loop learned.
-A critical stop, or both lanes blocked on a question, goes out at once.
+A critical stop, or every running unit blocked on a question, goes out at once.
 
 Every goal ends with one structured line, which `pr-land.sh` writes into the PR
 body (`--record` too), so outcomes are queried, not reconstructed from prose:
@@ -263,7 +262,7 @@ efficiency check tripping or a worker's critical stop. Context is the breaker's
 
 ## Loom and its apps
 
-Loom is high-contact: everything above applies. Apps (Oka, the tutor) are
-low-ceremony, built by the dev-loop bundle (its milestone's description defines it): an app is
+Loom is high-contact: everything above applies. Apps (the first two drivers) are
+low-ceremony, built by the dev-loop bundle: an app is
 done when its checklist passes and the maintainer says it behaves as they want,
 and it can be reopened.
