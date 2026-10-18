@@ -1178,27 +1178,11 @@ def test_report_lists_rulings_strikes(tmp_path):
 _NOT_WRITTEN = "Refs #214\n\n## Verified\nOutcome: pending (the door writes it)\n"
 
 
-def test_report_lists_label_merges(tmp_path, monkeypatch):
-    """The main audit takes the hold label as the maintainer's merge, and a label is writable by anyone: the
-    maintainer is shown each merge that rests on the label alone (a held PR the door wrote an Outcome for is not one)."""
-    listed = [
-        _pr(240, "MERGED", _PR_HELD, "needs-maintainer"),  # the door held it and wrote its Outcome line
-        _pr(256, "MERGED", _NOT_WRITTEN, "needs-maintainer"),
-        _pr(257, "MERGED", "No Refs line, and no Outcome line.", "needs-maintainer", title="chore: merged by hand"),
-        _pr(258, "OPEN", _NOT_WRITTEN, "needs-maintainer"),
-        _pr(259, "MERGED", _NOT_WRITTEN),
-    ]
-    log = Log(tmp_path)
-    out = log.ok("report", "--goal", "214", env=_report_env(tmp_path, listed)).stdout
-    section = out.split("## Merged with only the hold label to account for them: 2")[1].split("\n## ")[0]
-    assert "- #256 feat(#214): change 256" in section and "- #257 chore: merged by hand" in section  # another goal's too
-    assert "#240" not in section and "#258" not in section and "#259" not in section
-    assert "a label is writable by anyone" in out
-    none = log.ok("report", "--goal", "214", env=_report_env(tmp_path / "b", [listed[0], listed[4]])).stdout
-    assert "only the hold label" not in none
-    monkeypatch.setattr(govlog.govreport.mainaudit, "DOOR", tmp_path / "gone.sh")
-    unread = log.ok("report", "--goal", "214", env=_report_env(tmp_path / "c", listed)).stdout
-    assert "## Merges accounted for by a label alone: not told (" in unread
+def test_report_has_no_label_merges(tmp_path):
+    """The main audit that took the hold label as the maintainer's merge is gone, and so is the list of merges that rested on it."""
+    listed = [_pr(256, "MERGED", _NOT_WRITTEN, "needs-maintainer"), _pr(257, "MERGED", "No Refs line.", "needs-maintainer"), _pr(259, "MERGED", _NOT_WRITTEN)]
+    out = Log(tmp_path).ok("report", "--goal", "214", env=_report_env(tmp_path, listed)).stdout
+    assert "#256" in out and "only the hold label" not in out and "label alone" not in out and "writable by anyone" not in out
 
 
 def test_report_lists_clearings(tmp_path, monkeypatch):
@@ -1482,7 +1466,7 @@ def test_a_failed_save_deletes_nothing(tmp_path, how):
     assert "was not pruned" in result.stdout and "nothing was deleted" in result.stdout
     after = rows(log, "SELECT * FROM entries ORDER BY id")
     assert after[:len(before)] == before and len(rows(log, "SELECT * FROM units")) == 5
-    (finding,) = [r for r in after[len(before):] if r[4] == "finding"]
+    (finding,) = [r for r in after[len(before):] if r[4] == "finding" and "log not pruned" in r[6]]  # (gh down also leaves the merged PRs unread: its own finding)
     assert finding[6].startswith("goal 214 end: log not pruned: ") and (finding[5], finding[7]) == ("notice", "#214")
     assert rows(log, "SELECT state FROM runs") == [("consolidating",)]
 

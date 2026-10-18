@@ -66,21 +66,11 @@ urgent entry reviewed, so the governor cannot clear its own stop. One resume is 
 
 ## Worktrees and branches
 
-A worktree lives for one unit; there are no persistent lane worktrees and no `lane/*`
-parking branches. The SessionStart and Stop hooks (`agent_hooks.py sweep`, `scripts/worktrees.py`, whose header
-holds the rules) remove what landed and flag what did not, never deleting dirty, unpushed or
-unmatched work. A sweep reads only the worktrees under the
-main checkout's `.claude/worktrees/`: a linked worktree elsewhere (a reviewer's scratch) is neither
-removed nor flagged.
-
-## Main audit
-
-The sweep also reads each commit new on origin/main since the last sweep (`scripts/mainaudit.py`). A commit is accounted for when it is a root commit (the
-maintainer's genesis), or when the PR GitHub merged as that commit carries the Outcome line the
-landing door writes, or the `needs-maintainer` label: the maintainer merged a held PR. A rebase
-merge is found by the commit GitHub made, never the PR's head; a goal PR's unit commits before it
-are its own. Anything else is an urgent finding
-on the log, so it also holds the next resume.
+A worktree lives for one unit; no lane worktree or `lane/*` parking branch persists. The SessionStart and Stop
+hooks (`agent_hooks.py sweep`, `scripts/worktrees.py`, whose header holds the rules) remove each worktree and unit branch that no open
+unit holds, whose tree is clean and whose work origin keeps; they keep dirty or unpublished work and tell the governor, logging
+nothing. A sweep reads only the worktrees under the main checkout's `.claude/worktrees/`: a linked worktree elsewhere (a reviewer's
+scratch) is neither removed nor flagged, and no goal branch is touched. An origin, gh or log with no answer removes nothing that needs it; the session start says so.
 
 ## The record and the notes
 
@@ -93,7 +83,7 @@ committed; line breaks, spacing and a blockquote's `>` do not matter), else it i
 kept is homed only by the maintainer, giving them (`--by maintainer --quote`), and a governor's ruling needs the ref alone. An escalation is open until
 `govlog.py answer <id> --by <ruling id>`, a ruling of the maintainer. A finding or blocker is open until struck or
 cited: when `pr-land.sh` lands a PR, every `govlog <id>` in its body or commit message closes that entry, naming the PR,
-and the main audit does the same for a hold the maintainer merged. The first citation stands; a fenced code block, a URL
+and the goal end does the same for a hold the maintainer merged. The first citation stands; a fenced code block, a URL
 and a path cite nothing.
 
 `govlog.py review --for maintainer` prints the sitting's brief in plain sentences, each section cut at 30 lines: Needs
@@ -117,8 +107,8 @@ plain line, and the session starts. The maintainer reads the log at a sitting (`
 When the maintainer accepts the demo and the goal issue closes, `run stop --reason done`
 checks the harm fit against its retained rows with `scripts/danger_calibrate.py --check`,
 logging a disagreement as a `finding` (it never blocks the stop or a landing), runs the tooling tests
-once in the main checkout (`TOOLING_MARK` in `scripts/govrun.py`; about two minutes quiet, so run it in the background), and starts
-the memory consolidation pass. A landing runs the tooling tests only for the paths that can break them,
+once in the main checkout (`TOOLING_MARK` in `scripts/govrun.py`; about two minutes quiet, so run it in the background), removes
+goal N's finished worktrees and branches and its local goal branch (`worktrees.py sweep --goal N`), and starts the memory consolidation pass. A landing runs the tooling tests only for the paths that can break them,
 so this is the catch-all: a failure is a notice-level `finding`, never a refusal. The Stop hook holds the governor once to run the
 consolidate-memory skill under `kinds.toml` `[memory]`, retiring what the goal moved into
 the repo, and keeps holding while any memory is over its caps. Stale references are shown
@@ -135,4 +125,6 @@ whoever read it, as does any urgent entry the maintainer has not read or struck,
 config, never the network); another repository's `#N`, another project's entry and the `runs` and `worker_runs` tables
 (the efficiency check and later metrics read them) stay. The prune prints its counts and logs them as one outcome
 entry. A prune that cannot write its report or commit deletes nothing and is a notice-level `finding`. A `demo-ready` or `tripped`
-stop prunes nothing, and `govlog.py prune` never deletes what the goal end carries.
+stop prunes nothing, and `govlog.py prune` never deletes what the goal end carries. The report ends with a Cleanup section: what was removed, what was kept and why, the
+entries pruned, and the one step that waits on the maintainer (a command for finished work the sandbox refused to remove, the goal's
+session to delete).

@@ -4,13 +4,15 @@ The record (a ruling, an escalation) and the notes (an outcome, finding, deviati
 what a note needs; a ruling is in force until struck or homed, an escalation open until answered, a finding or blocker
 open until struck or cited by a landed PR; a goal's end deletes what is done and carries what is open. Every case
 drives `govlog.main` in this process against a log under `tmp_path` (the live log is never opened); `gh` is a fake
-`govloop.gh_json`. Two cases run a door as a process: pr-land.sh closing what its PR cites, and the main audit.
+`govloop.gh_json`. One case runs a door as a process: pr-land.sh closing what its PR cites.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -21,16 +23,17 @@ import pytest
 
 from .test_agent_hooks import git
 from .test_govlog import _GOVLOG, _V5_UNITS_DDL, Log
-from .test_govloop import _OLD, _pause, _prompt_template, _uv, prompt_repo, ready, rows, stop, unit  # noqa: F401  (the fixtures)
+from .test_govloop import _OLD, _calibrate, _pause, _prompt_template, _uv, prompt_repo, ready, rows, stop, unit  # noqa: F401  (the fixtures)
 from .test_pr_doors import _BODY_SIGNALS, land, land_template  # noqa: F401  (the fixtures)
-from .test_worktrees import _LANDED, _PENDING, _template, merge, merged, origin, repo  # noqa: F401  (the fixtures)
+from .test_worktrees import _template, branches, commit, put_on, repo, tip, tree  # noqa: F401  (the fixtures)
 
 _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT / "scripts"))
 import agent_hooks  # noqa: E402
 import govloop  # noqa: E402
 import govrecord  # noqa: E402
-import mainaudit  # noqa: E402
+import govrun  # noqa: E402
+import worktrees  # noqa: E402
 
 pytestmark = pytest.mark.tooling
 
@@ -469,43 +472,6 @@ def test_a_landing_closes_what_it_cites(land, tmp_path):
     assert [e["resolved_by"] for e in log.entries()] == ["#7", "#7", None]
 
 
-def test_the_audit_closes_a_held_merge(repo, tmp_path, monkeypatch):
-    """The maintainer merges a hold by hand: the main audit reads the PR that made the new commit, and the first citation stands."""
-    db = tmp_path / "state" / "log.sqlite"
-    log = Log(tmp_path)
-    for summary in ("fixed by the hold", "fixed by a landing", "left open"):
-        log.add("loom", "finding", summary)
-    origin(repo, tmp_path)
-    merged(monkeypatch, tmp_path)
-    agent_hooks._audit_main(repo, db)  # the first sweep records the tip
-    held, landed = merge(repo, "held"), merge(repo, "landed")
-    merged(monkeypatch, tmp_path, (held, _PENDING + "\nFixes govlog 1.", ["needs-maintainer"]),
-           (landed, _LANDED + "\nFixes govlog 2 and govlog 1.", []))
-    assert mainaudit.audit(repo, db.with_name("last-main-sweep"))[1] == []  # asked for no citations: it reads the PRs all the same
-    agent_hooks._audit_main(repo, db)
-    assert [(e["resolved_by"]) for e in log.entries()] == ["#100", "#101", None]
-    agent_hooks._audit_main(repo, db)  # the marker moved: nothing is read twice
-
-
-def test_a_hook_never_migrates(repo, tmp_path, monkeypatch):
-    """A log older than this govlog is left as it is, by a hook that has a citation to close: nothing is closed, the audit
-    repeats, and the next govlog command migrates."""
-    db = tmp_path / "state" / "log.sqlite"
-    log = v5_log(tmp_path, [(1, "2026-10-04T01:00:00Z", "loom", "s1", "finding", "notice", "needs a fix", "#1", *[None] * 7)])
-    origin(repo, tmp_path)
-    merged(monkeypatch, tmp_path)
-    agent_hooks._audit_main(repo, db)  # the first sweep records the tip and needs no log
-    marker = db.with_name("last-main-sweep")
-    first, before = marker.read_text(), db.read_bytes()
-    merged(monkeypatch, tmp_path, (merge(repo, "held"), _PENDING + "\nFixes govlog 1.", ["needs-maintainer"]))
-    told, on_board = agent_hooks._audit_main(repo, db)
-    assert not on_board and "not at the schema this govlog writes" in " ".join(told)
-    assert db.read_bytes() == before and marker.read_text() == first  # not migrated, not closed, not read as done
-    log.ok("list")  # any govlog command moves it forward
-    agent_hooks._audit_main(repo, db)
-    assert [e["resolved_by"] for e in log.entries()] == ["#100"] and marker.read_text() != first
-
-
 # --- a goal's end: what is done goes, what is open stays ---------------------------------------------------------------
 
 
@@ -622,6 +588,169 @@ def test_prune_keeps_what_a_goal_end_carries(tmp_path):
     assert set(by_summary(log)) == {"a ruling in force", "a governor ruling in force", "an open finding", "an open blocker", "an open escalation",
                                     "an unread urgent outcome", "an urgent closed finding"}
     assert "pruned 6 reviewed entries" in said and "every ruling in force and open finding, blocker or escalation entry" in said
+
+
+# --- a goal's end closes what a hand-merged PR cites, and cleans up after the goal --------------------------------------
+
+
+def merged_pr(number: int, body: str, *commits: tuple) -> dict:
+    return {"number": number, "title": f"feat(#214): change {number}", "state": "MERGED", "labels": [], "body": body,
+            "commits": [{"messageHeadline": head, "messageBody": rest} for head, rest in commits]}
+
+
+def aged(log: Log) -> None:
+    """Every entry and unit so far is from before the stop, so the goal end's prune deletes it once it is done."""
+    log.sql("UPDATE entries SET created_at = ?", (_OLD,))
+    log.sql("UPDATE units SET updated_at = ?", (_OLD,))
+
+
+def test_a_goal_end_closes_a_held_merge(tmp_path):
+    """The maintainer merges a held PR by hand, so no landing closed what it cites: the goal end reads the goal's merged PRs,
+    their bodies and their commits' messages, and the first citation stands. (The report lists what the prune deleted.)"""
+    log = Log(tmp_path)
+    for summary in ("fixed by the hold", "fixed by its commit", "fixed by a landing", "left open", "cited by another goal", "cited as code"):
+        log.add("loom", "finding", summary)
+    ready(log)
+    log.ok("cite", "--pr", "7", "--text", "govlog 3")  # the landing closed this one
+    held = merged_pr(301, "Refs #214\n\nFixes govlog 1 and govlog 3.\n\n```\ngovlog 6\n```\n", ("feat(#214): a", "Unit: gates/214-a\n\nFixes govlog 2."))
+    aged(log)
+    result = stop(log, tmp_path, prs=[held, merged_pr(302, "Refs #999\n\nFixes govlog 5.\n")])
+    assert "govlog 1: finding closed by #301" in result.stdout and "govlog 2: finding closed by #301" in result.stdout
+    assert "govlog 3" not in result.stdout, "the landing's close is not news"
+    assert {e["summary"]: e["resolved_by"] for e in log.entries() if e["kind"] == "finding"} == {s_: None for s_ in ("left open", "cited by another goal", "cited as code")}
+    report = (log.db.parent / "reports" / "goal-214.md").read_text(encoding="utf-8")
+    assert re.search(r"fixed by the hold .*; closed by #301 ", report) and re.search(r"fixed by its commit .*; closed by #301 ", report)
+    assert re.search(r"fixed by a landing .*; closed by #7 ", report), "the first citation stands"
+
+
+_GH_FAILS = {"an error": 'echo "no answer for $*" >&2; exit 1', "a revoked credential": 'echo "HTTP 401: Bad credentials" >&2; exit 4',
+             "malformed JSON": "echo '[{\"number\": 1'", "not a list": "echo '{\"message\": \"Bad credentials\"}'"}
+
+
+@pytest.mark.parametrize("how", _GH_FAILS)
+def test_a_goal_end_gh_down_leaves_open(tmp_path, how):
+    """gh down (or its answer unreadable): what the merged PRs cite stays open and a notice-level finding says so; the stop stands."""
+    log = Log(tmp_path)
+    log.add("loom", "finding", "cited by a hold")
+    ready(log)
+    stub = tmp_path / "gh-stub"
+    stub.write_text(f'#!/bin/sh\ncase "$1 $2" in\n"issue view") echo \'{{"state": "CLOSED", "body": ""}}\';;\n*) {_GH_FAILS[how]};;\nesac\n')
+    stub.chmod(0o755)
+    done = log.run("run", "stop", "--goal", "214", "--reason", "done", "--repo", str(tmp_path), env={"GH": str(stub), **_calibrate(tmp_path)})
+    assert done.returncode == 0, done.stderr
+    assert "the merged PRs were not read for citations, so what they cite stays open" in done.stdout
+    assert [e["resolved_by"] for e in log.entries() if e["summary"] == "cited by a hold"] == [None]
+    (finding,) = [e for e in log.entries() if e["kind"] == "finding" and "not read for citations" in e["summary"]]
+    assert (finding["severity"], finding["ref"]) == ("notice", "#214") and rows(log, "SELECT state FROM runs") == [("consolidating",)]
+
+
+def unit_row(log: Log, name: str, path: Path, branch: str, goal: str = "214") -> None:
+    """A unit of `goal` whose worktree is `path`, closed (dropped): nothing holds the tree any more."""
+    log.ok("unit", "set", name, "--master-issue", "214", "--worktree", str(path), "--branch", branch, "--model", "m")
+    log.sql("UPDATE units SET master_issue = ? WHERE unit = ?", (goal, name))
+    log.ok("unit", "drop", name)
+
+
+def cleaned_goal(repo: Path, log: Log) -> dict:
+    """Goal 214 ended: a finished unit, a dirty one, its local goal branch; goal 215's finished unit beside them."""
+    ready(log)
+    own, dirty, other = tree(repo, "a", "gates/214-a"), tree(repo, "dirty", "gates/214-dirty"), tree(repo, "b", "gates/215-b")
+    commit(own, "a")
+    commit(other, "b")
+    put_on(repo, "goal/214-x", "gates/214-a")
+    put_on(repo, "goal/215-y", "gates/215-b")
+    git(repo, "branch", "goal/214-x", "origin/goal/214-x")  # the door's own copy
+    git(repo, "branch", "goal/215-y", "origin/goal/215-y")
+    (dirty / "stray.txt").write_text("x\n")
+    for name, path, branch, goal in (("A", own, "gates/214-a", "214"), ("D", dirty, "gates/214-dirty", "214"), ("B", other, "gates/215-b", "215")):
+        unit_row(log, name, path, branch, goal)
+    return {"own": own, "dirty": dirty, "other": other}
+
+
+def cleanup_of(log: Log) -> str:
+    """The saved report's last section."""
+    text = (log.db.parent / "reports" / "goal-214.md").read_text(encoding="utf-8")
+    assert text.rstrip().split("\n## ")[-1].startswith("Cleanup\n"), "the Cleanup section ends the report"
+    return text.rstrip().split("\n## ")[-1]
+
+
+def test_a_goal_end_cleans_up_after_it(repo, tmp_path):
+    """`run stop --reason done` removes goal 214's finished unit and its local goal branch, leaves goal 215's and a dirty tree,
+    writes nothing of it to the log, and ends its report with what it removed, what it kept and the one step for the maintainer."""
+    log = Log(tmp_path)
+    trees = cleaned_goal(repo, log)
+    aged(log)
+    result = stop(log, tmp_path, prs=[], repo=repo)
+    assert "govlog: cleanup: removed worktree a and branch gates/214-a" in result.stdout and "govlog: cleanup: removed branch goal/214-x" in result.stdout
+    assert not trees["own"].exists() and trees["dirty"].is_dir() and trees["other"].is_dir()
+    assert branches(repo) == {"main", "gates/214-dirty", "gates/215-b", "goal/215-y"}, "goal 215's own are none of this goal's"
+    assert git(repo, "ls-remote", "--heads", "origin", "goal/214-x").strip(), "origin's goal branch stays"
+    assert not [e for e in log.entries() if "worktree" in e["summary"] or "branch" in e["summary"]], "the cleanup logs nothing"
+    pruned = re.search(r"pruned (\d+) entries and (\d+) closed units", result.stdout)
+    last = cleanup_of(log)
+    assert "- Removed (2): worktree a and branch gates/214-a; branch goal/214-x\n" in last
+    assert f"- Kept, not deleted (1): worktree dirty {worktrees.DIRTY}\n" in last
+    assert f"- Log: pruned {pruned[1]} entries (closed or struck) and {pruned[2]} closed units.\n" in last and pruned[2] == "2"
+    step = last.split("- Waits on you: one step:\n\n")[1]
+    assert "decide on the dirty or unpublished work kept above; the cleanup never deletes it." in step
+    assert "delete this goal's session s1: the session that started it deletes it, through the app's approval card." in step
+    assert "```" not in step, "nothing was refused, so there is no command"
+
+
+def test_a_session_is_named_only_when_known():
+    assert "delete this goal's session s1: the session that started it deletes it" in govrun.cleanup_section([], 0, 0, ["s1"])
+    for none in ([""], [None], []):
+        said = govrun.cleanup_section([], 0, 0, none)
+        assert "session" not in said and said.endswith("- Waits on you: nothing.\n")
+
+
+def test_a_goal_end_tells_what_was_refused(repo, tmp_path, monkeypatch):
+    """The sandbox refuses a delete under .git or .claude/worktrees: the work stays, the report keeps it, and one ready command
+    removes exactly that (never forced, and naming no dirty work)."""
+    log = Log(tmp_path)
+    trees = cleaned_goal(repo, log)
+    aged(log)
+    refusing = tmp_path / "bin"
+    refusing.mkdir()
+    (refusing / "git").write_text(f'#!/bin/sh\ncase "$*" in *"worktree remove"*"/worktrees/a") echo "fatal: failed to delete: Operation not permitted" >&2; exit 128;; esac\n'
+                                  f'exec {shutil.which("git")} "$@"\n')
+    (refusing / "git").chmod(0o755)
+    with monkeypatch.context() as sandboxed:
+        sandboxed.setenv("PATH", f"{refusing}:{os.environ['PATH']}")
+        result = stop(log, tmp_path, prs=[], repo=repo)
+    assert result.returncode == 0 and trees["own"].is_dir()
+    last = cleanup_of(log)
+    assert "- Removed (1): branch goal/214-x\n" in last
+    assert f"- Kept, not deleted (2): worktree dirty {worktrees.DIRTY}; worktree a could not be removed: fatal: failed to delete: Operation not permitted\n" in last
+    command = re.search(r"```\n(.*)\n```", last)[1]
+    assert command == f"git -C {repo} worktree remove {trees['own']} && git -C {repo} branch -D gates/214-a"
+    assert "--force" not in command and "dirty" not in command
+    assert subprocess.run(command, shell=True, capture_output=True).returncode == 0
+    assert not trees["own"].exists() and "gates/214-a" not in branches(repo) and trees["dirty"].is_dir()
+
+
+def test_a_goal_end_without_origin(repo, tmp_path):
+    log = Log(tmp_path)
+    trees = cleaned_goal(repo, log)
+    shutil.rmtree(tmp_path / "origin.git")
+    result = stop(log, tmp_path, prs=[], repo=repo)
+    assert result.returncode == 0 and "govlog: cleanup: note: origin gave no answer (" in result.stdout and trees["own"].is_dir()
+    last = cleanup_of(log)
+    assert "- Removed (0): none\n" in last and "- note: origin gave no answer (" in last
+
+
+@pytest.mark.parametrize(("code", "seconds", "note"), [
+    ("import sys; sys.exit('boom')", 60, "failed (1: boom)"), ("import time; time.sleep(5)", 0.05, "did not finish (TimeoutExpired)")],
+    ids=["a crash", "a hang"])
+def test_a_cleanup_that_cannot_run_is_a_note(tmp_path, monkeypatch, code, seconds, note):
+    """Whatever the sweep process does, the stop stands and the report says the cleanup did not run."""
+    log = Log(tmp_path)
+    ready(log)
+    monkeypatch.setattr(govrun, "_python311", lambda: [sys.executable, "-c", code, "--"])
+    monkeypatch.setattr(govrun, "CLEANUP_SECONDS", seconds)
+    result = stop(log, tmp_path)
+    assert result.returncode == 0 and f"govlog: cleanup: note: the worktree cleanup {note}" in result.stdout
+    assert f"- note: the worktree cleanup {note}\n" in cleanup_of(log)
 
 
 # --- the sitting brief --------------------------------------------------------------------------------------------------
@@ -934,7 +1063,7 @@ def test_the_loop_text_says_the_cycle():
                    "line breaks, spacing and a blockquote's `>` do not matter", "is homed only by the maintainer, giving them (`--by maintainer --quote`)",
                    "needs the ref alone", "urgent entries, never cut, which wait until the maintainer reads or strikes them whatever their status",
                    "`govlog.py answer <id> --by <ruling id>`", "open until struck or cited", "every `govlog <id>`",
-                   "naming the PR", "the main audit does the same for a hold the maintainer merged", "The first citation stands",
+                   "naming the PR", "the goal end does the same for a hold the maintainer merged", "The first citation stands",
                    "a fenced code block, a URL and a path cite nothing", "`govlog.py review --for maintainer`",
                    f"each section cut at {govrecord.SHOWN} lines", "open escalation entries; units waiting on the maintainer); Your rulings in force",
                    "Your rulings in force (each with its quote, oldest first)", "Open problems (open findings and blockers, with their refs)",

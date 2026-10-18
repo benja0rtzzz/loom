@@ -28,7 +28,6 @@ import danger  # noqa: E402
 import govlog  # noqa: E402
 import govloop  # noqa: E402
 import govrun  # noqa: E402
-import mainaudit  # noqa: E402
 import kinds  # noqa: E402
 import pr_door  # noqa: E402
 import tracker  # noqa: E402
@@ -393,11 +392,20 @@ def test_sittings_name_the_log_commands():
     assert "mark one entry struck (a goal end's prune deletes it, after saving it in the report)" in help_text
 
 
-def test_the_loop_describes_the_main_audit():
-    section = _section(_LOOP.read_text(encoding="utf-8"), "Main audit")
-    for needle in ("`scripts/mainaudit.py`", f"`{mainaudit.HELD}` label", "root commit", "Outcome line",
-                   "never the PR's head", "urgent finding"):
-        assert needle in section, f"the Main audit section no longer says '{needle}'"
+def test_the_loop_has_no_main_audit():
+    """The audit that read every commit new on main is gone: the guard and the doors keep agents off main, and the text says
+    nothing of it. The worktree sweep and the goal end's cleanup are what the loop describes in its place."""
+    loop = _LOOP.read_text(encoding="utf-8")
+    assert "Main audit" not in loop and "mainaudit" not in loop and "main audit" not in loop
+    worktree = _section(loop, "Worktrees and branches")
+    for needle in ("`scripts/worktrees.py`", "whose tree is clean and whose work origin keeps", "logging nothing",
+                   "An origin, gh or log with no answer removes nothing that needs it"):
+        assert needle in worktree, f"the Worktrees section no longer says '{needle}'"
+    end = _section(loop, "Goal end")
+    for needle in ("removes goal N's finished worktrees and branches and its local goal branch (`worktrees.py sweep --goal N`)",
+                   "The report ends with a Cleanup section"):
+        assert needle in end, f"the Goal end no longer says '{needle}'"
+    assert not (_ROOT / "scripts" / "mainaudit.py").exists()
 
 
 def test_the_loop_names_files_that_exist():
