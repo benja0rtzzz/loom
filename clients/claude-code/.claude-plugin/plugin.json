@@ -1,0 +1,7 @@
+{
+  "name": "loom",
+  "version": "0.1.0",
+  "description": "Loom for Claude Code: its Agent API as MCP tools, session events sent to it as observations, and the dev loop's routine as skills.",
+  "author": {"name": "Loom"},
+  "license": "Apache-2.0"
+}
