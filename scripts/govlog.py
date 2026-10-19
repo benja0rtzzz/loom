@@ -809,7 +809,8 @@ def cmd_unit_pr(args: argparse.Namespace) -> int:
 
 
 _KIT = SimpleNamespace(transaction=transaction, db_path=_db_path, one_line=_one_line, no_secrets=_no_secrets,
-                       log_line=log_line, now=_now, report=govreport.report, max_quote=MAX_QUOTE)
+                       log_line=log_line, now=_now, report=govreport.report, max_quote=MAX_QUOTE,
+                       close_merged=govrecord.close_merged)
 
 
 def _build_parser() -> argparse.ArgumentParser:

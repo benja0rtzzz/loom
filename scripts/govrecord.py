@@ -222,6 +222,28 @@ def close_cited(conn: sqlite3.Connection, project: str, pr: str, ids: list, now:
     return lines
 
 
+def close_merged(args: argparse.Namespace, kit, goal: str) -> list:
+    """`run stop --reason done` (goal-loop.md, Goal end): the findings and blockers the goal's merged PRs cite in their body or their
+    commits' messages close, naming the PR. A landing closed its own (the first citation stands), so this is for a hold the
+    maintainer merged. gh not answering leaves them open and is a notice-level `finding`. Returns the lines to print."""
+    try:
+        listed = govrun.gh_list(["pr", "list", "--state", "merged", "--limit", "200", "--json", "number,body,commits"], govrun.repo(args))
+    except govloop.Unavailable as exc:
+        said = f"goal {goal} end: the merged PRs were not read for citations, so what they cite stays open: {printable(exc, 120)}"
+        with kit.transaction(kit.db_path(args)) as conn:
+            kit.log_line(conn, args.project, "finding", "notice", said, f"#{goal}")
+        return [said]
+    out = []
+    with kit.transaction(kit.db_path(args)) as conn:
+        for pr in (p for p in govreport.goal_prs(listed, goal) if isinstance(p.get("number"), int)):
+            commits = [c for c in pr.get("commits") or [] if isinstance(c, dict)]
+            texts = [pr.get("body") or "", *(f"{c.get('messageHeadline') or ''}\n\n{c.get('messageBody') or ''}" for c in commits)]
+            ids = list(dict.fromkeys(i for text in texts for i in cited_ids(text)))  # each text alone: an unclosed fence ends with its text
+            pr_ref = f"#{pr['number']}"
+            out += [line for line in close_cited(conn, args.project, pr_ref, ids, kit.now()) if line.endswith(f"closed by {pr_ref}")]  # news only
+    return out
+
+
 def cmd_cite(args: argparse.Namespace, kit) -> int:
     found = re.fullmatch(r"#?([0-9]{1,9})", (args.pr or "").strip())
     if not found:

@@ -110,7 +110,6 @@ case "$1 $2" in
     if [ -n "${STUB_THREAD:-}" ]; then cat "$STUB_THREAD"; echo
     elif [ -s "$STUB_ISSUE" ]; then jq -c '{data: {repository: {issueOrPullRequest: {__typename: "Issue", body: .body, userContentEdits: {totalCount: 0, nodes: []}}}}}' "$STUB_ISSUE"
     else printf '%s\\n' "$STUB_UNEDITED"; fi ;;
-"api "*) if [ -n "${STUB_API_FAIL:-}" ]; then echo "gh: Reference does not exist (HTTP 422)" >&2; exit 1; fi ;;
 esac
 """
 # The stub of `uv` for the suite: it logs argv, cwd, the checked-out commit, its parent, its files and whether a caller's
@@ -121,7 +120,7 @@ head="$(git rev-parse HEAD 2>/dev/null)"
 parent="$(git rev-parse HEAD^ 2>/dev/null)"
 ls -A | jq -nRac --arg cwd "$(pwd -P)" --arg head "$head" --arg parent "$parent" '[inputs] | sort as $files
     | {argv: $ARGS.positional, cwd: $cwd, head: $head, parent: $parent, files: $files, venv: env.VIRTUAL_ENV,
-       report: env.LOOM_SUITE_REPORT, lock: env.LOOM_SUITE_LOCK}' \\
+       report: env.LOOM_SUITE_REPORT, lock: env.LOOM_SUITE_LOCK, door_uv: env.DOOR_UV}' \\
     --args -- "$@" >> "$UV_LOG"
 if [ -n "${MOVE_MAIN:-}" ]; then git push -q "$MOVE_MAIN" HEAD:main >/dev/null 2>&1; fi
 fail() { echo "$1"; echo "1 failed in 0.01s" >&2; exit 1; }
@@ -147,10 +146,12 @@ echo "3 passed in 0.01s"
 """
 
 
-def issue_body(boxes=(False, False, False), lines=CHECKLIST) -> str:
-    """A goal issue's body: a checklist whose boxes are ticked as `boxes` says (the tracker door reads the same lines)."""
+def issue_body(boxes=(False, False, False), lines=CHECKLIST, decided=()) -> str:
+    """A goal issue's body: a checklist whose boxes are ticked as `boxes` says (the tracker door reads the same lines), and the
+    `## Decided` lines given, as they are typed."""
     tasks = "\n".join(f"- [{'x' if ticked else ' '}] {line}" for ticked, line in zip(boxes, lines))
-    return f"## Why\nA goal.\n\n## Checklist (each line's proof: a test that fails without it)\n{tasks}\n\n## Done\nWhen the demo is accepted.\n"
+    ruled = "\n## Decided\n" + "\n".join(decided) + "\n" if decided else ""
+    return f"## Why\nA goal.\n\n## Checklist (each line's proof: a test that fails without it)\n{tasks}\n\n## Done\nWhen the demo is accepted.\n{ruled}"
 
 
 def outcome_text(harm=CLEAN["harm_line"], authority=CLEAN["authority_line"], holds=(), flags=(), refuse=None) -> str:
@@ -161,10 +162,14 @@ def outcome_text(harm=CLEAN["harm_line"], authority=CLEAN["authority_line"], hol
     return "\n".join(lines) + "\n"
 
 
+DOOR_EXPORTS = ("DOOR_UV", "LOOM_SUITE_REPORT")  # what the doors set for the processes they start: a landing runs these tests with both in their environment
+
+
 def clean_env(extra: dict) -> dict:
     # A suite run from inside a git hook inherits GIT_DIR/GIT_INDEX_FILE, which would point the doors' git calls at the real
-    # repo instead of the sandbox; the suite's own GIT_CONFIG_* isolation (conftest) stays.
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k.startswith("GIT_CONFIG")}
+    # repo instead of the sandbox; the suite's own GIT_CONFIG_* isolation (conftest) stays. A door's own exports go too: the
+    # stub `UV` a fixture sets must be the binary used, whatever runs the tests.
+    env = {k: v for k, v in os.environ.items() if (not k.startswith("GIT_") or k.startswith("GIT_CONFIG")) and k not in DOOR_EXPORTS}
     env.update(extra)
     return env
 
@@ -382,8 +387,6 @@ class Memory(pr_door.Shell):
                 return pr_door.Proc(0, json.dumps({"data": {"repository": {"issueOrPullRequest": {
                     "__typename": "Issue", "body": json.loads(s.issue.read_text())["body"], "userContentEdits": {"totalCount": 0, "nodes": []}}}}}) + "\n")
             return pr_door.Proc(0, json.dumps(UNEDITED) + "\n")
-        if args[0] == "api" and self.env.get("STUB_API_FAIL"):
-            return pr_door.Proc(1, "", "gh: Reference does not exist (HTTP 422)\n")
         return pr_door.Proc(0, "")
 
     def _suite(self, argv, cwd, env) -> pr_door.Proc:
@@ -399,7 +402,7 @@ class Memory(pr_door.Shell):
         seen = {"argv": argv[1:], "config": Path(flags["-c"]).read_text() if "-c" in flags else None, "rootdir": flags.get("--rootdir"),
                 "cwd": os.path.realpath(tree), "head": head, "parent": parent,
                 "files": sorted(p.name for p in tree.iterdir()), "venv": env.get("VIRTUAL_ENV"),
-                "report": env.get("LOOM_SUITE_REPORT"), "lock": env.get("LOOM_SUITE_LOCK")}
+                "report": env.get("LOOM_SUITE_REPORT"), "lock": env.get("LOOM_SUITE_LOCK"), "door_uv": env.get("DOOR_UV")}
         self.suites.append(seen)
         if "STUB_COLLECT" in env and "--package" not in argv:  # what pytest itself would run in the tree, by the flags the door gave it
             done = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-p", "no:cacheprovider", *flags_of_pytest],
@@ -844,31 +847,28 @@ class ScriptedLane(Lane):
         self.world.branch, self.world.staged, self.world.ahead = name, False, 0
 
 
+DECIDED = ["- the door deletes no branch", r"- keeps `\n`, C:\dir and #12 as typed"]
 BODY = """Refs #214
 
-## Covers
+## What Loom now does
 - the first checklist line
 
-## Change
-- feat(#214): add a thing (lane)
+## Decided
+""" + "\n".join(DECIDED) + """
+
+## Decision
+Landing: pending (pr-land.sh writes it)
 
 ## Verified
-Suite: 12 passed (unit lane)
-Mutation: dropped the guard; test_x failed (unit lane)
-Gate: pending (pr-land.sh runs the suite on main plus the goal branch)
-Outcome: pending (pr-land.sh writes it)
-
-## Danger
-Authority: none (a stub)
-Harm estimate: 1.0% against a line of 99.0% (a stub)
-Governor: pending"""
+pending (pr-land.sh runs the suite on main plus the goal branch)"""
 BODY_SIGNALS = BODY  # test_govlog_record.py takes this name from tests/test_pr_doors.py
 GOOD_VIEW = {
     "body": BODY,
+    "title": "goal(#214): the thing",
+    "url": "https://github.com/o/r/pull/7",
+    "labels": [],
     "commits": [{"oid": "abc"}],
     "baseRefName": "main",
-    "headRefName": "harness/7-thing",
-    "isCrossRepository": False,
     "mergeable": "MERGEABLE",
     "statusCheckRollup": [
         {"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"},
@@ -914,6 +914,7 @@ class Land:
 
     def __init__(self, tmp_path: Path, template: Path, inproc: bool = False):
         self.stub, self.inproc = Stub(tmp_path), inproc
+        self.stub.set_issue(body=issue_body(decided=DECIDED))  # the landing reads the goal's Decided lines again
         self.stub.diff.write_text("src/loom/core/loop.py\ntests/test_core_loop.py\n")
         self.origin, self.work = copy_sandbox(template, tmp_path)
         self.uv = tmp_path / "uv-stub"
@@ -978,6 +979,7 @@ class ScriptedLand(Land):
 
     def __init__(self, tmp_path: Path):
         self.stub, self.inproc = Stub(tmp_path), True
+        self.stub.set_issue(body=issue_body(decided=DECIDED))
         self.stub.diff.write_text("src/loom/core/loop.py\ntests/test_core_loop.py\n")
         self.world = Scripted(tmp_path)
         self.world.main_files |= {name: "" for name in tooling_map.mapped_files()}  # the tests the map names are in the tree

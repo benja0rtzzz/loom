@@ -5,12 +5,10 @@ One command lists the goal's pull requests in groups, each with the sentences it
 carries, and the goal's rulings. It reads only what the doors wrote: a PR's `needs-maintainer`
 label (held) and the lines of its body's `## Decision` section; the rulings come from the governor log by
 their --ref (the goal or one of its PRs). A maintainer ruling shows their words; a struck one
-is listed apart with its reason, so a strike is never silent. Three more lists are for the
-maintainer's eye because the log and the labels are writable by the party they watch (one gh
-account cannot tell the governor from the maintainer): every merge the main audit accepts on a
-label alone, the urgent entries marked reviewed, and the entries the governor struck before
-anyone read them. Stdlib only, Python 3.9+: govlog runs by its shebang under the system
-python3. Process: docs/protocols/goal-loop.md.
+is listed apart with its reason, so a strike is never silent. Two more lists are for the
+maintainer's eye because the log is writable by the party it watches: the urgent entries marked
+reviewed, and the entries the governor struck before anyone read them. Stdlib only, Python 3.9+:
+govlog runs by its shebang under the system python3. Process: docs/protocols/goal-loop.md.
 """
 from __future__ import annotations
 
@@ -19,7 +17,6 @@ import re
 
 import govloop
 import govrun
-import mainaudit
 from govloop import Refused
 
 HELD = "needs-maintainer"  # the label the doors set on a goal PR with a decision question open
@@ -83,22 +80,6 @@ def render_prs(goal: str, prs: list) -> list:
     return out
 
 
-def render_label_merges(prs: list) -> list:
-    """The merged PRs the main audit takes on the hold label alone (no Outcome line in the body): the maintainer's
-    merge by its reading, which nothing here can check."""
-    try:
-        door = mainaudit.door_outcome()
-    except mainaudit.Unreadable as exc:
-        return ["", f"## Merges accounted for by a label alone: not told ({exc})"]
-    found = sorted((p for p in prs if p["state"] == "MERGED" and mainaudit.accounted_by(p, door) == "label"),
-                   key=lambda p: p["number"])
-    if not found:
-        return []
-    return ["", f"## Merged with only the hold label to account for them: {len(found)} "
-                f"(no Outcome line; the main audit takes the label as your merge, and a label is writable by anyone)",
-            *(f"- #{p['number']} {p['title']}" for p in found)]
-
-
 def render_clearings(rows: list) -> list:
     """Urgent entries marked reviewed, and entries the governor struck before anyone read them."""
     cleared = [r for r in rows if r["severity"] == "urgent" and r["reviewed_at"]]
@@ -150,8 +131,7 @@ def report(args: argparse.Namespace, kit) -> int:
         since = run["started_at"] if run else ""  # the run's window: what happened since the last sitting began it
         window = conn.execute("SELECT * FROM entries WHERE project = ? AND created_at >= ? ORDER BY id",
                               (args.project, since)).fetchall()
-    print("\n".join([*render_prs(goal, prs), *render_label_merges(listed), *render_rulings(rows),
-                     *render_clearings(window)]))
+    print("\n".join([*render_prs(goal, prs), *render_rulings(rows), *render_clearings(window)]))
     return 0
 
 

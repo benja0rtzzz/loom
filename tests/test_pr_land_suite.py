@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from .doors import (BODY_SIGNALS, MAIN_PYPROJECT, OUTCOME, PRODUCT_MARK, TOOLING_MARK, Land, Memory, ScriptedLand, clean_env, git as _git,
+from .doors import (MAIN_PYPROJECT, OUTCOME, PRODUCT_MARK, TOOLING_MARK, Land, Memory, ScriptedLand, clean_env, git as _git,
                     land_template_for, outcome_text as _outcome, run_door, worktrees as _worktrees)
 from .tooling import tooling_triggers
 
@@ -59,6 +59,24 @@ def _writes(land):
 def _body_after(land) -> str:
     (edit,) = [c for c in land.stub.calls() if c[:2] == ["pr", "edit"]]
     return edit[4]
+
+
+def _squashed(land) -> list[str]:
+    """The `gh pr merge` the landing made: a squash pinned to the head the suite tested."""
+    (merge,) = [c for c in land.stub.calls() if c[:2] == ["pr", "merge"]]
+    assert merge[3] == "--squash" and merge[-2:] == ["--match-head-commit", land.sha], merge
+    return merge
+
+
+def _verified(body: str) -> str:
+    """The one line under Verified: the gate, then the Outcome."""
+    (line,) = _lines(body, "Verified")
+    return line
+
+
+def _triggers(result) -> str:
+    """The review triggers a landing printed to the governor (the sentences danger.py and the CPU flag name)."""
+    return "".join(line.strip().removeprefix("triggers: ") for line in result.stdout.splitlines() if line.strip().startswith("triggers: "))
 
 
 def _label_args(land) -> list[str]:
@@ -176,7 +194,7 @@ def test_only_the_mapped_tests_run(land):
     assert result.returncode == 0, result.stderr
     mapped = sorted({*tooling_map.TESTS["scripts/danger_calibrate.py"], *tooling_map.ALWAYS})
     assert _tooling_run(land) == mapped and len(mapped) < len(tooling_map.mapped_files())
-    gate = _lines(_body_after(land), "Verified")[2]
+    gate = _verified(_body_after(land))
     assert f"run for scripts/danger_calibrate.py ({len(mapped)} of {len(tooling_map.mapped_files())} test files)" in gate
 
 
@@ -269,7 +287,7 @@ def test_mapped_files_gone_run_nothing(land):
     assert result.returncode == 0, result.stderr
     assert _groups_run(land) == [PRODUCT_MARK]
     assert "tooling tests not run: the test files the map names for scripts/danger_calibrate.py are not in the tree" in _body_after(land)
-    assert _lines(_body_after(land), "Verified")[3].endswith("tooling=- product=1.5")
+    assert _verified(_body_after(land)).endswith("tooling=- product=1.5")
 
 
 # --- member suites: connectors/ ----------------------------------------------------------------------------
@@ -370,7 +388,7 @@ def test_pr_land_no_checks_after_suite(land, real_git):
     assert run["parent"] == _git(["rev-parse", "main"], land.work)
     assert Path(run["cwd"]).resolve().parent.parent == land.tmpdir.resolve()
     assert run["venv"] is None, "the caller's venv must not leak into the head's run"
-    assert ["pr", "merge", "7", "--rebase", "--match-head-commit", land.sha] in land.stub.calls()
+    assert _squashed(land)[:3] == ["pr", "merge", "7"]
     assert _worktrees(land) == [f"worktree {land.work}"]
     assert list(land.tmpdir.iterdir()) == []
 
@@ -385,7 +403,7 @@ def test_pr_land_suite_on_main_plus_commit(land, real_git):
     assert run["head"] != land.sha
     assert {"other.txt", "change.txt"} <= set(run["files"])
     assert f"over {base}" in result.stdout
-    assert ["pr", "merge", "7", "--rebase", "--match-head-commit", land.sha] in land.stub.calls()
+    assert _squashed(land)[:3] == ["pr", "merge", "7"]
 
 
 def test_pr_land_suite_failure_stops(land):
@@ -411,14 +429,14 @@ def test_the_outcome_carries_each_groups_cpu(land):
     land.diff_names("tests/budget.py")
     result = land.run("7", env={"STUB_CPU": "41.26", "STUB_CPU_TOOLING": "12.3"})
     assert result.returncode == 0, result.stderr
-    assert _lines(_body_after(land), "Verified")[3] == OUTCOME + " tooling=12.3 product=41.3"
-    assert OUTCOME + " tooling=12.3 product=41.3" in _body_after(land)
+    assert _verified(_body_after(land)).endswith(f". {OUTCOME} tooling=12.3 product=41.3")
+    assert OUTCOME + " tooling=12.3 product=41.3" in _squashed(land)[7], "the squash commit's message carries it"
 
 
 def test_a_group_not_run_reads_a_dash(land):
     result = land.run("7", "--dry-run", env={"STUB_CPU": "41.2"})
     assert result.returncode == 0, result.stderr
-    assert f"           {OUTCOME} tooling=- product=41.2" in result.stdout
+    assert f". {OUTCOME} tooling=- product=41.2\n" in result.stdout
     assert _writes(land) == []
 
 
@@ -460,6 +478,28 @@ def test_each_run_asks_for_its_cpu_line(land):
     runs = land.suite_runs()
     assert len(runs) == 3 and {r["report"] for r in runs} == {"1"}
     assert {r["lock"] for r in runs} == {land.env_for({}).get("LOOM_SUITE_LOCK")}
+
+
+def test_outer_door_exports_never_leak_in(land, monkeypatch):
+    """A landing runs this file with what the doors export in its environment (DOOR_UV names the real uv): the fixtures build
+    the door's environment without it, so the stub uv is the binary the suite runs by."""
+    monkeypatch.setenv("DOOR_UV", "uv")
+    monkeypatch.setenv("LOOM_SUITE_REPORT", "outer")
+    assert not {"DOOR_UV", "LOOM_SUITE_REPORT"} & land.env_for({}).keys()
+    result = land.run("7")
+    assert result.returncode == 0, result.stderr
+    assert len(land.suite_runs()) == 1
+
+
+def test_the_suite_is_given_no_door_runner(land):
+    """pr-land.sh gives the door the suite's runner as DOOR_UV; the tests it runs must not inherit it, or a door test's stub uv
+    is bypassed (a goal that changes the door could never land through it)."""
+    land.diff_names("tests/conftest.py", "connectors/adapters/gmail/README.md")
+    land.push_head(extra=_member("gmail"))
+    result = land.run("7", env={"DOOR_UV": str(land.uv)})
+    assert result.returncode == 0, result.stderr
+    runs = land.suite_runs()
+    assert len(runs) == 3 and {r["door_uv"] for r in runs} == {None}
 
 
 def test_the_tail_dashes_a_group_not_run():
@@ -512,17 +552,17 @@ def test_a_group_over_its_line_is_listed(land):
     assert result.returncode == 0, result.stderr
     sentence = _FLAG.format(group="product", now=f"{over:.1f}", budget=_PRODUCT, delta="no earlier landing figure is recorded")
     body = _body_after(land)
-    assert _lines(body, "Danger")[-1] == f"Governor: landed by governor under docs/protocols/module-routine.md; review triggers: {sentence}"
-    assert _lines(body, "Decision") == [f"Not held: no decision question applies. Review triggers: {sentence}."]
+    assert _triggers(result) == sentence, "printed to the governor"
+    assert sentence not in body and "Governor" not in body and _lines(body, "Decision")[-1] == "Not held: no decision question applies."
     assert _label_args(land) == [], "listed, and no label marks it: a review that is triggered happens before landing"
-    assert f"landed (review triggers: {sentence})." in result.stdout
-    assert ["pr", "merge", "7", "--rebase", "--match-head-commit", land.sha] in land.stub.calls()
+    assert "PR #7 landed as one squash commit." in result.stdout
+    assert _squashed(land)[7] == body
 
 
 def test_a_group_under_its_line_lands_plain(land):
     result = land.run("7", env={"STUB_CPU": f"{_PRODUCT * 0.85:.1f}"})
     assert result.returncode == 0, result.stderr
-    assert _label_args(land) == [] and "review triggers" not in _lines(_body_after(land), "Danger")[-1]
+    assert _label_args(land) == [] and _triggers(result) == ""
 
 
 def test_two_landings_in_a_row(land):
@@ -532,15 +572,11 @@ def test_two_landings_in_a_row(land):
     assert [f["product"] for f in _figures(land)] == [first]
     second = land.run("7", env={"STUB_CPU": str(first + 4)})
     assert second.returncode == 0, second.stderr
-    assert f"(+4.0 s from the last landing's {first:.1f} s)" in _lines(_body_after_last(land), "Danger")[-1]
+    assert f"(+4.0 s from the last landing's {first:.1f} s)" in _triggers(second)
     third = land.run("7", env={"STUB_CPU": str(first + 1)})
     assert third.returncode == 0, third.stderr
-    assert f"(-3.0 s from the last landing's {first + 4:.1f} s)" in _lines(_body_after_last(land), "Danger")[-1]
+    assert f"(-3.0 s from the last landing's {first + 4:.1f} s)" in _triggers(third)
     assert [f["product"] for f in _figures(land)] == [first, first + 4, first + 1]
-
-
-def _body_after_last(land) -> str:
-    return [c for c in land.stub.calls() if c[:2] == ["pr", "edit"]][-1][4]
 
 
 def test_each_group_keeps_its_figure(land):
@@ -554,7 +590,7 @@ def test_each_group_keeps_its_figure(land):
     land.diff_names("tests/conftest.py")
     again = land.run("7", env={"STUB_CPU": "1.0", "STUB_CPU_TOOLING": str(tooling_over + 5)})
     assert again.returncode == 0, again.stderr
-    assert f"(+5.0 s from the last landing's {tooling_over:.1f} s)" in _lines(_body_after_last(land), "Danger")[-1]
+    assert f"(+5.0 s from the last landing's {tooling_over:.1f} s)" in _triggers(again)
 
 
 # A landing runs only the mapped tooling files, so its tooling CPU is a subset's: it is judged against nothing (the whole
@@ -569,8 +605,8 @@ def test_a_whole_run_is_kept_and_flagged(land):
     assert _tooling_run(land) == [], "the whole group ran"
     body = _body_after(land)
     sentence = _FLAG.format(group="tooling", now=f"{over:.1f}", budget=_TOOLING, delta="no earlier landing figure is recorded")
-    assert _lines(body, "Verified")[3] == f"{OUTCOME} tooling={over:.1f} product=1.0"
-    assert _lines(body, "Danger")[-1].endswith(f"; review triggers: {sentence}") and _label_args(land) == []
+    assert _verified(body).endswith(f". {OUTCOME} tooling={over:.1f} product=1.0")
+    assert _triggers(result) == sentence and sentence not in body and _label_args(land) == []
     assert [(f["product"], f["tooling"]) for f in _figures(land)] == [(1.0, over)]
 
 
@@ -581,8 +617,8 @@ def test_a_subset_run_is_shown_not_judged(land):
     assert result.returncode == 0, result.stderr
     assert _tooling_run(land) != [], "a mapped subset ran, not the whole group"
     body = _body_after(land)
-    assert _lines(body, "Verified")[3] == f"{OUTCOME} tooling={over:.1f} product=1.0", "the Outcome shows the run's own CPU"
-    assert "review triggers" not in _lines(body, "Danger")[-1] and _label_args(land) == [], "no tooling flag over a subset"
+    assert _verified(body).endswith(f". {OUTCOME} tooling={over:.1f} product=1.0"), "the Outcome shows the run's own CPU"
+    assert _triggers(result) == "" and _label_args(land) == [], "no tooling flag over a subset"
     assert [(f["product"], f["tooling"]) for f in _figures(land)] == [(1.0, None)], "no tooling figure is kept"
 
 
@@ -596,7 +632,7 @@ def test_a_subset_is_no_base_for_a_delta(land):
     land.diff_names("tests/conftest.py")
     again = land.run("7", env={"STUB_CPU": "1.0", "STUB_CPU_TOOLING": str(over + 5)})
     assert again.returncode == 0, again.stderr
-    assert f"(+5.0 s from the last landing's {over:.1f} s)" in _lines(_body_after_last(land), "Danger")[-1]
+    assert f"(+5.0 s from the last landing's {over:.1f} s)" in _triggers(again)
     assert [f["tooling"] for f in _figures(land)] == [over, None, over + 5]
 
 
@@ -653,9 +689,9 @@ def test_a_raised_budget_still_holds(land):
     assert "held for the maintainer" in result.stdout and ("pr", "merge") not in land.stub.verbs()
     assert _label_args(land) == ["--add-label", "needs-maintainer"]
     sentence = _FLAG.format(group="tooling", now=f"{over:.1f}", budget=_TOOLING, delta="no earlier landing figure is recorded")
-    assert _lines(_body_after(land), "Decision") == [
-        "Hold b: it changes how we work in tests/budget.py.",
-        "Hold b: it raises the tooling budget from 170 s to 200 s.", f"Review triggers: {sentence}."]
+    assert _lines(_body_after(land), "Decision")[-2:] == [
+        "Hold b: it changes how we work in tests/budget.py.", "Hold b: it raises the tooling budget from 170 s to 200 s."]
+    assert _triggers(result) == sentence and sentence not in _body_after(land), "the trigger is listed beside the hold, to the governor"
     assert _figures(land) == [], "a hold is no landing: nothing is kept"
 
 
@@ -672,7 +708,7 @@ def _flagged_against_main(land, tooling: float) -> None:
     result = land.run("7", env={"STUB_CPU": "1.0", "STUB_CPU_TOOLING": str(over)})
     assert result.returncode == 0, result.stderr
     sentence = _FLAG.format(group="tooling", now=f"{over:.1f}", budget=tooling, delta="no earlier landing figure is recorded")
-    assert _lines(_body_after(land), "Danger")[-1].endswith(f"; review triggers: {sentence}") and _label_args(land) == []
+    assert _triggers(result) == sentence and _label_args(land) == []
 
 
 def test_the_flag_reads_main_budgets(land):
@@ -734,5 +770,5 @@ def test_a_crlf_body_lands_clean(land):
     land.set_view(body=body)
     result = land.run("7")
     assert result.returncode == 0, result.stderr
-    assert "\r" not in _body_after(land)
-    assert _lines(_body_after(land), "Covers") == ["- the first checklist line"]
+    assert "\r" not in _body_after(land) and "\r" not in _squashed(land)[7]
+    assert _lines(_body_after(land), "What Loom now does") == ["- the first checklist line"]

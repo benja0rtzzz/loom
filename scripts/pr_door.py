@@ -22,10 +22,17 @@ from pathlib import Path
 import danger
 
 HERE = Path(__file__).resolve().parent
-# GitHub's real edits of a PR body: an amend after --open spends up to two, pr_land the last; tracker.py MAX_EDITS is the same number.
+# GitHub's real edits of a PR body: the landing spends one; tracker.py MAX_EDITS is the same number.
 MAX_BODY_EDITS = 3
+GH_SECONDS = 120  # a gh (and no other child) that never answers must not hang a door
 NEUTRAL = "the goal branch"  # a subject that is no `type:`: danger.py checks a header against one commit's diff, never a goal's
+# The generated body's two slots, which pr-land.sh fills: the whole of `## Decision`, and the one line under `## Verified`.
+LANDING_SLOT = "Landing: pending (pr-land.sh writes it)"
+VERIFIED_SLOT = "pending (pr-land.sh runs the suite on main plus the goal branch)"
 _WORD = re.compile(r"[^ \t\n\r\f\v]+")
+# What GitHub closes an issue on: a keyword, then `#N`, `owner/repo#N`, `GH-N` or the issue's URL, a line break or a colon between.
+_CLOSING = re.compile(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b\s*:?\s*"
+                      r"(?:#[0-9]+|[\w.-]+/[\w.-]+#[0-9]+|GH-[0-9]+|https?://[^\s/]+/[^\s/]+/[^\s/]+/issues/[0-9]+)")
 
 
 class Refusal(Exception):
@@ -124,7 +131,9 @@ class Shell:
         child["GH"] = self.gh_bin  # tracker.sh, which counts a body's edits, reads the same variable
         try:
             done = subprocess.run([str(a) for a in argv], cwd=cwd or self.cwd, env=child, stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT if merge else subprocess.PIPE)
+                                  stderr=subprocess.STDOUT if merge else subprocess.PIPE, timeout=GH_SECONDS if str(argv[0]) == self.gh_bin else None)
+        except subprocess.TimeoutExpired:
+            return Proc(124, "", f"{argv[0]}: no answer in {GH_SECONDS} s, stopped (it may have done its work: look before rerunning)\n")
         except FileNotFoundError:
             return Proc(127, "", f"{argv[0]}: command not found\n")
         except PermissionError:
@@ -231,12 +240,7 @@ def word_count(*texts: str) -> int:
     return sum(len(_WORD.findall(text)) for text in texts)
 
 
-def lines_under(body: str, heading: str, prefix: str) -> list[str]:
-    """The lines that start with `prefix` under `## <heading>` of a PR body (a line that starts `## ` opens the next section)."""
-    found, inside = [], False
-    for line in lf(body).split("\n"):
-        if line.startswith("## "):
-            inside = line == f"## {heading}"
-        elif inside and line.startswith(prefix):
-            found.append(line)
-    return found
+def closing(text: str) -> str | None:
+    """The first closing keyword that names an issue: GitHub closes that issue when the text reaches main (a goal closes at demo acceptance)."""
+    found = _CLOSING.search(text)
+    return " ".join(found[0].split()) if found else None

@@ -85,7 +85,9 @@ def _lint(tmp_path: Path, body: str, kind: str = "goal", **env: str) -> subproce
 # A milestone PATCH answers its number (the path's last part). What is open on GitHub is the JSON list in $FAKE_GH_OPEN_ISSUES (what `gh issue list` serves: issues
 # only, as the real one does) and $FAKE_GH_OPEN_MILESTONES (the milestones endpoint); a pull request
 # would be $FAKE_GH_OPEN_PRS, which no cap may read. A call whose line starts with $FAKE_GH_FAIL fails with
-# $FAKE_GH_FAIL_MSG on stderr (after it is logged), so a read can break halfway through a command.
+# $FAKE_GH_FAIL_MSG on stderr (after it is logged), so a read can break halfway through a command, and one that starts
+# with $FAKE_GH_HANG never answers (5 s, then it ends: a door with no bound on a read fails the case). `gh issue view`
+# serves the labels JSON in $FAKE_GH_VIEW, or an issue with none.
 _FAKE_GH_SCRIPT = """
 log="${FAKE_GH_LOG:?FAKE_GH_LOG not set}"
 first="$*"
@@ -94,6 +96,7 @@ if [ -n "${FAKE_GH_FAIL:-}" ] && [[ "$first" == "$FAKE_GH_FAIL"* ]]; then
     echo "${FAKE_GH_FAIL_MSG:-gh: HTTP 502}" >&2
     exit 1
 fi
+if [ -n "${FAKE_GH_HANG:-}" ] && [[ "$first" == "$FAKE_GH_HANG"* ]]; then exec sleep 5; fi
 case "$1" in
 repo)
     echo "${FAKE_GH_REPO:-acme/widgets}"
@@ -162,6 +165,8 @@ issue)
             echo "A new release of gh is available" >&2
         fi
         echo "${FAKE_GH_OPEN_ISSUES:-[]}"
+    elif [ "$1" = "view" ]; then
+        if [ -n "${FAKE_GH_VIEW+x}" ]; then printf '%s\\n' "$FAKE_GH_VIEW"; else printf '{"labels":[]}\\n'; fi
     fi
     ;;
 pr)
@@ -1256,6 +1261,224 @@ def test_edit_title_cap_and_spellings(tmp_path):
         r = _run(["edit", "7", "--body-file", str(body), *flag], env=env)
         assert r.returncode != 0 and needle in r.stderr
     assert not _calls(tmp_path)
+
+
+# --- a schema goal is filed with `gates`, and an edit adds schema entries only to a goal that has it ---------------------
+# A spec names each entry of a schema change under `## Schema`, and a schema change needs the schema doc's gate test, which
+# only a goal with the label may change: a goal found out mid-run could not land (the routine, Goals and units).
+
+_ENTRY = "- `Bundle.notify`: a new optional field.\n"
+_SCHEMA = _HEALTHY + "\n## Schema\n" + _ENTRY
+
+
+def _filed(tmp_path: Path, text: str, *flags: str, title: str = "t") -> subprocess.CompletedProcess:
+    args = ["create", "goal", "--title", title, "--body-file", str(_body_file(tmp_path, text)), "--milestone", _GOAL, *flags]
+    return _run(args, env=_fake_gh_env(tmp_path))
+
+
+@pytest.mark.parametrize("flags", [["--label", "gates"], ["-l", "gates"], ["--label=gates"], ["-lgates"], ["-l=gates"],
+                                   ["--label", "docs,gates"], ["--label=docs,gates"], ["--label", "Gates"],
+                                   ["--label", "docs", "--label", "gates"], ["--label", "gateſ"], ["-l", "GATEſ,docs"]],
+                         ids=["--label", "-l", "--label=", "-lV", "-l=", "list", "--label= list", "case", "repeated", "long s", "long s, list"])
+def test_a_schema_goal_with_gates_is_filed(tmp_path, flags):
+    """gh matches a label's name in any case, and Unicode folds a long s to `s`: those read as `gates` here too."""
+    r = _filed(tmp_path, _SCHEMA, *flags)
+    assert r.returncode == 0, r.stderr
+    creates = [c for c in _calls(tmp_path) if c.startswith("issue create")]
+    assert len(creates) == 1 and creates[0].endswith(" ".join(flags))
+
+
+@pytest.mark.parametrize("lead", [["--label", "gates"], ["-lgates"], ["--label=gates"], ["-l=docs,gates"]],
+                         ids=["--label", "-lV", "--label=", "-l= list"])
+def test_a_leading_label_is_read(tmp_path, lead):
+    """The label flag may be the first token: nothing before it, so no earlier flag takes it as its value."""
+    args = ["create", "goal", *lead, "--title", "t", "--body-file", str(_body_file(tmp_path, _SCHEMA)), "--milestone", _GOAL]
+    r = _run(args, _fake_gh_env(tmp_path))
+    assert r.returncode == 0, r.stderr
+    assert len([c for c in _calls(tmp_path) if c.startswith("issue create")]) == 1
+
+
+@pytest.mark.parametrize("args", [
+    ["--title", "t", "--body-file", "{body}", "--milestone", "-lgates"], ["--title", "t", "--body-file", "{body}", "--milestone", "--label=gates"],
+    ["--title", "t", "--body-file", "{body}", "--milestone", "-l=gates"], ["--title", "t", "--body-file", "-lgates", "--milestone", _GOAL],
+    ["--title", "t", "--body-file", "--label=gates", "--milestone", _GOAL],
+], ids=["milestone -lV", "milestone --label=", "milestone -l=", "body-file -lV", "body-file --label="])
+def test_a_flag_value_is_no_label(tmp_path, monkeypatch, args):
+    """What `--body-file` or `--milestone` takes as its value labels nothing, though it reads like a label flag (the
+    body file is found by that name in the working folder)."""
+    monkeypatch.chdir(tmp_path)
+    for name in ("-lgates", "--label=gates"):
+        (tmp_path / name).write_text(_SCHEMA, encoding="utf-8")
+    body = _body_file(tmp_path, _SCHEMA)
+    r = _run(["create", "goal", *(a.replace("{body}", str(body)) for a in args)], _fake_gh_env(tmp_path))
+    assert r.returncode == 1 and "## Schema" in r.stderr
+    assert not _calls(tmp_path)
+
+
+def test_dashes_end_the_flags_so_are_refused(tmp_path):
+    """After `--` gh reads no flag, so a label there would be none: create and edit refuse the token before gh."""
+    r = _filed(tmp_path, _SCHEMA, "--", "--label", "gates")
+    assert r.returncode == 1 and "`--` is not taken" in r.stderr
+    r, _ = _labelled(tmp_path, "--", "--add-label", "docs")
+    assert r.returncode == 1 and "`--` is not taken" in r.stderr
+    assert not _calls(tmp_path)
+
+
+@pytest.mark.parametrize("flags, title", [
+    ([], "t"), (["--label", "docs"], "t"), (["--label", "gate,gatesx"], "t"), (["--label", " gates"], "t"), (["--label=docs, gates"], "t"),
+    (["--label"], "t"), (["--label", ""], "t"), ([], "-lgates"), (["--label", "docs"], "-l=gates"),
+], ids=["none", "other", "near names", "blank before", "list, blank before", "no value", "empty", "title -lV", "title -l="])
+def test_a_schema_goal_needs_gates(tmp_path, flags, title):
+    """Refused before anything reaches gh, whatever the spelling of a label that is not `gates`; the value of `--title` is no flag."""
+    r = _filed(tmp_path, _SCHEMA, *flags, title=title)
+    assert r.returncode == 1 and "## Schema" in r.stderr and "--label gates" in r.stderr
+    assert not _calls(tmp_path)
+
+
+@pytest.mark.parametrize("text, entries", [
+    (_SCHEMA, True), (_SCHEMA.replace("\n", "\r\n"), True),
+    (_HEALTHY + "\n## SCHEMA (the entries)\n" + _ENTRY, True), (_HEALTHY + "\n## Schema:\n" + _ENTRY, True),
+    (_HEALTHY + "\n## Schema\n```\nBundle.notify\n```\n", True), (_SCHEMA + "\n## Decided\n- a ruling\n", True),
+    (_HEALTHY + "\n## Schema\n", False), (_HEALTHY + "\n## Schema\n\n<!-- later -->\n- \n```yaml\n```\n", False),
+    (_HEALTHY + "\n```\n## Schema\n" + _ENTRY + "```\n", False), (_HEALTHY + "\n### Schema\n" + _ENTRY, False),
+    (_HEALTHY + "\n## Schema\n\n## Decided\n" + _ENTRY, False), (_HEALTHY, False),
+], ids=["entry", "crlf", "case and remark", "colon", "fenced entry", "then Decided", "no entry", "nothing stated", "fenced heading",
+        "###", "entry under Decided", "no section"])
+def test_the_schema_section_is_read_whole(tmp_path, text, entries):
+    """Entries are what a real `## Schema` heading holds that says something; a body without any files as before, labelled or not."""
+    assert (_filed(tmp_path, text).returncode == 1) is entries
+    assert _lint(tmp_path, text).returncode == 0 and "WARNING" not in _lint(tmp_path, text).stderr
+
+
+@pytest.mark.parametrize("heading", ["Schema changes", "Schema entries", "The schema", "Schemas", "SCHEMA ENTRIES", "Schemata", "ſchema",
+                                     "Ｓchema"],
+                         ids=["changes", "entries", "the", "plural", "upper", "schemata", "long s", "fullwidth"])
+def test_a_stray_schema_heading_is_refused(tmp_path, heading):
+    """A heading that names the schema but is not `## Schema` would hide its entries from the gates check: lint, create (even
+    labelled) and an edit refuse it, the edit before any label is read."""
+    text = _HEALTHY + f"\n## {heading}\n" + _ENTRY
+    for r in (_lint(tmp_path, text), _filed(tmp_path, text, "--label", "gates"), _grown(tmp_path, old=_BOX, new=text)[0]):
+        assert r.returncode == 1 and "under '## Schema'" in r.stderr
+    assert _writes(tmp_path) == [] and _viewed(tmp_path) == []
+
+
+def _grown(tmp_path: Path, *, old: str, new: str, **env: str):
+    """`edit 7` with `new` over a goal whose body is `old`; `FAKE_GH_VIEW` and the failures are the label read's."""
+    body = tmp_path / "new.md"
+    body.write_text(new, encoding="utf-8")
+    return _run(["edit", "7", "--body-file", str(body)], _fake_gh_env(tmp_path, FAKE_GH_THREAD=_thread_file(tmp_path, body=old), **env)), body
+
+
+def _viewed(tmp_path: Path) -> list[str]:
+    return [c for c in _calls(tmp_path) if c.startswith("issue view")]
+
+
+_ADDED = _BOX + "\n## Schema\n" + _ENTRY
+
+
+@pytest.mark.parametrize("old", [_BOX, _BOX + "\n## Schema\n"], ids=["no section", "empty heading"])
+def test_an_edit_adding_entries_needs_gates(tmp_path, old):
+    """The entry arrives by a later edit, to a goal whose labels GitHub says lack `gates`."""
+    r, _ = _grown(tmp_path, old=old, new=_ADDED, FAKE_GH_VIEW=json.dumps({"labels": [{"name": "docs"}]}))
+    assert r.returncode == 1 and "#7 lacks 'gates'" in r.stderr and "maintainer adds" in r.stderr
+    assert _viewed(tmp_path) == ["issue view 7 --json labels"] and _writes(tmp_path) == []
+
+
+@pytest.mark.parametrize("view", [{"labels": [{"name": "docs"}, {"name": "gates"}]}, {"labels": [{"name": "Gates"}]}], ids=["gates", "case"])
+def test_gates_lets_an_edit_add_entries(tmp_path, view):
+    r, body = _grown(tmp_path, old=_ADDED, new=_ADDED.replace("optional", "required") + "- `Bundle.other`: another.\n",
+                     FAKE_GH_VIEW=json.dumps(view))
+    assert r.returncode == 0, r.stderr
+    assert _writes(tmp_path) == [f"issue edit 7 --body-file {body}"]
+
+
+@pytest.mark.parametrize("new", [_ADDED + "- `Bundle.other`: another.\n", _ADDED.replace("optional", "required")], ids=["second entry", "reworded entry"])
+def test_a_second_entry_needs_gates_too(tmp_path, new):
+    """The goal holds an entry already and lacks the label: an entry the old body lacks is added all the same."""
+    r, _ = _grown(tmp_path, old=_ADDED, new=new, FAKE_GH_VIEW=json.dumps({"labels": []}))
+    assert r.returncode == 1 and "#7 lacks 'gates'" in r.stderr
+    assert _viewed(tmp_path) == ["issue view 7 --json labels"] and _writes(tmp_path) == []
+
+
+@pytest.mark.parametrize("old, new", [
+    (_ADDED, _ADDED.replace("A history.", "A longer history.")), (_ADDED, _BOX), (_ADDED, _ADDED.replace("- [ ] one", "- [x] one")),
+    (_BOX, _BOX + "\n## Schema\n"), (_BOX, _BOX.replace("A history.", "A longer history.")),
+], ids=["entries stay", "entries removed", "tick only", "empty heading", "no schema"])
+def test_other_edits_read_no_labels(tmp_path, old, new):
+    """An edit that adds no entry files as before, with no label read, even on a goal that lacks the label."""
+    r, body = _grown(tmp_path, old=old, new=new, FAKE_GH_VIEW=json.dumps({"labels": []}))
+    assert r.returncode == 0, r.stderr
+    assert _viewed(tmp_path) == [] and _writes(tmp_path) == [f"issue edit 7 --body-file {body}"]
+
+
+def _labelled(tmp_path: Path, *flags: str):
+    """`edit 7` that only ticks a box (the cap and the size lint do not apply to it), with `flags` after it."""
+    body = tmp_path / "new.md"
+    body.write_text(_BOX.replace("- [ ] one", "- [x] one"), encoding="utf-8")
+    env = _fake_gh_env(tmp_path, FAKE_GH_THREAD=_thread_file(tmp_path, body=_BOX))
+    return _run(["edit", "7", "--body-file", str(body), *flags], env), body
+
+
+@pytest.mark.parametrize("flags", [
+    ["--add-label", "gates"], ["--add-label=gates"], ["--add-label", "docs,gates"], ["--add-label=gates,docs"], ["--add-label", "GATES"],
+    ["--add-label", "Gates"], ["--add-label", '"gates"'], ["--add-label", "docs, gates"], ["--add-label", "docs", "--add-label", "gates"],
+    ["--remove-label", "gates"], ["--remove-label=GATES"], ["--remove-label", "docs,gates"], ["--remove-label=docs, gates"],
+    ["--add-label", "docs", "--remove-label=gates"], ["--add-label", "gateſ"], ["--remove-label=GATEſ"],
+    ["--add-label", "ｇａｔｅｓ"], ["--add-label", "docs,Ｇates"],
+], ids=["add", "add=", "add list", "add= list", "add upper", "add title case", "add quoted", "add spaced", "add repeated", "remove",
+        "remove= upper", "remove list", "remove= spaced", "add one, remove the other", "long s", "long s upper", "fullwidth", "fullwidth list"])
+def test_an_edit_cannot_touch_gates(tmp_path, flags):
+    """A label flag that adds or removes `gates` is refused in every spelling gh takes, before anything reaches gh: the
+    maintainer does it on GitHub (the routine: only the maintainer adds it later)."""
+    r, _ = _labelled(tmp_path, *flags)
+    assert r.returncode == 1 and "maintainer's to add or remove, on GitHub" in r.stderr
+    assert not _calls(tmp_path)
+
+
+@pytest.mark.parametrize("flags", [["--add-label", "docs"], ["--add-label=docs,bug"], ["--remove-label", "docs"], ["--add-label", "gatesx"],
+                                   ["--add-label=not-gates"], ["--remove-label=gate,gates-old"], ["--add-label", "docs", "--remove-label", "bug"]],
+                         ids=["add", "add= list", "remove", "near name", "near name=", "near names", "add and remove"])
+def test_other_labels_pass_an_edit(tmp_path, flags):
+    """Any other label goes to gh as it came."""
+    r, body = _labelled(tmp_path, *flags)
+    assert r.returncode == 0, r.stderr
+    assert _writes(tmp_path) == [f"issue edit 7 --body-file {body} {' '.join(flags)}"]
+
+
+@pytest.mark.parametrize("env, needle", [
+    ({"FAKE_GH_FAIL": "issue view", "FAKE_GH_FAIL_MSG": "gh: HTTP 502"}, "HTTP 502"),
+    ({"FAKE_GH_FAIL": "issue view", "FAKE_GH_FAIL_MSG": "HTTP 401: Bad credentials"}, "Bad credentials"),
+    ({"FAKE_GH_FAIL": "issue view", "FAKE_GH_FAIL_MSG": "error connecting to api.github.com"}, "api.github.com"),
+    ({"FAKE_GH_HANG": "issue view"}, "timed out after 1s"),
+    ({"FAKE_GH_VIEW": '{"labels":[{"name":"gates"}'}, "got '{\"labels\":[{\"name\":\"gates\"}'"), ({"FAKE_GH_VIEW": "not json"}, "got 'not json'"),
+    ({"FAKE_GH_VIEW": ""}, "got ''"), ({"FAKE_GH_VIEW": '{"labels":null}'}, "got"), ({"FAKE_GH_VIEW": '["gates"]'}, "got"),
+    ({"FAKE_GH_VIEW": '{"labels":["gates"]}'}, "got"), ({"FAKE_GH_VIEW": '{"labels":[{"title":"gates"}]}'}, "got"),
+], ids=["gh error", "revoked credential", "network", "timeout", "truncated", "not json", "empty", "null", "list", "names only", "no name"])
+def test_an_unreadable_label_list_refuses(tmp_path, monkeypatch, env, needle):
+    """The read fails or answers wrongly (even with `gates` in the text): the edit is refused, never a label assumed."""
+    monkeypatch.setattr(tracker, "GH_TIMEOUT", 1)
+    r, _ = _grown(tmp_path, old=_BOX, new=_ADDED, **env)
+    assert r.returncode == 1 and "could not read #7's labels" in r.stderr and needle in r.stderr
+    assert _writes(tmp_path) == []
+
+
+@pytest.mark.parametrize("verb, hang, code, landed", [
+    ("edits", "repo view", 1, False), ("edits", "api graphql", 1, False), ("create", "issue list", 1, False),
+    ("close", "issue close", 124, True), ("create", "issue create", 124, True), ("edit", "issue edit", 124, True),
+    ("milestone", "api --method PATCH", 1, True),
+], ids=["repo view", "graphql", "issue list", "close", "create", "edit", "milestone patch"])
+def test_a_hung_gh_call_ends(tmp_path, monkeypatch, verb, hang, code, landed):
+    """No call of gh waits for ever: it ends at `GH_TIMEOUT`, a read as a refusal and a write with gh's own status 124 (a
+    milestone write is refused with the same words), and only a write is said to have maybe landed."""
+    monkeypatch.setattr(tracker, "GH_TIMEOUT", 1)
+    body, theme = _body_file(tmp_path), tmp_path / "theme.md"
+    theme.write_text(_MILESTONE_BODY, encoding="utf-8")
+    argv = {"edits": ["edits", "7"], "close": ["close", "7"], "edit": ["edit", "7", "--body-file", str(body)],
+            "milestone": ["edit", "milestone", _OPEN[1], "--body-file", str(theme)],
+            "create": ["create", "goal", "--title", "t", "--body-file", str(body), "--milestone", _GOAL]}[verb]
+    r = _run(argv, _milestones_env(tmp_path, FAKE_GH_HANG=hang))
+    assert r.returncode == code and "timed out after 1s" in r.stderr
+    assert ("may have landed" in r.stderr) is landed
 
 
 def test_create_milestone_title_cap(tmp_path):

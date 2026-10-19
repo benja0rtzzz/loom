@@ -1,39 +1,49 @@
 #!/usr/bin/env python3
-"""Worktree and branch lifecycle: remove what landed, flag what did not (goal-loop.md).
+"""Worktree and branch lifecycle: remove what is finished, keep and tell the rest (goal-loop.md, Worktrees and branches).
 
-`sweep` (the SessionStart and Stop hooks, through agent_hooks.py) removes every worktree and branch no open unit holds
-whose work is kept elsewhere. A clean worktree whose tip is the head of a merged or closed PR goes (a rebase merge keeps that
-head at refs/pull/N/head). A unit's branch is no PR's head, since a goal has one PR (ADR 0015): it goes when every commit it
-holds has its patch (`git cherry`) on main or on the branch of a goal whose PR is over, and waits while that PR is open or
-not yet opened. Dirty, unpushed and unmatched work is flagged on the govlog board for the maintainer, never deleted.
+`sweep` (the SessionStart and Stop hooks, through agent_hooks.py) removes every worktree under .claude/worktrees and every local unit
+branch (`<lane>/<N>-<slug>`, or one a unit row names; any other is not Loom's) that no open unit row holds, whose tree is clean and
+whose work origin keeps: each commit it holds beyond origin/main, a merge included, has its patch on origin/main or a goal branch
+there (`git cherry`), or its branch is the `Unit:` trailer of a commit on its own goal's branch and every other commit it holds
+carries that trailer too (an amended unit; a squash-merged goal), or it is the head of a merged or closed PR. Dirty and unpublished
+work is kept and told to the session, never deleted, logged or flagged to the maintainer: the sweep only reads the governor log.
+Main, the goal branches and a worktree elsewhere are never touched. `sweep --goal N` (a goal's end, through govrun.py) judges only
+goal N's own: its units' rows and `<lane>/N-*` branches, and its local goal branch. Origin, gh or the log not answering removes
+nothing that needs them, and the note says so; git or the OS refusing a removal keeps the work and prints the one command that removes it.
 Python 3.11+: the allowlist of paths a clean tree may hold is kinds.toml's [tree] (ADR 0014).
 """
 
 from __future__ import annotations
 
 import argparse
-import os
+import re
+import shlex
+import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import govlog  # noqa: E402
 import govloop  # noqa: E402
+import govrun  # noqa: E402
 import kinds  # noqa: E402
 
-BASE = "main"  # the branch every PR lands on (pr-land.sh): never removed
+BASE = "main"  # the branch every goal lands on: never removed
+MAIN = f"refs/remotes/origin/{BASE}"
+UNIT_BRANCH = re.compile(r"[^/]+/([0-9]+)-")  # `<lane>/<N>-<slug>`: a unit's branch, N its goal's issue
+GOALS = "refs/remotes/origin/goal/"  # a goal's branch on origin: where a unit's commit waits for its goal
 UNITS = Path(".claude") / "worktrees"  # under the main checkout: where a unit's worktree lives, the only ones a sweep reads
+FETCH_SECONDS = 30  # a fetch that hangs (no network) must not hold a session's start
 DIRTY = "has uncommitted or untracked files"
-UNPUSHED = "holds commits its PR's head does not (unpushed or amended work)"
-UNMATCHED = "no pull request names this branch"
+UNPUBLISHED = "holds work origin does not keep (a commit on neither its main nor a goal branch)"
 DETACHED = "is on a detached HEAD"
 
 
-@dataclass(frozen=True)
-class Pr:
-    number: int
+class Pr(NamedTuple):
     state: str
     head: str
 
@@ -41,12 +51,17 @@ class Pr:
 @dataclass
 class Report:
     removed: list = field(default_factory=list)  # what was deleted, one phrase each
-    flagged: list = field(default_factory=list)  # (branch, why) left alone
-    fresh: list = field(default_factory=list)  # the flags that were not on the board already
+    kept: list = field(default_factory=list)  # what stays, and why: told to the session, never logged
+    refused: list = field(default_factory=list)  # (path or None, branch or None, why): finished, but git or the OS would not remove it
+    note: str = ""  # why the sweep could not judge: origin, gh or the log gave no answer
 
 
-def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+def _git(repo: Path, *args: str, timeout: float | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=timeout)
+
+
+def _said(text: object) -> str:
+    return " ".join(str(text).split())[:100]
 
 
 def _inside(inner: Path, outer: Path) -> bool:
@@ -54,47 +69,55 @@ def _inside(inner: Path, outer: Path) -> bool:
     return inner == outer or outer in inner.parents
 
 
+def fetch(repo: Path) -> str:
+    """Refresh origin's main and goal branches here (remote-tracking refs only; a goal branch gone from origin is pruned, so a stale
+    ref proves nothing). Why it could not, else ''."""
+    try:
+        done = _git(repo, "fetch", "-q", "--prune", "origin", f"+refs/heads/{BASE}:{MAIN}", f"+refs/heads/goal/*:{GOALS}*",
+                    timeout=FETCH_SECONDS)
+    except subprocess.TimeoutExpired:
+        return f"no answer in {FETCH_SECONDS} s"
+    return _said(done.stderr.strip().split("\n")[0]) or f"git fetch exited {done.returncode}" if done.returncode else ""
+
+
 def pr_index(repo: Path) -> dict:
-    """Every PR by head branch, from one gh call. Raises govloop.Unavailable."""
-    found = govloop.gh_json(["pr", "list", "--state", "all", "--limit", "500", "--json",
-                             "number,state,headRefName,headRefOid"], repo)
+    """Every PR by head branch, from one gh call. Raises govloop.Unavailable (gh failed, or its answer is no list of PRs)."""
     index: dict = {}
-    for pr in found:
-        index.setdefault(pr["headRefName"], []).append(Pr(pr["number"], pr["state"], pr["headRefOid"]))
+    for pr in govrun.gh_list(["pr", "list", "--state", "all", "--limit", "500", "--json", "state,headRefName,headRefOid"], repo):
+        index.setdefault(pr.get("headRefName"), []).append(Pr(pr.get("state"), pr.get("headRefOid")))
     return index
 
 
-def verdict(repo: Path, tip: str, name: str, index: dict) -> tuple:
-    """(action, why) for a branch tip: `skip` a PR still open, `flag` what must be kept and said, `remove` when a merged or
-    closed PR's head is exactly this tip, or, with no PR naming the branch, when the goal flow has its commits (on_goal)."""
-    prs = index.get(name, [])
-    if any(p.state == "OPEN" for p in prs):
+def kept(repo: Path, tip: str, name: str, goals: list) -> bool:
+    """Does origin keep the work of branch `name` at `tip`? Each commit it holds has its patch on origin's main or a goal branch
+    there (`git cherry` marks `+` one a ref lacks; it skips a merge, so one counts as lacking unless a ref holds it), or the branch
+    is the `Unit:` trailer of a commit on its own goal's branch (`<lane>/<N>-<slug>` is goal N's) and every commit that no ref
+    holds carries that trailer too, as the door writes it on each commit it makes: an amended unit's commits match no patch there,
+    and a squash-merged goal keeps nothing else (ADR 0015: a goal is one PR whose unit commits stay on its branch)."""
+    lacking = None
+    for ref in (MAIN, *goals):
+        patches, merges = _git(repo, "cherry", ref, tip), _git(repo, "rev-list", "--merges", f"{ref}..{tip}")
+        if patches.returncode == 0 and merges.returncode == 0:
+            missing = {line[2:] for line in patches.stdout.splitlines() if line.startswith("+ ")} | set(merges.stdout.split())
+            lacking = missing if lacking is None else lacking & missing
+    if lacking is not None and not lacking:
+        return True
+    own = UNIT_BRANCH.match(name)
+    if lacking is None or not own:
+        return False
+    published = any(name in _git(repo, "log", "--format=%(trailers:key=Unit,valueonly)", f"{MAIN}..{ref}").stdout.split()
+                    for ref in goals if ref.startswith(f"{GOALS}{own[1]}-"))
+    door_made = _git(repo, "log", "--no-walk", "--no-merges", "--format=%H %(trailers:key=Unit,valueonly,separator=%x20)", *lacking)
+    return published and lacking <= {line.split()[0] for line in door_made.stdout.splitlines() if name in line.split()[1:]}
+
+
+def verdict(repo: Path, tip: str, name: str, prs: dict, goals: list) -> tuple:
+    """(action, why): `skip` a branch with an open PR, `remove` one origin keeps the work of (a merged or closed PR's head is
+    exactly this tip, or `kept`), else `keep` and why."""
+    made = prs.get(name, [])
+    if any(p.state == "OPEN" for p in made):
         return "skip", ""
-    if not prs:
-        return on_goal(repo, index, tip) or ("flag", UNMATCHED)
-    return ("remove", "") if any(p.head == tip for p in prs) else ("flag", UNPUSHED)
-
-
-def landed(repo: Path, rev: str, ref: str) -> bool:
-    """Does `ref` hold the patch of every commit `rev` holds beyond it (`git cherry` marks such a commit `-`)? A rebase merge
-    rewrites a SHA and keeps the patch. A rev with no commit beyond `ref` proves nothing."""
-    done = _git(repo, "cherry", ref, rev)
-    return done.returncode == 0 and {line[:1] for line in done.stdout.splitlines()} == {"-"}
-
-
-def on_goal(repo: Path, prs: dict, rev: str) -> tuple | None:
-    """What the goal flow says of a branch no PR names: `remove` when its commits are on main or on a goal's branch whose PR is
-    over, `skip` when they are on one still going or it is that branch's own tip (a goal has no PR until every unit is closed),
-    None when the flow knows it not."""
-    refs = [f"refs/remotes/origin/{BASE}", f"refs/heads/{BASE}"]  # origin's main, else the local one
-    main = next((r for r in refs if _git(repo, "rev-parse", "-q", "--verify", r).returncode == 0), "")
-    fates = {"remove"} if main and landed(repo, rev, main) else set()
-    for ref in _git(repo, "for-each-ref", "--format=%(refname)", "refs/remotes/origin/goal").stdout.split():
-        goal = prs.get(ref.removeprefix("refs/remotes/origin/"), [])
-        fate = "remove" if goal and not any(p.state == "OPEN" for p in goal) else "skip"
-        if landed(repo, rev, ref) or (fate == "skip" and _git(repo, "rev-parse", ref).stdout.strip() == rev):
-            fates.add(fate)
-    return ("remove", "") if "remove" in fates else ("skip", "") if fates else None
+    return ("remove", "") if any(p.head == tip for p in made) or kept(repo, tip, name, goals) else ("keep", UNPUBLISHED)
 
 
 def untidy(path: Path, allow) -> bool:
@@ -113,72 +136,100 @@ def worktrees(repo: Path) -> list:
     return out
 
 
-def _remove(repo: Path, path: Path | None, branch: str | None) -> str | None:
-    """Remove the worktree (never forced, so git re-checks it is clean), then the branch. The
-    refusal text when git will not; deleting the branch needs -D: a rebase merge leaves it
-    unmerged by git's own reckoning, and verdict() already proved its work is kept."""
-    for argv in ([["worktree", "remove", str(path)]] if path else []) + ([["branch", "-D", branch]] if branch else []):
+def _remove(repo: Path, path: Path | None, branch: str | None, report: Report) -> None:
+    """Remove the worktree (never forced, so git re-checks it is clean), then the branch (-D: a squash or rebase merge leaves it
+    unmerged by git's own reckoning, and `verdict` proved its work kept). Git or the OS refusing (a locked tree; the sandbox forbids
+    deletes under .git and .claude/worktrees) keeps the work: told, and in `refused` for the maintainer's one command."""
+    steps = ([("worktree", path.name, ["worktree", "remove", str(path)])] if path else []) + (
+        [("branch", branch, ["branch", "-D", branch])] if branch else [])
+    for noun, name, argv in steps:
         done = _git(repo, *argv)
         if done.returncode:
-            return done.stderr.strip() or f"git {argv[0]} failed"
-    return None
+            why = f"{noun} {name} could not be removed: {_said(done.stderr) or 'git ' + argv[0] + ' failed'}"
+            report.refused.append((path if noun == "worktree" else None, branch, why))
+            return
+    report.removed.append(" and ".join(f"{noun} {name}" for noun, name, _ in steps))
 
 
-def sweep(repo: Path, here: Path, branches: set, paths: set, allow) -> Report:
-    """Remove every clean worktree and branch whose merged or closed PR it is, and flag the rest.
-    `branches` and `paths` are what open units hold; `here` is the session's own directory."""
-    prs, report = pr_index(repo), Report()
-    (main_path, main_branch, _), *linked = worktrees(repo)
+def sweep(repo: Path, here: Path, open_rows: set, allow, goal: str | None = None, owned: set = frozenset(),
+          rowed: set = frozenset()) -> Report:
+    """Remove every clean worktree and branch whose work origin keeps, and keep and tell the rest. `open_rows` are the branches and
+    resolved paths open units hold, `here` the session's own directory. A branch with no worktree is judged only when it is a unit's
+    (`<lane>/<N>-<slug>` or in `rowed`, the branches any unit row names): Loom is a tenant, so any other is left alone, untold. With a
+    `goal`, only the branches in `owned` (the paths and branches of its rows) or named `<lane>/<goal>-*` are judged, its goal branch
+    (a local one) among them; else a goal branch is never."""
+    report = Report()
+    if why := fetch(repo):
+        report.note = f"origin gave no answer ({why}), so no worktree or branch was removed"
+        return report
+    try:
+        prs = pr_index(repo)
+    except govloop.Unavailable as exc:
+        prs, report.note = {}, f"gh gave no answer ({_said(exc)}), so a branch known only by its pull request was kept"
+    goals = _git(repo, "for-each-ref", "--format=%(refname)", GOALS).stdout.split()
+
+    def theirs(name: str | None, path: str = "", bare: bool = False) -> bool:
+        if goal is None:
+            return not (name or "").startswith("goal/") and (not bare or name in rowed or UNIT_BRANCH.match(name or "") is not None)
+        return name in owned or path in owned or re.match(rf"[^/]+/{goal}-", name or "") is not None
+
+    (_, main_branch, _), *linked = worktrees(repo)
     held = {main_branch, BASE} | {b for _, b, _ in linked}
-    units = (repo / UNITS).resolve()
+    root = (repo / UNITS).resolve()
     for path, branch, tip in linked:
-        if not _inside(path, units):
-            continue  # Loom is a tenant: a linked worktree elsewhere (a reviewer's scratch) is no unit's, so not removed or flagged
-        if not path.is_dir() or branch in branches or path.resolve() in paths or _inside(here, path):
+        if not _inside(path, root) or not theirs(branch, str(path.resolve())):
+            continue  # Loom is a tenant: a linked worktree elsewhere (a reviewer's scratch) is no unit's, so not removed or told
+        if not path.is_dir() or branch in open_rows or str(path.resolve()) in open_rows or _inside(here, path):
             continue  # a tree whose directory is gone is `git worktree prune`'s, not ours
-        action, why = verdict(repo, tip, branch, prs) if branch else ("flag", DETACHED)
-        if action == "skip":
-            continue
+        action, why = verdict(repo, tip, branch, prs, goals) if branch else ("keep", DETACHED)
         if action == "remove" and untidy(path, allow):
-            action, why = "flag", DIRTY
-        if action == "flag":
-            report.flagged.append((branch or path.name, f"worktree {path.name} {why}"))
-        elif err := _remove(repo, path, branch):
-            report.flagged.append((branch, f"worktree {path.name} could not be removed: {err}"[:100]))
-        else:
-            report.removed.append(f"worktree {path.name} and branch {branch}")
+            action, why = "keep", DIRTY
+        if action == "keep":
+            report.kept.append(f"worktree {path.name} {why}")
+        elif action == "remove":
+            _remove(repo, path, branch, report)
     for line in _git(repo, "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads").stdout.splitlines():
         name, tip = line.split(" ")
-        if name in held or name in branches:
+        if name in held or name in open_rows or not theirs(name, bare=True):
             continue
-        action, why = verdict(repo, tip, name, prs)
-        if action == "flag":
-            report.flagged.append((name, f"branch {name} {why}"))
+        action, why = verdict(repo, tip, name, prs, goals)
+        if action == "keep":
+            report.kept.append(f"branch {name} {why}")
         elif action == "remove":
-            err = _remove(repo, None, name)
-            (report.flagged.append((name, f"branch {name} could not be removed: {err}"[:100])) if err
-             else report.removed.append(f"branch {name}"))
+            _remove(repo, None, name, report)
     return report
 
 
-def run_sweep(repo: Path, here: Path, allow, db: Path) -> Report:
-    """`sweep` held to the board: open units' branches and worktrees are untouchable, and what
-    is flagged is logged once (a line already there is not news). Raises govloop.Unavailable."""
-    on_board = not db.is_file() or govloop.current(db, govlog.SCHEMA_VERSION)  # an older file waits for govlog
-    branches, paths = set(), set()
-    if on_board:
-        with govlog.transaction(db) as conn:
-            rows = conn.execute(govloop.OPEN_UNITS).fetchall()
-        branches = {r["branch"] for r in rows}
-        paths = {govloop.worktree_path(r, repo).resolve() for r in rows}
-    report = sweep(repo, here, branches, paths, allow)
-    if on_board and report.flagged:
-        with govlog.transaction(db) as conn:
-            report.fresh = [why for ref, why in report.flagged
-                            if govlog.log_line(conn, "loom", "finding", "notice", f"{why}: left alone", ref)]
-    else:
-        report.fresh = [why for _, why in report.flagged]
-    return report
+def unit_rows(db: Path) -> list:
+    """Every unit row, read-only (the sweep writes nothing to the log, and makes none). [] when there is no log. Raises
+    sqlite3.Error when it cannot be read: locked, or at another schema than this govlog writes (a hook never migrates)."""
+    if not db.is_file():
+        return []
+    with closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=2)) as conn:
+        conn.row_factory = sqlite3.Row
+        if (version := conn.execute("PRAGMA user_version").fetchone()[0]) != govlog.SCHEMA_VERSION:
+            raise sqlite3.DatabaseError(f"it is schema {version}, this govlog writes {govlog.SCHEMA_VERSION}")
+        return conn.execute("SELECT * FROM units").fetchall()
+
+
+def run_sweep(repo: Path, here: Path, allow, db: Path, goal: str | None = None) -> Report:
+    """`sweep` held to the board: the branches and worktrees of open units are untouchable, and a goal's own are its rows'. A log
+    that cannot be read removes nothing."""
+    try:
+        rows = unit_rows(db)
+    except sqlite3.Error as exc:
+        return Report(note=f"the governor log could not be read ({_said(exc)}), so no worktree or branch was removed")
+    named = lambda wanted: {r["branch"] for r in wanted} | {str(govloop.worktree_path(r, repo).resolve()) for r in wanted}  # noqa: E731
+    owned = named([r for r in rows if govloop.issue_number(r["master_issue"]) == goal]) if goal else set()
+    return sweep(repo, here, named([r for r in rows if r["status"] not in govloop.CLOSED]), allow, goal, owned, {r["branch"] for r in rows})
+
+
+def discard(repo: Path, refused: list) -> str:
+    """The one command that removes exactly what git or the OS refused to: finished work, so never forced."""
+    steps = [f"git -C {shlex.quote(str(repo))} worktree remove {shlex.quote(str(path))}" for path, *_ in refused if path]
+    if branches := [b for _, b, _ in refused if b]:
+        steps.append(f"git -C {shlex.quote(str(repo))} branch -D {' '.join(map(shlex.quote, branches))}")
+    return " && ".join(steps)
 
 
 def main(argv: list) -> int:
@@ -186,20 +237,17 @@ def main(argv: list) -> int:
     parser.add_argument("--repo", type=Path, default=govloop.main_checkout(Path(__file__).resolve().parent),
                         help="the main checkout (default: this script's)")
     sub = parser.add_subparsers(dest="mode", required=True)
-    sweeper = sub.add_parser("sweep", help="remove every landed worktree and branch no open unit holds")
+    sweeper = sub.add_parser("sweep", help="remove every finished worktree and branch no open unit holds")
     sweeper.add_argument("--here", type=Path, default=Path.cwd(), help="the session's own directory: never removed")
     sweeper.add_argument("--db", help="the govlog file (default: $GOVLOG_DB, else the usual one)")
+    sweeper.add_argument("--goal", type=govloop.issue_number, help="a goal's end: judge only goal N's own units, branches and goal branch")
     args = parser.parse_args(argv)
-    allow = kinds.load_manifest(kinds.default_manifest_path()).allow
-    try:
-        report = run_sweep(args.repo, args.here, allow, govlog.db_file(args.db))
-    except govloop.Unavailable as exc:
-        print(f"worktrees: gh could not list PRs, so nothing was removed: {exc}", file=sys.stderr)
-        return 1
-    for line in report.removed:
-        print(f"removed {line}")
-    for _, why in report.flagged:
-        print(f"kept {why}")
+    report = run_sweep(args.repo, args.here, kinds.load_manifest(kinds.default_manifest_path()).allow, govlog.db_file(args.db), args.goal)
+    for line in (*(f"removed {r}" for r in report.removed), *(f"kept {k}" for k in report.kept),
+                 *(f"refused {why}" for *_, why in report.refused), *(f"note: {n}" for n in [report.note] if n)):
+        print(line)
+    if report.refused:
+        print("$ " + discard(args.repo, report.refused))
     return 0
 
 

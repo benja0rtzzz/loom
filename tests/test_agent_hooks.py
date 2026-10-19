@@ -30,7 +30,6 @@ _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT / "scripts"))
 import agent_hooks  # noqa: E402
 import kinds  # noqa: E402
-import mainaudit  # noqa: E402
 
 pytestmark = pytest.mark.tooling
 
@@ -453,9 +452,11 @@ _NASTY = ["plain", "two\nlines", "esc \x1b[31mred\x1b[0m", "bidi ‮evil", "sep 
 
 
 @pytest.mark.parametrize("raw", _NASTY)
-def test_the_strip_is_the_audits(raw):
-    """The rule that cleans a commit subject for a finding cleans a log line for the context."""
-    assert agent_hooks._line(raw) == mainaudit.quoted(raw)
+def test_the_strip_leaves_one_clean_line(raw):
+    """A log line reaches the context as one line: no control, format or separator character survives to hide text."""
+    said = agent_hooks._line(raw)
+    assert said == " ".join(said.split()) and not [c for c in said if unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp", "Co", "Cn", "Cs")]
+    assert said.startswith(raw.split()[0][:3])
 
 
 def test_log_text_reaches_one_clean_line(logged):

@@ -60,6 +60,17 @@ def _gh_issue(goal: str, main: Path) -> dict:
         raise Refused(f"gh could not read issue #{goal}, so the claim stays unverified: {exc}")
 
 
+def gh_list(args: list, cwd: Path) -> list:
+    """`gh <args>` as a list of JSON objects. govloop.Unavailable when gh failed, or its answer is malformed or no such list."""
+    try:
+        found = govloop.gh_json(args, cwd)
+    except ValueError as exc:
+        raise govloop.Unavailable(f"gh gave malformed JSON ({exc})")
+    if not isinstance(found, list) or not all(isinstance(item, dict) for item in found):
+        raise govloop.Unavailable("gh gave an answer that is no list of objects")
+    return found
+
+
 def _resume_prompt(main: Path) -> str:
     """The hash of the tracked resume prompt. A session never writes it: an edit that is not
     committed refuses here, and a committed one changes the hash the pause recorded."""
@@ -205,6 +216,47 @@ def carried_section(rows: list) -> str:
     return "\n".join(out + [entry_line(r) for r in rows if not r["still_open"]]) + "\n"
 
 
+CLEANUP_SECONDS = 300  # the sweep's fetch (30 s), gh (60 s) and removals: a run past this is a hang
+
+
+def goal_end_cleanup(args: argparse.Namespace, kit, goal: str) -> list:
+    """`run stop --reason done`: remove goal N's own finished worktrees and branches (`worktrees.py sweep --goal N`, Python 3.11+, so a
+    process as the fit check is). Its lines: `removed ...`, `kept ...` (dirty or unpublished work), `refused ...`, `note: ...` and
+    `$ <the one command that removes what git or the OS refused>`. Never raises: a sweep that cannot run is a note (the next session
+    start sweeps what is finished again)."""
+    argv = [*_python311(), str(Path(__file__).with_name("worktrees.py")), "--repo", str(repo(args)), "sweep", "--goal", goal,
+            "--db", str(kit.db_path(args))]
+    try:
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=CLEANUP_SECONDS)
+        lines = done.stdout.splitlines() if done.returncode == 0 else \
+            [f"note: the worktree cleanup failed ({done.returncode}: {' '.join(done.stderr.split())[-100:]})"]
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        lines = [f"note: the worktree cleanup did not finish ({type(exc).__name__})"]
+    for line in lines:
+        print(f"govlog: cleanup: {line}")
+    return lines
+
+
+def cleanup_section(lines: list, gone: int, closed: int, sessions: list) -> str:
+    """The saved report's last section (goal-loop.md, Goal end): what the cleanup removed and kept, the entries pruned, and the one step
+    that waits on the maintainer: a command for the finished work git or the sandbox refused to remove (never forced, so no dirty work
+    is in it), a line on the dirty or unpublished work kept, and one naming the goal's sessions, which the session that started each deletes."""
+    said = lambda *prefixes: [line.split(" ", 1)[1] for line in lines if line.startswith(prefixes)]  # noqa: E731
+    removed, kept, refused = said("removed "), said("kept "), said("refused ")
+    command = next((line[2:] for line in lines if line.startswith("$ ")), "")
+    sessions = [session for session in sessions if session]  # a run row may hold none: then no line names one
+    step = [*([f"run this once for the finished work git or the sandbox refused to remove (nothing is forced):\n\n```\n{command}\n```"]
+              if command else []),
+            *(["decide on the dirty or unpublished work kept above; the cleanup never deletes it."] if kept else []),
+            *([f"delete this goal's session {', '.join(sessions)}: the session that started it deletes it, through the app's approval card."]
+              if sessions else [])]
+    return "\n".join(["## Cleanup", f"- Removed ({len(removed)}): " + ("; ".join(removed) or "none"),
+                      f"- Kept, not deleted ({len(kept + refused)}): " + ("; ".join(kept + refused) or "none"),
+                      *(f"- {line}" for line in lines if line.startswith("note: ")),
+                      f"- Log: pruned {gone} entries (closed or struck) and {closed} closed units.",
+                      "- Waits on you: " + ("one step:\n\n" + "\n\n".join(step) if step else "nothing.")]) + "\n"
+
+
 def report_paths(folder: Path, goal: str, cutoff: str) -> tuple:
     """Where a goal's report goes: `goal-N.md`, never over an earlier report of the same goal, finished or still a
     `.part` that a failed rename left (a goal reopened and ended again would otherwise replace what the first prune
@@ -215,7 +267,7 @@ def report_paths(folder: Path, goal: str, cutoff: str) -> tuple:
     return path.with_name(path.name + PART), path
 
 
-def goal_end_prune(args: argparse.Namespace, kit, goal: str, cutoff: str) -> None:
+def goal_end_prune(args: argparse.Namespace, kit, goal: str, cutoff: str, cleanup: list) -> None:
     """`run stop --reason done`'s last step (goal-loop.md, Goal end): write the goal's report with every row the prune
     deletes listed in it, delete those rows in the transaction that listed them, and only once that has committed give
     the report its name (a report under its name says what was deleted, so a prune that rolled back leaves it as
@@ -233,8 +285,9 @@ def goal_end_prune(args: argparse.Namespace, kit, goal: str, cutoff: str) -> Non
             kept = govloop.carried(conn, args.project)
             folder.mkdir(parents=True, exist_ok=True)
             part, saved = report_paths(folder, goal, cutoff)
-            part.write_text(shown.getvalue() + "\n" + carried_section(kept) + "\n" + deleted_section(entries, units),
-                            encoding="utf-8")
+            sessions = [r[0] for r in conn.execute("SELECT session FROM runs WHERE goal = ?", (goal,))]
+            part.write_text(shown.getvalue() + "\n" + carried_section(kept) + "\n" + deleted_section(entries, units) + "\n"
+                            + cleanup_section(cleanup, len(entries), len(units), sessions), encoding="utf-8")
             gone, closed = govloop.prune_read(conn, entries, units)
             counts = f"carried {len(kept)} {carried_counts(kept)}"
             kit.log_line(conn, args.project, "outcome", "notice",  # the counts first: a long line is cut from its end
@@ -270,14 +323,16 @@ def run_stop(args: argparse.Namespace, kit) -> int:
         if not kit.log_line(conn, args.project, kind, severity, line, f"#{goal}"):
             raise Refused(f"the board already holds this stop's line, so nothing was logged: {line}")
     print(f"govlog: run for goal {goal} ended ({args.reason}): {line}")
-    if args.reason == "done":  # the goal-end steps (module-routine.md): the harm fit, the tooling group, the log's prune
+    if args.reason == "done":  # the goal-end steps (module-routine.md): the held PRs' citations, the harm fit, the tooling group, the cleanup, the log's prune
+        for line in kit.close_merged(args, kit, goal):
+            print(f"govlog: {line}")
         finding = govloop.fit_finding(*fit_check(repo(args)))
         if finding:
             with kit.transaction(kit.db_path(args)) as conn:
                 kit.log_line(conn, args.project, "finding", "notice", finding, f"#{goal}")
         print(f"govlog: {finding or 'harm fit holds against its counts and the retained rows'}")
         goal_end_tooling(args, kit, goal)
-        goal_end_prune(args, kit, goal, govloop.stamp(stopped))
+        goal_end_prune(args, kit, goal, govloop.stamp(stopped), goal_end_cleanup(args, kit, goal))
     return 0
 
 

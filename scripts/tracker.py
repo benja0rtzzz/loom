@@ -17,30 +17,24 @@ import os
 import re
 import subprocess
 import sys
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import NamedTuple, TextIO
 
-# `create`, `lint`, `edit` and `close` take the type they handle right after the verb (a goal unless `milestone` is
-# said), and each type keeps its own checks (docs/protocols/module-routine.md, Goals and units).
+# `create`, `lint`, `edit` and `close` take the type they handle right after the verb (a goal unless `milestone` is said).
 #
 # goal: the one kind of issue. A finding or follow-up is a checklist line on it, never an issue.
-#   - it states Why; Rules that must hold; Checklist, each line with its proof (the test that fails without it);
-#     Tricky cases to test; Never; Done.
-#   - a title is MAX_TITLE characters or fewer; a body is MAX_WORDS words or fewer.
+#   - its sections are SECTIONS (a checklist line states its proof). `## Schema`, optional, names a schema change's entries: a body
+#     that states one is filed with GATES_LABEL, or edited to gain one only on a goal that has it; an edit refuses a label flag naming it.
 #   - a body takes at most MAX_EDITS edits. An edit that changes only task-list boxes (`[ ]` <-> `[x]`) is exempt, and
 #     is verified by comparing the old body with the new one, never taken on the caller's word. Rulings live in
 #     bodies, batched per edit (the goal issue's ## Decided); a 4th edit is the maintainer's call.
 #   - it is filed under a theme (`--milestone <theme>`) or, on purpose, outside any (`--no-milestone`): exactly one.
 #   - at most MAX_OPEN_GOALS issues are open at once, repo-wide, so that the goals open together work in separate
 #     areas. There are no comments: text goes in the issue body, or the PR body through the PR doors.
-#   - edit counts are GitHub's own `userContentEdits`, read with one GraphQL call. It lists the original revision as
-#     a node once a body has been edited at all (one edit reads 2), and that creation snapshot is no edit.
-# milestone: a theme, holding as many goals as it needs. Its text is the theme, what done means, `**Open:**` (the
-#   goals open now), `**Next:**` (the goals after, in order) and optionally `**Not yet in a goal:**`. A checklist and an
-#   estimate live in a goal issue, and a goal is named by its title, never by a number. At most MAX_OPEN_MILESTONES are
+# milestone: a theme, holding as many goals as it needs, its text as MILESTONE_MARKERS says. At most MAX_OPEN_MILESTONES are
 #   open at once. GitHub keeps no edit history for a milestone: no edit cap.
-# Both open caps are read from GitHub when the thing is created, never kept here. Raise a cap deliberately.
 MAX_TITLE = 60
 MAX_WORDS = 400
 MAX_EDITS = 3
@@ -49,6 +43,8 @@ MAX_MILESTONE_WORDS = 500
 MAX_OPEN_MILESTONES = 2
 MAX_OPEN_GOALS = 4
 WHY_MIN = 200
+GATES_LABEL = "gates"  # the name pr_open.py reads on a goal
+GH_TIMEOUT = 60  # seconds a gh call may take: a hung one is killed, never waited for
 
 # A word is a run of ASCII non-whitespace, counted alike by this door, the commit hook and the PR doors
 # (docs/protocols/module-routine.md, Issues and bodies); `str.split` would split on a no-break space too.
@@ -110,7 +106,14 @@ _PROOF = re.compile(r"(?:^|[^a-z0-9_])proof(?:[^a-z0-9_]|$)")
 _DENIED_PROOF = re.compile(r"(?:^|[^a-z0-9_])(?:no|without|not|missing|lacks|lacking) +(?:[a-z]+ +)?proof(?:[^a-z0-9_]|$)")
 _NO_PROOF = re.compile(r"proof *: *(?:none|tbd|todo|n/a|pending|missing)(?:[^a-z0-9_]|$)")
 _ISSUE_REF = re.compile(r"#[0-9]+")
+_LABEL = re.compile(r"--label(?:=(.*))?|-l(?:=?(.+))?", re.S)  # gh's own spellings: `--label V`, `--label=V`, `-l V`, `-lV`, `-l=V`
+_LABEL_EDIT = re.compile(r"--(?:add|remove)-label(?:=(.*))?", re.S)  # `gh issue edit`'s: `--add-label V`, `--remove-label=V`
 _LOWER = {ord(c): ord(c) + 32 for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"}  # ASCII only: a Kelvin sign is no `k`
+
+
+def _fold(text: str) -> str:
+    """A name read as gh may match it, and wider: NFKC and case-folded, so `gate` plus U+017F or a fullwidth `gates` is `gates`."""
+    return unicodedata.normalize("NFKC", text).casefold()
 
 
 def lines_of(text: str) -> list[str]:
@@ -211,8 +214,10 @@ def check_sections(text: str) -> None:
     if missing:
         raise Refusal(f"""body is missing required section(s):{missing}
   the contract is: ## Why / ## Rules that must hold / ## Checklist / ## Tricky cases to test /
-  ## Never / ## Done (## Decided and ## Open optional). A heading is a line of exactly two #
+  ## Never / ## Done (## Decided, ## Open and ## Schema optional). A heading is a line of exactly two #
   outside a code fence, named whole.""")
+    if any("schema" in _fold(name) and name != "schema" for name in have):
+        raise Refusal("a spec names its schema entries under '## Schema': a heading that names the schema otherwise hides them from the gates check.")
 
 
 def check_sections_state(text: str) -> None:
@@ -310,6 +315,11 @@ def warn_thin_why(text: str) -> list[str]:
     return [f"""tracker: WARNING — ## Why is {length} chars (history bar is ~{WHY_MIN}).
   A thin Why reads as a work order, not history — say what happened
   and what breaks without this. Proceeding; this is a smell, not a gate."""]
+
+
+def schema_entries(text: str) -> list[str]:
+    """The lines under `## Schema` that state something (a fence is no heading; a heading with nothing under it names none)."""
+    return [line.strip() for line in section(text, ("schema",), True) if not _FENCE.match(line) and states(line)]
 
 
 def lint_goal(text: str) -> list[str]:
@@ -545,9 +555,12 @@ class Door:
 
     def gh(self, *args: str) -> Result:
         """gh's status, its answer and its stderr, kept apart (a notice gh prints beside the answer, such as an
-        upgrade hint, is no part of it)."""
+        upgrade hint, is no part of it). A call that outlasts GH_TIMEOUT is killed and fails with status 124."""
         try:
-            done = subprocess.run([self.binary, *args], capture_output=True, env=self.env, stdin=subprocess.DEVNULL)
+            done = subprocess.run([self.binary, *args], capture_output=True, env=self.env, stdin=subprocess.DEVNULL, timeout=GH_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            write = args[:2] in (("issue", "create"), ("issue", "edit"), ("issue", "close")) or "--method" in args
+            return Result(124, "", f"tracker: {self.binary} timed out after {GH_TIMEOUT:g}s{' (a write may have landed: read before retrying)' * write}\n")
         except OSError as failure:
             reason = "command not found" if isinstance(failure, FileNotFoundError) else failure.strerror
             return Result(127, "", f"tracker: {self.binary}: {reason}\n")
@@ -569,6 +582,14 @@ class Door:
         if done.rc != 0:
             raise Refusal(f"could not read {what}: {done.err.rstrip(chr(10))}")
         return done.out.rstrip("\n")
+
+    def labels(self, number: str) -> list[str]:
+        """An issue's label names in lowercase, read now: an answer that lists none is a refusal, never an assumed label."""
+        text = self.read(f"#{number}'s labels", "issue", "view", number, "--json", "labels")
+        try:
+            return [str(item["name"]).translate(_LOWER) for item in json.loads(text)["labels"]]
+        except (ValueError, KeyError, TypeError):
+            raise Refusal(f"could not read #{number}'s labels (got '{text[:80]}').") from None
 
     def repo(self) -> str:
         """The current repo as owner/name. gh's stderr is passed on as it came."""
@@ -662,9 +683,12 @@ def _create_goal(door: Door, args: list[str]) -> int:
     body = milestone = title = ""
     no_milestone = False
     forward: list[str] = []
+    labels: list[str] = []
     for i, arg in enumerate(args):
         following = args[i + 1] if i + 1 < len(args) else ""
-        if arg == "--body-file":
+        if (found := _LABEL.fullmatch(arg)) and args[max(i - 1, 0)] not in ("--title", "--body-file", "--milestone"):  # their values are no flags
+            labels += _fold(next(v for v in (*found.groups(), following) if v is not None)).split(",")
+        elif arg == "--body-file":
             body = following
         elif arg == "--title":
             title = following
@@ -694,8 +718,10 @@ def _create_goal(door: Door, args: list[str]) -> int:
   or --no-milestone files it outside any, on purpose.
   A finding or follow-up is a checklist line on the goal issue (scripts/tracker.sh edit
   <goal> --body-file <f>), not an issue (docs/protocols/module-routine.md, Goals and units).""")
-    for warning in lint_goal(read_file(body)):
+    for warning in lint_goal(text := read_file(body)):
         door.warn(warning)
+    if schema_entries(text) and GATES_LABEL not in labels:
+        raise Refusal(f"the spec names schema entries (## Schema), so file the goal with --label {GATES_LABEL} (module-routine.md, Goals and units).")
     refuse_at_cap("issue", MAX_OPEN_GOALS, door.read("the open issues", "issue", "list", "--state", "open", "--limit", "100",
                                                      "--json", "number,title"), issue_line,
                   "goals open together work in separate areas, repo-wide; close one (scripts/tracker.sh close <number>) before filing another.")
@@ -785,6 +811,9 @@ def _edit(door: Door, args: list[str]) -> int:
             raise Refusal(_SPELLING)
         elif arg == "-m" or arg.startswith("--milestone="):
             raise Refusal(_MILESTONE_SPELLING)
+        elif (found := _LABEL_EDIT.fullmatch(arg)) and GATES_LABEL in re.split(  # a quoted or spaced name is read as gh's CSV reads it, and more
+                r'[\s,"]+', _fold(following if found[1] is None else found[1])):
+            raise Refusal(f"the '{GATES_LABEL}' label is the maintainer's to add or remove, on GitHub: an edit may not name it.")
     if not body:
         raise Refusal("--body-file is required.")
     new = read_file(body)
@@ -798,6 +827,8 @@ def _edit(door: Door, args: list[str]) -> int:
         for warning in lint_goal(new):
             door.warn(warning)
         check_body_edit(number, counted_body_edits(thread))
+        if set(schema_entries(new)) - set(schema_entries(thread.body)) and GATES_LABEL not in door.labels(number):
+            raise Refusal(f"#{number} lacks '{GATES_LABEL}': an edit cannot add schema entries until the maintainer adds it (an agent cannot after filing).")
     return door.relay("issue", "edit", number, *rest)
 
 
@@ -892,6 +923,8 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None
             raise Usage()
         if args[0] in ("edits", "move", "stale") and args[1:2] in (["goal"], ["milestone"]):
             raise Usage(args[0], f"{args[0]} takes no type")
+        if args[0] in ("create", "edit") and "--" in args:
+            raise Refusal("`--` is not taken: gh reads no flag after it, so a label there would be none.")
         return VERBS[args[0]](door, args[1:])
     except Refusal as stop:
         door.warn(f"tracker: {stop}")

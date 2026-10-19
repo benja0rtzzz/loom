@@ -8,8 +8,7 @@ decision does.
                 ignored paths outside `[tree] allow`. `stop_hook_active` lets the turn
                 end, so it blocks once per stop and never loops.
   goal-stop     Stop: keep a governor run going (govlog.py run, docs/protocols/goal-loop.md).
-  sweep         SessionStart and Stop: remove landed worktrees and branches (worktrees.py), and
-                audit the commits new on main (mainaudit.py).
+  sweep         SessionStart and Stop: remove finished worktrees and branches (worktrees.py).
   memory-write  PreToolUse on Write|Edit: refuse a write under ~/.claude/projects/*/memory/
                 that leaves the index or a memory file over `[memory]`.
   memory-stale  SessionStart: flag, never delete, a memory naming what the checkout lacks.
@@ -32,7 +31,6 @@ import govlog  # noqa: E402
 import govloop  # noqa: E402
 import govrecord  # noqa: E402
 import kinds  # noqa: E402
-import mainaudit  # noqa: E402
 import worktrees  # noqa: E402
 
 _SHOWN = 20  # entries a message lists before it counts the rest
@@ -100,42 +98,13 @@ def goal_stop(event: dict, manifest: kinds.Manifest) -> dict | None:
     return {"decision": "block", "reason": why} if why else None
 
 
-_SWEEP_EVERY = 600  # seconds between sweeps at Stop (the sweep is a gh call); SessionStart always sweeps
-
-
-def _audit_main(main: Path, db: Path) -> tuple:
-    """The commits new on main that no door accounts for (mainaudit.py), logged once on the board; the lines
-    to tell the agent are those not already there. The findings and citations the new commits' PRs make (`govlog <id>`
-    closes a finding or blocker, naming the PR: a landing's own close is a no-op here, a hold the maintainer merged is
-    closed by this, goal-loop.md) are written together. A hook never migrates: a log at another schema than this govlog
-    writes takes neither, so the marker stays, the audit repeats, and the line says the log is behind. Returns (lines to
-    tell, whether they are on the board). Raises govloop.Unavailable, leaving the marker."""
-    marker = db.with_name("last-main-sweep")
-    cites: list = []
-    tip, findings = mainaudit.audit(main, marker, cites)
-    # (PR number, entry ids) of each new commit's PR citing `govlog <id>`; no log, nothing to close: a hook does not create one
-    cited = [(n, ids) for n, body in cites if (ids := govrecord.cited_ids(body))] if db.is_file() else []
-    behind = bool(findings or cited) and db.is_file() and not govloop.current(db, govlog.SCHEMA_VERSION)
-    if (findings or cited) and not behind:
-        with govlog.transaction(db) as conn:
-            findings = [f for f in findings if govlog.log_line(conn, "loom", "finding", f[0], f[1], f[2])]
-            for number, ids in cited:
-                govrecord.close_cited(conn, "loom", f"#{number}", ids, govlog._now())
-    if tip and not behind:
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(tip + "\n", encoding="utf-8")
-    told = [f"{severity}: {text}" for severity, text, _ in findings]
-    if behind:
-        told.append("notice: the governor log is not at the schema this govlog writes, so none of this is logged or closed and "
-                    "the audit repeats at each session until any govlog.py command moves the log forward")
-    return told, not behind
+_SWEEP_EVERY = 600  # seconds between sweeps at Stop (the sweep is a fetch and a gh call); SessionStart always sweeps
 
 
 def sweep(event: dict, manifest: kinds.Manifest) -> dict | None:
-    """Remove the worktrees and branches of merged or closed PRs that no open unit holds, and
-    flag what it must keep (worktrees.py); then check that every commit new on main came through a
-    door (mainaudit.py); the agent hears of both at session start. It runs as the maintainer's
-    configured command, so nothing dirty, unpushed or unmatched is ever deleted."""
+    """Remove the worktrees and branches no open unit holds and git proves origin keeps (worktrees.py); the agent hears at session
+    start of what went, what was kept (dirty, unpublished or unmatched work: told, never deleted, logged or flagged to the maintainer)
+    and of an origin, gh or log that gave no answer. It runs as the maintainer's configured command."""
     opening = event.get("hook_event_name") == "SessionStart"
     db, project = govlog.db_file(), _project(event)
     stamp = db.with_name("last-sweep")
@@ -143,24 +112,14 @@ def sweep(event: dict, manifest: kinds.Manifest) -> dict | None:
         return None
     stamp.parent.mkdir(parents=True, exist_ok=True)
     stamp.touch()
-    main = _main_checkout(project)
-    try:
-        report = worktrees.run_sweep(main, project, manifest.allow, db)
-    except govloop.Unavailable:  # gh is down: nothing was removed or marked, and the next sweep retries
+    report = worktrees.run_sweep(_main_checkout(project), project, manifest.allow, db)
+    said = [govrecord.printable(line) for line in (  # worktree names and git's own words reach the context: no hidden text
+        *([report.note] if report.note else []), *(f"removed {r}" for r in report.removed), *(f"kept: {k}" for k in report.kept),
+        *(f"kept: {why}" for *_, why in report.refused))]
+    if not opening or not said:
         return None
-    try:
-        audited, logged = _audit_main(main, db)
-    except govloop.Unavailable:  # the audit waits for gh, but what the sweep already did is still told
-        audited, logged = [], True
-    if not opening or not (report.removed or report.fresh or audited):
-        return None
-    said = [*(f"removed {r}" for r in report.removed), *(f"kept, flagged on the board: {w}" for w in report.fresh)]
-    context = ("Worktree lifecycle (merged or closed PRs, clean, tip equal to the PR's head; nothing else is deleted):\n"
-               + _listing(said)) if said else ""
-    if audited:
-        context += ("\n" if context else "") + ("Main audit (a commit new on origin/main that no landing or held PR "
-                                                 f"accounts for{'; logged on the board' if logged else ''}):\n"
-                                                 + _listing(audited))
+    context = ("Worktree cleanup (what no open unit holds and git proves kept on origin; nothing dirty or unpublished is deleted, "
+               "and none of this is logged):\n" + _listing(said))
     return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}}
 
 
