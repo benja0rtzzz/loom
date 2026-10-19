@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -21,8 +22,8 @@ from pathlib import Path
 
 import pytest
 
-from .doors import (AUTHORITY_NONE, BODY, BODY_SIGNALS, CHECKLIST, GOAL, OUTCOME, PRODUCT_MARK, PR_URL, REAL, Lane, Land, clean_env,
-                    git as _git, land_template_for, lane_template_for, worktrees as _worktrees)
+from .doors import (BODY, BODY_SIGNALS, CHECKLIST, DECIDED, GOAL, OUTCOME, PRODUCT_MARK, PR_URL, REAL, Lane, Land, clean_env,
+                    git as _git, issue_body, land_template_for, lane_template_for, outcome_text, worktrees as _worktrees)
 
 pytestmark = pytest.mark.tooling
 
@@ -139,7 +140,8 @@ def test_the_gh_stub_fails_on_a_bad_view(lane):
 
 
 def test_open_makes_the_goal_pr(lane):
-    """The wrapper reads the real danger.py through uv: the goal's body carries its authority and harm lines."""
+    """The wrapper writes the goal's body: three parts, the Decided lines of the issue as typed, and nothing per unit."""
+    lane.stub.set_issue(body=issue_body(decided=DECIDED))
     lane.stage("src/a.py")
     assert lane.publish("--covers", "the first", "--covers", "the second", "--covers", "the third").returncode == 0
     result = lane.run("38", "--open", env=REAL)
@@ -148,22 +150,20 @@ def test_open_makes_the_goal_pr(lane):
     (create,) = [c for c in lane.stub.calls() if c[:2] == ["pr", "create"]]
     opts = dict(zip(create[2::2], create[3::2]))
     assert (opts["--base"], opts["--head"]) == ("main", GOAL)
-    assert opts["--body"].startswith("Refs #38\n\n## Covers\n- the first checklist line\n- the second checklist line\n- the third checklist line\n\n## Change\n")
-    danger_lines = opts["--body"].split("## Danger\n")[1].split("\n\n")[0].splitlines()
-    assert danger_lines == [
-        AUTHORITY_NONE,
-        "Harm estimate: 26.9% against a line of 99.0% (contracts_or_config=0 churn=0 feature=1 "
-        "mutation_unproven=0; scripts/danger-fit.json)",
-        "Governor: pending",
-    ]
+    assert opts["--body"] == (
+        "Refs #38\n\n## What Loom now does\n- the first checklist line\n- the second checklist line\n- the third checklist line\n\n"
+        "## Decided\n" + "\n".join(DECIDED) + "\n\n## Decision\nLanding: pending (pr-land.sh writes it)\n\n"
+        "## Verified\npending (pr-land.sh runs the suite on main plus the goal branch)")
 
 
-def test_no_estimate_and_no_size_flag(lane):
-    """A guessed number is no input and a size is no gate: the flag is gone, so the door prints its usage."""
+@pytest.mark.parametrize("flag", [["--danger", "3"], ["--ruling", "a ruling"]], ids=["danger", "ruling"])
+def test_no_estimate_and_no_size_flag(lane, flag):
+    """A guessed number is no input, a size is no gate, a ruling is no part of a unit: the flags are gone, so the door prints its
+    usage (which names none of them)."""
     lane.stage()
     before = lane.head()
-    result = lane.publish("--danger", "3")
-    assert result.returncode == 2 and "usage:" in result.stderr
+    result = lane.publish(*flag)
+    assert result.returncode == 2 and "usage:" in result.stderr and "--ruling" not in result.stderr
     assert lane.head() == before and lane.remote() is None and not [v for v in lane.stub.verbs() if v[0] == "pr"]
 
 
@@ -194,7 +194,7 @@ def land(tmp_path, land_template):
 
 
 def _writes(land):
-    """Everything the door sent that changes something: the body, the merge, the delete."""
+    """Everything the door sent that changes something: the merge, the body, any call of the API (a branch delete)."""
     return [c for c in land.stub.calls()
             if c[:2] in (["pr", "comment"], ["pr", "edit"], ["pr", "merge"]) or (c[0] == "api" and c[1] != "graphql")]
 
@@ -216,8 +216,6 @@ def _lines(body: str, section: str) -> list:
 
 
 
-
-_DELETE_REMOTE = ["api", "-X", "DELETE", "repos/{owner}/{repo}/git/refs/heads/harness/7-thing"]
 
 # The refusals that leave a worktree and a temp dir to clean, on a real git, and the one that asks kinds.py through uv: each
 # ends with no write, no worktree and an empty TMPDIR. (The rest of the refusals are tests/test_pr_land.py's.)
@@ -280,18 +278,35 @@ def test_stray_list_leaves_uv_warnings_out(land, tmp_path):
 
 
 
-def test_pr_land_merge_deletes_remote(land):
-    # The local branch lives in a lane worktree, so `--delete-branch` errored on every landing; the merge must leave it and delete the remote.
+def test_squash_merge_deletes_no_branch(land):
+    """As a process: the reads, then the squash merge (the PR's title, the body as the landing leaves it, pinned to the head), then
+    that body written to the PR; no branch is deleted, local or remote, and no comment is made."""
     result = land.run("7")
     assert result.returncode == 0, result.stderr
     assert result.stderr == ""
-    writes = _writes(land)
-    assert [w[:3] for w in writes[:1]] == [["pr", "edit", "7"]]
-    assert writes[1:] == [["pr", "merge", "7", "--rebase", "--match-head-commit", land.sha], _DELETE_REMOTE]
+    body = _body_after(land)
+    assert [w[:2] for w in _writes(land)] == [["pr", "merge"], ["pr", "edit"]]
+    assert _writes(land)[0] == ["pr", "merge", "7", "--squash", "--subject", "goal(#214): the thing", "--body", body, "--match-head-commit", land.sha]
+    assert _lines(body, "Verified")[0].endswith(f". {OUTCOME} tooling=- product=1.5") and "Landing: pending" not in body
+    assert "--rebase" not in "".join(map(str, land.stub.calls())) and not [c for c in land.stub.calls() if c[0] == "api" and c[1] != "graphql"]
     assert ("pr", "comment") not in land.stub.verbs(), "the outcome is in the body, not a comment"
     assert len(land.suite_runs()) == 1, "the suite ran through the caller's uv, which `uv run` overwrites in the wrapper's own"
-    ordered = [v for v in land.stub.verbs() if v in (("pr", "diff"), ("pr", "view"), ("pr", "edit"), ("pr", "merge"), ("api", "-X"))]
-    assert ordered == [("pr", "diff"), ("pr", "view"), ("pr", "edit"), ("pr", "merge"), ("api", "-X")], "the reads, then the three writes, in order"
+    ordered = [v for v in land.stub.verbs() if v in (("pr", "diff"), ("pr", "view"), ("pr", "edit"), ("pr", "merge"))]
+    assert ordered == [("pr", "diff"), ("pr", "view"), ("pr", "merge"), ("pr", "edit")], "the reads, then the two writes, in order"
+
+
+def test_a_hold_prints_the_squash_command(land):
+    """As a process: a hold merges nothing, writes the description beside the governor log and prints the maintainer's command,
+    which a shell reads back as the squash of this PR under its title, from that file, pinned to the head."""
+    land.stub.outcome.write_text(outcome_text(holds=[("b", "raises the tooling budget from 170 s to 200 s")]))
+    result = land.run("7")
+    assert result.returncode == 0, result.stderr
+    assert ("pr", "merge") not in land.stub.verbs()
+    described = land.stub.govlog.parent / "landing-o-r-7.md"
+    assert described.read_text() == _body_after(land)
+    (command,) = [line.strip() for line in result.stdout.splitlines() if line.strip().startswith("gh pr merge")]
+    assert shlex.split(command) == ["gh", "pr", "merge", "7", "-R", "o/r", "--squash", "--subject", "goal(#214): the thing",
+                                    "--body-file", str(described), "--match-head-commit", land.sha]
 
 
 def test_pr_land_no_checks_after_suite(land):
@@ -307,9 +322,17 @@ def test_pr_land_no_checks_after_suite(land):
     assert run["parent"] == _git(["rev-parse", "main"], land.work)
     assert Path(run["cwd"]).resolve().parent.parent == land.tmpdir.resolve()
     assert run["venv"] is None, "the caller's venv must not leak into the head's run"
-    assert ["pr", "merge", "7", "--rebase", "--match-head-commit", land.sha] in land.stub.calls()
+    assert [c for c in land.stub.calls() if c[:2] == ["pr", "merge"]][0][-2:] == ["--match-head-commit", land.sha]
     assert _worktrees(land) == [f"worktree {land.work}"]
     assert list(land.tmpdir.iterdir()) == []
+
+
+def test_a_process_suite_gets_no_door_uv(land):
+    """As a process: the wrapper passes the suite's runner to the door as DOOR_UV, and the suite the door starts runs without it."""
+    result = land.run("7")
+    assert result.returncode == 0, result.stderr
+    (run,) = land.suite_runs()
+    assert run["door_uv"] is None
 
 
 
@@ -329,9 +352,9 @@ def test_pr_land_holds_an_oauth_scope(land):
     result = land.run("7", env=REAL)
     assert result.returncode == 0, result.stderr
     assert "held for the maintainer" in result.stdout
-    *questions, listed = _lines(_body_after(land), "Decision")
+    questions = _lines(_body_after(land), "Decision")
     assert questions and all(q.startswith("Hold e: it ") and q.endswith("auth.py.") for q in questions), questions
-    assert listed.startswith("Review triggers: ") and "outside host" in listed
+    assert "  triggers: " in result.stdout and "outside host" in result.stdout, "the trigger is the governor's to read"
     assert ("pr", "merge") not in land.stub.verbs()
 
 
@@ -341,7 +364,7 @@ def test_a_landing_records_its_cpu(land):
     land.diff_names("src/loom/core/loop.py", "tests/conftest.py")  # a path every tooling test leans on: the whole group runs
     result = land.run("7", env={"STUB_CPU": "41.26", "STUB_CPU_TOOLING": "12.3"})
     assert result.returncode == 0, result.stderr
-    assert _lines(_body_after(land), "Verified")[3] == OUTCOME + " tooling=12.3 product=41.3"
+    assert _lines(_body_after(land), "Verified")[0].endswith(f". {OUTCOME} tooling=12.3 product=41.3")
     (entry,) = [json.loads(line) for line in (land.stub.govlog.parent / "landing-cpu.jsonl").read_text().splitlines()]
     assert (entry["product"], entry["tooling"], entry["pr"], entry["head"]) == (41.26, 12.3, 7, land.sha)
 

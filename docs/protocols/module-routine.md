@@ -3,9 +3,9 @@
 The maintainer approves a goal's spec, ratifies ADRs, watches its demo and reads one plain
 report; tests and mechanical gates sit between, and the maintainer judges direction, never
 code (ADR 0015). Workers code in unit worktrees and stage; only the governor writes GitHub. A
-goal has one branch and one PR: each unit is **one commit** on the goal branch covering
+goal has one branch and one PR: each unit is **one commit** on it covering
 checklist lines of its goal issue, and the PR, opened when every line is ticked, is
-rebase-merged at demo acceptance. Binding with this file: CLAUDE.md and `judge-protocol.md`.
+squash-merged at demo acceptance into one commit. Binding with this file: CLAUDE.md and `judge-protocol.md`.
 
 ## Roles
 
@@ -73,20 +73,19 @@ maintainer turns on in their own settings; no agent changes its own permissions.
 - **No comments**, on an issue or a PR: the doors and the guard refuse one. Evidence goes
   in a PR body or `scripts/govlog.py`.
 - **Word caps** live in the scripts: `MAX_MILESTONE_WORDS` (a milestone's description,
-  `tracker.py`); `MAX_WRITTEN_WORDS`, `MAX_RULINGS`, `MAX_RULING` (a PR's Covers, Change and
-  rulings, `pr_open.py`); `_MAX_BODY_WORDS` (a commit body, `commit-msg`). The decision file
+  `tracker.py`); `MAX_WRITTEN_WORDS` (a unit's written parts, `pr_open.py`);
+  `_MAX_BODY_WORDS` (a commit body, `commit-msg`). The decision file
   `pr-land.sh` takes with `--record` has its own cap, `MAX_DECISION_WORDS` (300 words), outside
   the written parts. A word is a run of ASCII non-whitespace, counted alike by hook and
   doors; markdown tokens count.
-- **Rulings live in bodies.** A goal-level ruling goes into the goal issue's
-  `## Decided`, a unit-level one into the goal PR body's `## Decision` (`pr-open.sh
-  --ruling` on its unit, one line, verbatim). One edit carries every pending ruling: a ruling
+- **Rulings live in issue and log.** A goal-level ruling goes into the goal issue's
+  `## Decided`, a governor's own into `scripts/govlog.py`. One edit carries every pending ruling: one
   given by message waits for the next edit, and the judge is spawned after it. A 4th
   body edit is the maintainer's call: raise the cap or split the goal.
-- **The goal PR's body is generated** when it opens (`pr-open.sh <N> --open`; `scripts/pr_open.py`
-  holds its parts, and `pr-land.sh` adds the gate, the outcome and the landing sentence). After it
-  opens no new unit is published, and an `--amend` regenerates Change and Verified. At most 3
-  edits; `pr-land.sh` keeps the last.
+- **The goal PR's body is generated** when it opens (`pr-open.sh <N> --open`, `scripts/pr_open.py`:
+  none per unit); `pr-land.sh` rereads the issue's `## Decided`, fills `## Decision` and the
+  Verified line; it is main's one commit message. After it opens no unit is published; an `--amend` leaves it alone. At most 3
+  edits; `pr-land.sh` spends one.
 - Read edit counts with `scripts/tracker.sh edits <number>` (a GraphQL query typed
   by an agent is refused); the original revision GitHub lists is no edit.
 
@@ -143,8 +142,7 @@ lives on the branch and worktree. `goal-loop.md` holds the rest of a run.
    the pre-publish checks; stage; the commit message in a file outside the tree. Report
    and stop: a worker writes no GitHub. The governor publishes with `scripts/pr-open.sh <N>
    --covers "<checklist line>" --suite "<result>" --mutation "<what you broke, and the
-   test that failed>" --msg-file <f>`, plus `--ruling "<line>"` for each
-   ruling it gave the worker by message. That commits the change as the unit's one commit, puts it
+   test that failed>" --msg-file <f>`. That commits the change as the unit's one commit, puts it
    on the goal branch's tip (`goal/<N>-<slug>`, the title in kebab case, made from main by the goal's
    first publish; a conflict refuses and the unit bounces), pushes the branch, ticks the covered lines (a box-only edit,
    exempt from the edit cap) and prints the unit's verdict, `review: none` or `review: needed — <reasons>`,
@@ -188,7 +186,7 @@ lives on the branch and worktree. `goal-loop.md` holds the rest of a run.
    fix>`), and `unit close` ends it. The governor counts the findings it
    confirmed into the outcome as `findings=`, and breaks something the worker did not. It amends itself,
    from the unit's worktree, only when the fix is about 15 lines or fewer, makes no design choice
-   and touches no path of a class in `scripts/danger.py`, and a `--ruling` records it.
+   and touches no path of a class in `scripts/danger.py`, and `scripts/govlog.py` records it.
 4. **Landing** is decided by code alone, from what the goal's units touch.
    - **Open:** once every checklist line is ticked and every unit closed, `scripts/pr-open.sh <N>
      --open` opens the goal PR (refused while a line is unticked); it always says `Refs #N`, and the
@@ -212,9 +210,10 @@ lives on the branch and worktree. `goal-loop.md` holds the rest of a run.
      purpose, so that CPU measure is honest: a worker or reviewer never points `LOOM_SUITE_LOCK`
      elsewhere. It also refuses while the main checkout is unclean or its referee files differ from
      origin/main (hooks and doors run from that checkout). It writes the outcome into the PR body,
-     lists there the review triggers and any group over its CPU share, labels nothing, and merges
-     with `--rebase`, pinned to the head SHA, so every unit commit stays. Then pull main and add
-     follow-ups.
+     prints the review triggers and any group over its CPU share, labels nothing, and squash-merges
+     the body under the PR's title, pinned to the head SHA; the goal's branch stays. A hold merges
+     nothing: its description goes to a file beside the governor log, with the maintainer's ready
+     `gh pr merge` printed. Then pull main and add follow-ups.
 
 ## Authority and harm
 

@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from .doors import (AUTHORITY_DESIGN, CHECKLIST, GOAL, PR_URL, REAL, Lane, Memory, ScriptedLane, Stub, clean_env, git as _git, issue_body,
+from .doors import (CHECKLIST, GOAL, PR_URL, REAL, Lane, Memory, ScriptedLane, Stub, clean_env, git as _git, issue_body,
                     lane_template_for, outcome_text as _outcome, run_door, worktrees as _worktrees)
 
 pytestmark = pytest.mark.tooling
@@ -136,16 +136,16 @@ def world(tmp_path_factory, lane_template) -> World:
 
 def test_parse_reads_every_flag():
     args = pr_open.parse(["38", "--msg-file", "m.txt", "--suite", "1 passed", "--mutation", "broke it",
-                          "--covers", "one", "--covers", "two", "--ruling", "r", "--amend"])
+                          "--covers", "one", "--covers", "two", "--amend"])
     assert (args.issue, args.msg, args.suite, args.mutation, args.amend, args.open) == ("38", "m.txt", "1 passed", "broke it", True, False)
-    assert (args.covers, args.rulings) == (["one", "two"], ["r"])
+    assert args.covers == ["one", "two"]
     assert pr_open.parse(["38", "--open"]).open
 
 
 @pytest.mark.parametrize("argv", [[], ["38", "--nope"], ["38", "--suite"], ["38", "--covers"], ["38", "--oversize"], ["38", "--unit"],
-                                  ["38", "--refs"], ["38", "--closes"]],
+                                  ["38", "--refs"], ["38", "--closes"], ["38", "--ruling", "r"], ["38", "--ruling"]],
                          ids=["none", "unknown flag", "suite without value", "covers without value", "oversize", "unit without value",
-                              "refs", "closes"])
+                              "refs", "closes", "ruling", "ruling without value"])
 def test_parse_wants_usage(argv):
     with pytest.raises(pr_door.Usage):
         pr_open.parse(argv)
@@ -310,12 +310,10 @@ def test_ticking_changes_only_boxes():
 
 
 def test_compose_message_adds_trailers():
-    args = pr_open.Args("38", suite=" 12 passed ", mutation="broke it; test_x failed", rulings=["r1", "r2"])
+    args = pr_open.Args("38", suite=" 12 passed ", mutation="broke it; test_x failed")
     composed = pr_open.compose_message("\n \n" + _MSG, args, "lane")
-    assert composed == (_MSG.rstrip("\n") + "\n\nUnit: lane\nSuite: 12 passed\nMutation: broke it; test_x failed\n"
-                        "Ruling: r1\nRuling: r2\n")
-    assert pr_open.trailers_of(composed) == [("Unit", "lane"), ("Suite", "12 passed"), ("Mutation", "broke it; test_x failed"),
-                                             ("Ruling", "r1"), ("Ruling", "r2")]
+    assert composed == _MSG.rstrip("\n") + "\n\nUnit: lane\nSuite: 12 passed\nMutation: broke it; test_x failed\n"
+    assert pr_open.trailers_of(composed) == [("Unit", "lane"), ("Suite", "12 passed"), ("Mutation", "broke it; test_x failed")]
 
 
 @pytest.mark.parametrize("message", [_MSG, "feat(#38): only a subject\n", "feat(#38): s\n\nUnit: x\nand prose\n", "a\n\nUnit: x\n\nbody\n"],
@@ -328,16 +326,11 @@ def test_trailers_are_the_last_paragraph(message):
 
 
 def test_a_commit_is_read_from_trailers():
-    composed = pr_open.compose_message(_MSG, pr_open.Args("38", suite="s", mutation="m", rulings=["r1"]), "u")
-    assert pr_open.unit_commit("a" * 40, composed) == pr_open.UnitCommit("a" * 40, "feat(#38): add a thing", "u", "s", "m", ["r1"])
+    composed = pr_open.compose_message(_MSG, pr_open.Args("38", suite="s", mutation="m"), "u")
+    assert pr_open.unit_commit("a" * 40, composed) == pr_open.UnitCommit("a" * 40, "feat(#38): add a thing", "u", "s", "m")
     assert pr_open.unit_commit("b" * 40, "feat(#38): by hand\n\nWhy: x.\nRisk: y.\n").unit == "", "a hand-made commit names no unit"
-
-
-def test_amend_keeps_and_adds_rulings():
-    assert pr_open.merge_rulings(["r1", "r2"], ["r2", "r3"]) == ["r1", "r2", "r3"]
-    assert pr_open.merge_rulings([], []) == []
-    with pytest.raises(pr_door.Refusal, match="would carry 5 rulings, cap is 4"):
-        pr_open.merge_rulings(["a", "b", "c", "d"], ["e"])
+    old = composed + "Ruling: from an older door\n"
+    assert pr_open.unit_commit("c" * 40, old) == pr_open.UnitCommit("c" * 40, "feat(#38): add a thing", "u", "s", "m"), "a ruling trailer is no part of a unit"
 
 
 def test_the_verdict_names_flags_and_holds():
@@ -351,15 +344,28 @@ def test_the_verdict_names_flags_and_holds():
 
 
 def test_compose_goal_body_is_exact():
-    units = [pr_open.UnitCommit("a" * 40, "feat(#38): one", "a", "1 passed", "broke one", ["r1"]),
-             pr_open.UnitCommit("b" * 40, "feat(#38): two", "b", "2 passed", "broke two")]
-    signals = pr_open.Signals("Harm estimate: 1%", "Authority: none")
-    assert pr_open.compose_goal_body("38", ["line one", "line two"], units, signals) == (
-        "Refs #38\n\n## Covers\n- line one\n- line two\n\n## Change\n- feat(#38): one (a)\n- feat(#38): two (b)\n\n"
-        "## Verified\nSuite: 1 passed (unit a)\nMutation: broke one (unit a)\nSuite: 2 passed (unit b)\nMutation: broke two (unit b)\n"
-        "Gate: pending (pr-land.sh runs the suite on main plus the goal branch)\nOutcome: pending (pr-land.sh writes it)\n\n"
-        "## Danger\nAuthority: none\nHarm estimate: 1%\nGovernor: pending\n\n"
-        "## Decision\nRuling: r1\nLanding: pending (pr-land.sh writes it)")
+    """Three parts and nothing per unit: `Refs`, what Loom now does, the Decision (the Decided lines, then the landing's slot as its
+    last paragraph) and the one Verified line."""
+    assert pr_open.compose_goal_body("38", ["line one", "line two"], ["- decided one", "- decided two"]) == (
+        "Refs #38\n\n## What Loom now does\n- line one\n- line two\n\n## Decided\n- decided one\n- decided two\n\n## Decision\n"
+        "Landing: pending (pr-land.sh writes it)\n\n## Verified\npending (pr-land.sh runs the suite on main plus the goal branch)")
+    assert pr_open.compose_goal_body("38", ["line one"], []) == (
+        "Refs #38\n\n## What Loom now does\n- line one\n\n## Decision\nLanding: pending (pr-land.sh writes it)\n\n"
+        "## Verified\npending (pr-land.sh runs the suite on main plus the goal branch)")
+
+
+@pytest.mark.parametrize("decided", [[], ["- one"], ["Refs #9", "- two"]], ids=["none", "one", "a Refs line among them"])
+def test_the_body_starts_with_refs(decided):
+    """Whatever the issue's Decided lines hold, the body's very first line is `Refs #N`: nothing is put above it."""
+    assert pr_open.compose_goal_body("38", ["line"], decided).split("\n")[0] == "Refs #38"
+
+
+def test_the_decided_lines_are_read_as_typed():
+    """The goal issue's `## Decided` section, as typed: a backslash, a `#N`, a fenced line and another section stay what they are."""
+    body = ("## Why\nw\n\n## Decided\n- keeps `\\n` and C:\\dir as typed\n- see #12 for why\r\n\n  - an indented one\n```\n- fenced\n```\n"
+            "-\n<!-- a comment -->\n\n## Done\n- not this\n")
+    assert pr_open.decided_of(body) == ["- keeps `\\n` and C:\\dir as typed", "- see #12 for why", "  - an indented one"]
+    assert pr_open.decided_of("## Why\nw\n") == [] and pr_open.decided_of("") == []
 
 
 # --- the arguments, with no repository --------------------------------------------------------------------
@@ -414,19 +420,15 @@ def test_pr_open_needs_suite_and_mutation(tmp_path, missing):
     assert result.returncode != 0 and f"{missing} " in result.stderr
 
 
-@pytest.mark.parametrize(("flags", "needle"), [
-    (["--ruling", "a\nb"], "--ruling must be one line"),
-    (["--ruling", "r" * 201], "--ruling must be one line of at most 200 characters"),
-    (["--ruling", ""], "--ruling must be one line of at most 200 characters, not empty"),
-    (["--ruling", "x"] * 1 + ["--ruling", "y"] * 4, "--ruling is given 5 times, cap is 4"),
-], ids=["multi-line", "long", "empty", "five"])
-def test_pr_open_ruling_refusals(tmp_path, flags, needle):
-    result = _blank(tmp_path, *_OK, "--covers", "x", *flags)
-    assert result.returncode != 0 and needle in result.stderr, result.stderr
+def test_a_ruling_flag_is_no_flag(tmp_path):
+    """Rulings live in the governor's log, never in a unit or a body: `--ruling` is an unknown flag, the usage names none, and nothing
+    is asked of git or gh."""
+    result = _blank(tmp_path, *_OK, "--covers", "x", "--ruling", "a ruling")
+    assert result.returncode == 2 and result.stderr.startswith("usage:") and "ruling" not in result.stderr.lower(), result.stderr
 
 
-@pytest.mark.parametrize(("flags", "given"), [(["--amend"], "--amend"), (["--msg-file", "m"], "--msg-file"), (["--covers", "x"], "--covers"),
-                                              (["--ruling", "r"], "--ruling")], ids=["amend", "msg", "covers", "ruling"])
+@pytest.mark.parametrize(("flags", "given"), [(["--amend"], "--amend"), (["--msg-file", "m"], "--msg-file"), (["--covers", "x"], "--covers")],
+                         ids=["amend", "msg", "covers"])
 def test_open_takes_the_issue_alone(flags, given):
     with pytest.raises(pr_door.Refusal, match=f"--open opens the goal's PR from the issue and its branch: it takes no other flag \\(given: {given}\\)"):
         pr_open.check_args(pr_open.parse(["38", "--open", *flags]), lambda path: True)
@@ -547,23 +549,39 @@ def test_pr_open_refusals(lane, setup, extra, needle):
     _unchanged(lane, before)
 
 
-@pytest.mark.parametrize(("why", "flags"), [
-    ("Closes #12", []), ("fixes: #12", []), ("Resolved o/r#7", []), ("this CLOSE  #3 for good", []), ("Fixed #38", []),
-    ("because.", ["--ruling", "this closes #5"]),
-], ids=["closes", "fixes colon", "resolved repo", "close spaced", "fixed own", "in a ruling"])
-def test_a_closing_keyword_is_refused(lane, why, flags):
-    """A rebase merge keeps each unit's message, and GitHub closes the issue a merged commit names after a keyword: the goal
-    closes at demo acceptance, so no message says it (the goal PR says `Refs`)."""
+_CLOSES = ["Closes #12", "fixes: #12", "Resolved o/r#7", "this CLOSE  #3 for good", "Fixed #38", "closes GH-12", "Fixes GH-3",
+           "closes https://github.com/o/r/issues/12", "Resolves http://example.com:8080/o/r/issues/7", "closes owner-x/repo.y#4",
+           "closes\n#12", "Fixes:\n\n  GH-12", "resolved\no/r#2", "fixes\nhttps://github.com/o/r/issues/12", "FIXED :#5"]
+_SPARED = ["Refs #38 and a fix for #12.", "a prefix #4, disclosed #5, unclosed #6.", "the fix(#38) header", "closes the gap, see #12",
+           "see https://github.com/o/r/issues/12 for the fixes", "fixes in GH-12 are fine", "closes https://github.com/o/r/pull/12",
+           "fix\n\nGH is short for GitHub", "resolved a GH-less case"]
+
+
+@pytest.mark.parametrize("text", _CLOSES)
+def test_every_closing_form_is_read(text):
+    """What GitHub closes an issue on: a keyword and `#N`, `owner/repo#N`, `GH-N` or the issue's URL, a colon or a line break between."""
+    assert pr_door.closing(f"Why: {text} for good") is not None, text
+    assert "\n" not in pr_door.closing(text), "the refusal quotes it on one line"
+
+
+@pytest.mark.parametrize("text", _SPARED)
+def test_other_words_are_no_closing_form(text):
+    assert pr_door.closing(text) is None, text
+
+
+@pytest.mark.parametrize("why", _CLOSES)
+def test_a_closing_keyword_is_refused(lane, why):
+    """GitHub closes the issue a merged commit or PR body names after a keyword: the goal closes at demo acceptance, so no
+    unit message says it (the goal PR says `Refs`)."""
     lane.stage()
     lane.write_msg(f"feat(#38): add a thing\n\nWhy: {why}\nRisk: a wrong guard fails its test.\n")
     before = _snapshot(lane)
-    result = lane.publish(*flags)
+    result = lane.publish()
     assert result.returncode != 0 and "GitHub would close that issue" in result.stderr, result.stderr
     _unchanged(lane, before)
 
 
-@pytest.mark.parametrize("why", ["Refs #38 and a fix for #12.", "a prefix #4, disclosed #5, unclosed #6.", "the fix(#38) header"],
-                         ids=["refs", "inside words", "scoped type"])
+@pytest.mark.parametrize("why", _SPARED)
 def test_other_words_close_nothing(lane, why):
     lane.stage()
     lane.write_msg(f"fix(#38): add a thing\n\nWhy: {why}\nRisk: a wrong guard fails its test.\n")
@@ -610,11 +628,10 @@ def test_a_retitled_goal_keeps_its_branch(lane):
 def test_the_commit_carries_unit_trailers(lane):
     lane.start("my-unit/1")
     lane.stage()
-    result = lane.publish("--ruling", "cross-lane edit authorized: docs/modules", "--ruling", "second")
+    result = lane.publish()
     assert result.returncode == 0, result.stderr
     (message,) = lane.goal_log("%B")
-    assert message.startswith(_MSG.rstrip("\n") + "\n\nUnit: my-unit/1\nSuite: 12 passed\nMutation: dropped the guard; test_x failed\n")
-    assert pr_open.trailers_of(message)[3:] == [("Ruling", "cross-lane edit authorized: docs/modules"), ("Ruling", "second")]
+    assert message == _MSG.rstrip("\n") + "\n\nUnit: my-unit/1\nSuite: 12 passed\nMutation: dropped the guard; test_x failed", "a unit keeps no ruling"
     assert "Unit: lane" not in message, "the unit is named by its branch"
 
 
@@ -958,54 +975,18 @@ def test_an_amend_asks_again(lane):
     _unchanged(lane, before)
 
 
-# --- rulings ride in the commit and reach the goal PR's Decision ---------------------------------------------------
-
-
-def test_amend_kept_rulings_count(lane):
-    lane.stage()
-    assert lane.publish("--ruling", "r1", "--ruling", "r2").returncode == 0
-    lane.stage("fix.txt")
-    assert lane.publish("--amend", "--ruling", "r2", "--ruling", "r3").returncode == 0
-    assert [v for k, v in pr_open.trailers_of(lane.goal_log("%B")[0]) if k == "Ruling"] == ["r1", "r2", "r3"]
-
-
-def test_amend_without_rulings_adds_none(lane):
-    lane.stage()
-    assert lane.publish("--ruling", "r1").returncode == 0
-    lane.stage("fix.txt")
-    assert lane.publish("--amend").returncode == 0
-    assert [v for k, v in pr_open.trailers_of(lane.goal_log("%B")[0]) if k == "Ruling"] == ["r1"]
-
-
-def test_amend_refuses_a_fifth_ruling(lane):
-    lane.stage()
-    rulings = [a for i in range(4) for a in ("--ruling", f"r{i}")]
-    assert lane.publish(*rulings).returncode == 0
-    lane.stage("fix.txt")
-    before = _snapshot(lane)
-    result = lane.publish("--amend", "--ruling", "one too many")
-    assert result.returncode != 0 and "would carry 5 rulings, cap is 4" in result.stderr
-    _unchanged(lane, before)
-
-
-def test_four_rulings_of_200_characters(lane):
-    """The neighbours of the refusals above: 4 rulings, each 200 characters, publish."""
-    lane.stage()
-    rulings = [a for i in range(4) for a in ("--ruling", str(i) * 200)]
-    assert lane.publish(*rulings).returncode == 0, "a ruling is one word here: the commit holds 4 of them"
-    assert [v for k, v in pr_open.trailers_of(lane.goal_log("%B")[0]) if k == "Ruling"] == [i * 200 for i in "0123"]
-
-
 # --- the goal's PR opens once, when every line is ticked ---------------------------------------------------------
 
 
-def _goal_ready(lane) -> None:
-    """Two units cover the three lines; the first carries a ruling, the second two."""
+def _goal_ready(lane, decided=()) -> None:
+    """Two units cover the three lines; the goal issue holds the Decided lines given, if any."""
+    if decided:
+        lane.stub.set_issue(body=issue_body(decided=decided))
     lane.start("a")
     lane.stage("a.txt")
     lane.write_msg(_UNIT_MSG.format("a"))
-    assert lane.publish("--covers", CHECKLIST[0], "--covers", CHECKLIST[1], "--ruling", "cross-lane edit authorized: docs/modules").returncode == 0
-    assert lane.publish_unit("b", "b.txt", 2, "x\n", "--ruling", "the cap stays 3", "--ruling", "second").returncode == 0
+    assert lane.publish("--covers", CHECKLIST[0], "--covers", CHECKLIST[1]).returncode == 0
+    assert lane.publish_unit("b", "b.txt", 2).returncode == 0
 
 
 def _sections(body: str) -> dict:
@@ -1025,24 +1006,75 @@ def _created(lane) -> dict:
     return dict(zip(create[2::2], create[3::2]))
 
 
+_DECIDED = ["- the door deletes no branch", r"- a backslash \n and C:\dir stay, and so does #12", "  - an indented one"]
+_PENDING_PARTS = ("\n\n## Decision\nLanding: pending (pr-land.sh writes it)\n\n## Verified\n"
+                  "pending (pr-land.sh runs the suite on main plus the goal branch)")
+
+
 def test_open_makes_the_goal_pr(lane):
-    _goal_ready(lane)
+    """The body is three parts: what Loom now does (the checklist), the Decision (the Decided lines as typed, then the landing's
+    slot), one Verified line; and the PR is titled for the goal."""
+    _goal_ready(lane, _DECIDED)
     result = lane.run("38", "--open")
     assert result.returncode == 0, result.stderr
     assert PR_URL in result.stdout
     opts = _created(lane)
     assert (opts["--base"], opts["--head"], opts["--title"]) == ("main", GOAL, "goal(#38): Doors: one PR per goal")
     assert opts["--body"] == (
-        "Refs #38\n\n## Covers\n- the first checklist line\n- the second checklist line\n- the third checklist line\n\n"
-        "## Change\n- feat(#38): a (a)\n- feat(#38): b (b)\n\n"
-        "## Verified\nSuite: 12 passed (unit a)\nMutation: dropped the guard; test_x failed (unit a)\n"
-        "Suite: 12 passed (unit b)\nMutation: dropped the guard; test_x failed (unit b)\n"
-        "Gate: pending (pr-land.sh runs the suite on main plus the goal branch)\nOutcome: pending (pr-land.sh writes it)\n\n"
-        "## Danger\nAuthority: none (a stub)\nHarm estimate: 0.0% against a line of 99.0% (a stub)\nGovernor: pending\n\n"
-        "## Decision\nRuling: cross-lane edit authorized: docs/modules\nRuling: the cap stays 3\nRuling: second\n"
-        "Landing: pending (pr-land.sh writes it)")
+        "Refs #38\n\n## What Loom now does\n- the first checklist line\n- the second checklist line\n- the third checklist line\n\n"
+        "## Decided\n" + "\n".join(_DECIDED) + _PENDING_PARTS)
     assert "Closes" not in opts["--body"], "a goal PR says Refs; the goal closes at demo acceptance"
+    assert opts["--body"].split("\n")[0] == "Refs #38", "the goal report and the goal end's citations find a goal's PRs by this first line"
     _clean(lane)
+
+
+def test_a_goal_of_one_unit(lane):
+    """The smallest goal: one unit covers every line, and the body still has the same three parts and nothing of the unit."""
+    lane.stub.set_issue(body=issue_body(lines=CHECKLIST[:1]))
+    lane.start("only")
+    lane.stage("only.txt")
+    assert lane.publish("--covers", CHECKLIST[0]).returncode == 0
+    assert lane.run("38", "--open").returncode == 0
+    assert _created(lane)["--body"] == "Refs #38\n\n## What Loom now does\n- the first checklist line\n\n## Decision\nLanding: pending (pr-land.sh writes it)\n\n" \
+                                       "## Verified\npending (pr-land.sh runs the suite on main plus the goal branch)"
+
+
+def test_a_goal_of_three_units_shows_no_unit(lane):
+    """Nothing in the body is per unit: not a unit's subject, its name, its Suite line or its Mutation line, whatever their number."""
+    for n, name in enumerate(("alpha", "beta", "gamma")):
+        assert lane.publish_unit(name, f"{name}.txt", n, "x\n", env=None).returncode == 0
+    lane.world.goals[GOAL] = [(sha, message.replace("12 passed", f"{n} suite lines").replace("dropped the guard", "a mutation text"))
+                              for n, (sha, message) in enumerate(lane.world.goals[GOAL])]
+    assert lane.run("38", "--open").returncode == 0
+    body = _created(lane)["--body"]
+    assert [line.split(" (")[0] for line in _sections(body)["What Loom now does"] if line] == [f"- {line}" for line in CHECKLIST]
+    for unit in ("alpha", "beta", "gamma", "Unit:", "Suite", "Mutation", "suite lines", "a mutation text", "feat(#38)", "Ruling", "Authority", "Harm", "Governor", "Gate"):
+        assert unit not in body, unit
+    assert list(_sections(body)) == ["", "What Loom now does", "Decision", "Verified"]
+
+
+def test_a_goal_with_no_decided_section(lane):
+    """The Decision holds the landing's slot alone."""
+    _goal_ready(lane)
+    assert lane.run("38", "--open").returncode == 0
+    assert _sections(_created(lane)["--body"])["Decision"] == ["Landing: pending (pr-land.sh writes it)", ""]
+
+
+@pytest.mark.parametrize("decided", [["- fixes #12"], ["- this Closes #3 for good"], ["- Resolved o/r#7"]], ids=["fixes", "closes", "resolved repo"])
+def test_open_refuses_a_closing_keyword(lane, decided):
+    """A Decided line is copied into the body, and the body becomes main's commit message: a closing keyword in it would close an
+    issue at the merge, and the goal closes at demo acceptance."""
+    _goal_ready(lane, decided)
+    result = lane.run("38", "--open")
+    assert result.returncode != 0 and "GitHub would close that issue when the goal merges" in result.stderr, result.stderr
+    assert not _pr_writes(lane)
+
+
+def test_open_refuses_a_closing_cover(lane):
+    lane.stub.set_issue(body=issue_body(lines=["the first checklist line, which closes #4", *CHECKLIST[1:]]))
+    for n in range(3):
+        assert lane.publish_unit(f"u{n}", f"u{n}.txt", n).returncode == 0
+    assert "checklist or Decided lines say 'closes #4'" in lane.run("38", "--open").stderr and not _pr_writes(lane)
 
 
 def test_open_refuses_with_a_line_unticked(lane):
@@ -1085,26 +1117,15 @@ def test_open_refuses_a_bare_issue(lane):
     assert result.returncode != 0 and "holds no checklist line" in result.stderr
 
 
-def test_open_records_authority_and_harm(world, tmp_path):
-    """The goal's Danger section is read over the whole branch by the real reader: the authority of the decision text it
-    changes and a harm over the line; and it reads the history the environment names (LOOM_CODE_INDEX_DB), never a default
-    path: archived commits that touched a file three times make it hot (tests/test_danger.py holds the rest)."""
-    import sqlite3
-
+def test_open_writes_no_authority_or_harm(world, tmp_path):
+    """The goal's PR carries no Danger section: the landing prints authority and harm to the governor, so opening asks the reader of a
+    diff nothing, though the branch changes decision text and its units are read for harm."""
     lane = world.fork(tmp_path)
     lane.stub.set_issue(body=issue_body((True, True, True)))
-    lane.stub.set_fit(line=0.1)
-    index = sqlite3.connect(lane.stub.index)
-    index.execute("INSERT INTO source VALUES (1, 'archive')")
-    for i in range(3):
-        index.execute("INSERT INTO git_commit VALUES (1, ?, ?, 1)", (f"archived-{i}", f"2020-01-0{i + 1}T00:00:00Z"))
-        index.execute("INSERT INTO commit_file VALUES (1, ?, 'src/a.py')", (f"archived-{i}",))
-    index.commit()
-    index.close()
     assert lane.run("38", "--open", env=REAL).returncode == 0
-    danger = _sections(_created(lane)["--body"])["Danger"]
-    assert danger[0] == AUTHORITY_DESIGN
-    assert danger[1].startswith("Harm estimate: 50.0% against a line of 10.0% (contracts_or_config=0 churn=1 feature=1 ")
+    body = _created(lane)["--body"]
+    assert "Authority" not in body and "Harm" not in body and "## Danger" not in body and "Governor" not in body
+    assert not [argv for argv in lane.memory.ran if "outcome" in argv], "opening reads no diff"
 
 
 def _opened(lane) -> None:
@@ -1194,65 +1215,32 @@ def test_open_refuses_an_unreadable_pr_list(lane):
     assert result.returncode != 0 and f"could not list the PRs of {GOAL}." in result.stderr and not _pr_writes(lane)
 
 
-def test_amend_after_open_renews_the_body(lane):
-    """The unit's rework reaches the goal PR's Change and Verified, once, and nothing else of the body moves: not the
-    Covers, the Danger, the Decision, nor the Gate and Outcome slots the landing fills."""
+def test_an_amend_leaves_the_body_alone(lane):
+    """Nothing in the body is per unit, so a bounced unit's rework reaches the unit's commit and not the PR: the body is the one
+    --open wrote, byte for byte, and no edit of it is spent."""
     _opened(lane)
-    old = _sections(json.loads(lane.stub.view.read_text())["body"])
+    before, old = json.loads(lane.stub.view.read_text())["body"], lane.goal_log("%H")[0]
     lane.checkout("a")
     lane.stage("fix.txt")
     lane.write_msg("feat(#38): a, reworked\n\nWhy: bounce.\nRisk: a wrong guard fails its test.\n")
     result = lane.run("38", "--msg-file", str(lane.msg), "--suite", "13 passed", "--mutation", "a second break", "--amend")
     assert result.returncode == 0, result.stderr
-    body = _sections(json.loads(lane.stub.view.read_text())["body"])
-    assert body["Change"][:2] == ["- feat(#38): a, reworked (a)", "- feat(#38): b (b)"]
-    assert body["Verified"][:4] == ["Suite: 13 passed (unit a)", "Mutation: a second break (unit a)",
-                                    "Suite: 12 passed (unit b)", "Mutation: dropped the guard; test_x failed (unit b)"]
-    for name in ("", "Covers", "Danger", "Decision"):
-        assert body[name] == old[name], name
-    assert [l for l in body["Verified"] if l.startswith(("Gate:", "Outcome:"))] == [l for l in old["Verified"] if l.startswith(("Gate:", "Outcome:"))]
-    assert lane.stub.verbs().count(("pr", "edit")) == 1 and "amended unit 'a'" in result.stdout
+    assert json.loads(lane.stub.view.read_text())["body"] == before
+    assert lane.goal_log("%H")[0] != old and lane.goal_log()[0] == "feat(#38): a, reworked" and "amended unit 'a'" in result.stdout
+    assert ("pr", "edit") not in lane.stub.verbs() and ("pr", "view") not in lane.stub.verbs(), "the body is neither read nor written"
 
 
-def test_amend_after_open_adds_rulings(lane):
-    """A ruling given on an amend reaches the PR's Decision, after those already there, once: the one the body holds is not
-    written twice."""
-    _opened(lane)
-    lane.checkout("a")
-    lane.stage("fix.txt")
-    result = lane.publish("--amend", "--ruling", "the fix is a rename", "--ruling", "the cap stays 3")
-    assert result.returncode == 0, result.stderr
-    assert _sections(json.loads(lane.stub.view.read_text())["body"])["Decision"] == [
-        "Ruling: cross-lane edit authorized: docs/modules", "Ruling: the cap stays 3", "Ruling: second", "Ruling: the fix is a rename",
-        "Landing: pending (pr-land.sh writes it)"]
-
-
-def test_a_refresh_keys_on_line_starts():
-    """The Change and Verified a refresh rewrites are cut at lines that start a section or a slot: a `## Change` ending a cover
-    and a `Gate: ` inside a Suite or Mutation line are text, so the refreshed body is the one a fresh --open would write."""
-    unit = lambda suite, mutation: pr_open.UnitCommit("a" * 40, "feat(#38): a", "a", suite, mutation, ["r"])  # noqa: E731
-    signals, texts = pr_door.Signals(harm="Harm estimate: x", authority="Authority: y"), ["a cover that ends with ## Change"]
-    opened = pr_open.compose_goal_body("38", texts, [unit("12 passed, Gate: green", "broke Gate: it")], signals)
-    reworked = [unit("13 passed, Gate: green", "broke Gate: it again")]
-    assert pr_open.refresh_body(opened, reworked) == pr_open.compose_goal_body("38", texts, reworked, signals)
-
-
-@pytest.mark.parametrize("spent, ok", [(0, True), (1, True), (2, False)], ids=["first", "second", "last is the landing's"])
-def test_amend_after_open_keeps_last_edit(lane, spent, ok):
-    """A body takes three edits and pr-land.sh keeps the third: two amends fit, and a third is refused before it pushes."""
+@pytest.mark.parametrize("spent", [0, 1, 2, 3])
+def test_an_amend_after_open_spends_no_edit(lane, spent):
+    """A body takes three edits and pr-land.sh spends one: an amend needs none, so it is never refused for the edits the body took."""
     _opened(lane)
     lane.stub.set_body_edits(spent)
     lane.checkout("a")
     lane.stage("fix.txt")
-    before, pushes = _snapshot(lane), len(lane.world.pushes)
+    asked = len(lane.stub.calls())
     result = lane.publish("--amend")
-    assert (result.returncode == 0) is ok, result.stderr
-    if ok:
-        assert ("pr", "edit") in lane.stub.verbs()
-        return
-    assert f"PR #1's body already took {spent} of its 3 edits, and the last is pr-land.sh's" in result.stderr
-    assert len(lane.world.pushes) == pushes and ("pr", "edit") not in lane.stub.verbs()
-    assert lane.head() == before["head"] and _staged(lane) == "fix.txt"
+    assert result.returncode == 0, result.stderr
+    assert not [c for c in lane.stub.calls()[asked:] if c[:2] in (["pr", "edit"], ["api", "graphql"])], "no edit is made, none is counted"
 
 
 # --- a unit cannot touch how we work, nor spell a type its diff contradicts ---------------------------------------
@@ -1359,7 +1347,7 @@ def test_pr_open_refuses_without_signals(lane, env, needle):
     _unchanged(lane, before)
 
 
-# --- the written parts: Covers, Change and the rulings together are capped in words --------------------------------
+# --- the written parts: Covers and Change together are capped in words -----------------------------------------------------
 # The default message's body is 9 words (Why:, because., and a Risk sentence of 7). Each pair sits at the cap and
 # one word over it, so loosening the count by a word fails one of the pair.
 
@@ -1398,21 +1386,9 @@ def test_written_parts_cap(lane, covers, ok):
     before = _snapshot(lane)
     result = lane.publish(*flags)
     if not ok:
-        return _refused_over_the_cap(lane, result, before, (covers + 9, f"Covers {covers}, Change 9, Rulings 0"))
+        return _refused_over_the_cap(lane, result, before, (covers + 9, f"Covers {covers}, Change 9"))
     assert result.returncode == 0, result.stderr
     assert result.stdout.count("pr-open:") == 1, "the signals' words are not in the unit's written parts"
-
-
-@pytest.mark.parametrize("second, ok", [(17, True), (18, False)], ids=["250", "251"])
-def test_written_parts_count_rulings(lane, second, ok):
-    lane.stage()
-    flags = _covers(lane, 200)
-    before = _snapshot(lane)
-    result = lane.publish(*flags, "--ruling", _a(24), "--ruling", _a(second, "b"))
-    if not ok:
-        return _refused_over_the_cap(lane, result, before, (251, "Covers 200, Change 9, Rulings 42"))
-    assert result.returncode == 0, result.stderr
-    assert sum(_words_of(v) for k, v in pr_open.trailers_of(lane.goal_log("%B")[0]) if k == "Ruling") == 41
 
 
 def _long_why(words: int) -> str:
@@ -1429,7 +1405,7 @@ def test_written_parts_count_the_body(lane, covers, ok):
     before = _snapshot(lane)
     result = lane.publish(*flags)
     if not ok:
-        return _refused_over_the_cap(lane, result, before, (251, f"Covers {covers}, Change 109, Rulings 0"))
+        return _refused_over_the_cap(lane, result, before, (251, f"Covers {covers}, Change 109"))
     assert result.returncode == 0, result.stderr
 
 
@@ -1442,7 +1418,7 @@ def test_hash_lines_count_as_words(lane, pad, ok):
     before = _snapshot(lane)
     result = lane.publish(*flags)
     if not ok:
-        return _refused_over_the_cap(lane, result, before, (251, "Covers 200, Change 51, Rulings 0"))
+        return _refused_over_the_cap(lane, result, before, (251, "Covers 200, Change 51"))
     assert result.returncode == 0, result.stderr
     assert any(line.startswith("# w w") for line in lane.goal_log("%B")[0].splitlines()), "the commit holds what git kept"
     assert lane.body().count("# w w") == 1
@@ -1458,7 +1434,7 @@ def test_crlf_message_counts_alike(lane, covers, ok):
     before = _snapshot(lane)
     result = lane.publish(*flags)
     if not ok:
-        return _refused_over_the_cap(lane, result, before, (251, f"Covers {covers}, Change 109, Rulings 0"))
+        return _refused_over_the_cap(lane, result, before, (251, f"Covers {covers}, Change 109"))
     assert result.returncode == 0, result.stderr
     assert "\r" not in lane.goal_log("%B")[0]
 
@@ -1482,7 +1458,7 @@ def test_hook_and_door_count_alike(lane):
     lane.write_msg("feat(#38): add a thing\n\n" + body)
     flags = _covers(lane, 200)
     door = lane.publish(*flags, env={"LC_ALL": "en_US.UTF-8"})
-    assert door.returncode != 0 and "(Covers 200, Change 130, Rulings 0)" in door.stderr, door.stderr
+    assert door.returncode != 0 and "(Covers 200, Change 130)" in door.stderr, door.stderr
     hook = subprocess.run([str(_REPO_ROOT / ".githooks" / "commit-msg"), str(lane.msg)], cwd=lane.work,
                           capture_output=True, text=True, env=clean_env({"GIT_EDITOR": ":"}))
     assert hook.returncode == 1 and "body is 130 words, over the 120-word cap" in hook.stderr, hook.stderr
@@ -1503,7 +1479,7 @@ def test_the_hook_counts_the_doors_lines(lane, lane_template, pad, ok):
     result = lane.publish()
     assert (hook.returncode == 0) is ok and (result.returncode == 0) is ok, (hook.stderr, result.stderr)
     if not ok:
-        assert "the commit body is 121 words with the Unit, Suite, Mutation and Ruling lines the door adds, cap is 120" in result.stderr
+        assert "the commit body is 121 words with the Unit, Suite and Mutation lines the door adds, cap is 120" in result.stderr
         _unchanged(lane, before)
 
 
@@ -1512,14 +1488,14 @@ def test_the_commit_cap_is_the_hooks():
     assert re.search(rf"^_MAX_BODY_WORDS = {pr_open.MAX_COMMIT_WORDS}$", hook, re.M), "the door's cap is the hook's"
 
 
-def test_an_amend_counts_the_kept_rulings(lane):
-    """A unit published at exactly 250 written words, then reworked with one ruling word more: refused, because the
-    rulings it already holds are kept and counted though the amend repeats none."""
+def test_an_amend_is_capped_too(lane):
+    """A unit published at 250 written words, then reworked with a longer message: refused, and the unit stays as it was."""
     lane.stage()
-    flags = _covers(lane, 200)
-    assert lane.publish(*flags, "--ruling", _a(24), "--ruling", _a(17, "b")).returncode == 0
+    flags = _covers(lane, 241)
+    assert lane.publish(*flags).returncode == 0
     lane.stage("fix.txt")
+    lane.write_msg(_long_why(100))
     before = _snapshot(lane)
-    refused = lane.publish("--amend", *flags, "--ruling", "z")
-    _refused_over_the_cap(lane, refused, before, (251, "Covers 200, Change 9, Rulings 42"))
+    _refused_over_the_cap(lane, lane.publish("--amend", *flags), before, (350, "Covers 241, Change 109"))
+    lane.write_msg(_MSG)
     assert lane.publish("--amend", *flags).returncode == 0

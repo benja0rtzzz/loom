@@ -107,8 +107,8 @@ def test_routine_points_at_the_word_caps():
     for name, number in caps.items():
         assert f"`{name}`" in section, f"the routine does not name {name}"
         assert f"{number} words" not in section, f"the routine restates {name}"
-    for name in ("MAX_RULINGS", "MAX_RULING"):  # the rulings' count and length, set in pr_open.py
-        assert f"`{name}`" in section and _door_const("pr_open.py", name), f"the routine does not name {name}"
+    for name in ("MAX_RULINGS", "MAX_RULING"):  # a ruling is no part of a unit or a body: neither cap is set or named
+        assert f"`{name}`" not in section and name not in (_ROOT / "scripts" / "pr_open.py").read_text(encoding="utf-8"), name
     assert "`MAX_MILESTONE_WORDS` (a milestone's description, `tracker.py`)" in section
 
 
@@ -181,12 +181,15 @@ def test_pr_doors_spend_the_issue_edit_cap():
     assert f"At most {cap} edits" in section
 
 
-def test_rulings_live_in_bodies():
+def test_rulings_live_in_issue_and_log():
+    """A goal-level ruling is a `## Decided` line of the goal issue, which its PR's `## Decision` carries; a governor's own is in the
+    log. No PR body takes a ruling: the door has no flag for one and no `Ruling:` line."""
     routine = _section(_ROUTINE.read_text(encoding="utf-8"), "Issues and bodies")
-    for needle in ("`## Decided`", "`## Decision`", "`pr-open.sh --ruling`", "4th body edit"):
+    for needle in ("`## Decided`", "`## Decision`", "a governor's own into `scripts/govlog.py`", "4th body edit"):
         assert needle in routine, f"the routine no longer says {needle}"
-    usage = (_ROOT / "scripts" / "pr_open.py").read_text(encoding="utf-8")
-    assert "--ruling" in usage and "## Decision" in usage
+    assert "--ruling" not in routine and "Rulings live in bodies" not in routine
+    opener = (_ROOT / "scripts" / "pr_open.py").read_text(encoding="utf-8")
+    assert "--ruling" not in opener and "Ruling:" not in opener and "## Decision" in opener
     judge = _JUDGE.read_text(encoding="utf-8")
     assert "SCOPE" not in judge, "the judge reads bodies, not comments"
 
@@ -482,31 +485,40 @@ def test_routine_names_the_read_paths():
     assert "no better than chance" not in section, "a claim about retired data, which the tree no longer holds"
 
 
-def test_one_pr_per_goal_rebase_merged():
+def test_one_pr_per_goal_squash_merged():
     """ADR 0015 rule 1: a goal has one branch and one PR; each unit is one commit on the branch, its lines ticked as it
-    lands there; the PR opens once, when every line is ticked, and is rebase-merged at demo acceptance, pinned to its
-    head, so every unit commit stays. The routine, the worker's file and CLAUDE.md say it."""
+    lands there; the PR opens when every line is ticked and is squash-merged at demo acceptance into one commit whose message is
+    its description (the PR body as the landing leaves it), pinned to its head, the goal's branch kept. A hold merges nothing: the
+    maintainer runs the ready command. The routine, the worker's file, CLAUDE.md and the ADR say it."""
     routine = " ".join(_ROUTINE.read_text(encoding="utf-8").split())
     flow = _section(_ROUTINE.read_text(encoding="utf-8"), "The unit flow")
-    for needle in ("A goal has one branch and one PR: each unit is **one commit** on the goal branch",
-                   "the PR, opened when every line is ticked, is rebase-merged at demo acceptance"):
+    for needle in ("A goal has one branch and one PR: each unit is **one commit** on it",
+                   "the PR, opened when every line is ticked, is squash-merged at demo acceptance into one commit"):
         assert needle in routine, f"the routine no longer says '{needle}'"
     for needle in ("branched from the goal branch's tip", "(`goal/<N>-<slug>`, the title in kebab case, made from main by the goal's "
                    "first publish; a conflict refuses and the unit bounces)", "ticks the covered lines (a box-only edit, exempt from the edit cap)",
                    "prints the unit's verdict, `review: none` or `review: needed — <reasons>`",
                    "`pr-open.sh <N> --amend` (the unit's commit is replaced, the later ones stay)",
                    "`scripts/pr-open.sh <N> --open` opens the goal PR (refused while a line is unticked); it always says `Refs #N`",
-                   "merges with `--rebase`, pinned to the head SHA, so every unit commit stays"):
+                   "squash-merges the body under the PR's title, pinned to the head SHA; the goal's branch stays",
+                   "A hold merges nothing: its description goes to a file beside the governor log, with the maintainer's ready `gh pr merge` printed"):
         assert needle in flow, f"the unit flow no longer says '{needle}'"
+    body = _section(_ROUTINE.read_text(encoding="utf-8"), "Issues and bodies")
+    assert ("`pr-land.sh` rereads the issue's `## Decided`, fills `## Decision` and the Verified line; "
+            "it is main's one commit message") in " ".join(body.split())
+    assert "an `--amend` leaves it alone" in body and "`pr-land.sh` spends one" in body
     assert "<base>`, the goal branch's tip, or origin/main for a goal's first unit" in _section(_ROUTINE.read_text(
         encoding="utf-8"), "Lanes"), "a unit's worktree starts from the goal branch"
     worker = " ".join(_AGENT.read_text(encoding="utf-8").split())
     assert "the governor publishes your change as one commit on the goal branch" in worker
     assert "A unit is one commit; a bounce is a fix you stage and report, which the governor amends in" in worker
     claude = " ".join((_ROOT / "CLAUDE.md").read_text(encoding="utf-8").split())
-    assert "one commit per unit on a goal branch, one PR per goal, rebase-merged at demo acceptance" in claude
+    assert "one commit per unit on a goal branch, one PR per goal, squash-merged at demo acceptance" in claude
     adr = " ".join(_ADR.read_text(encoding="utf-8").split())
-    assert "**One PR per goal, rebase-merged.**" in adr and "The PR opens once, when every line is ticked" in adr
+    assert ("1. **One PR per goal, squash-merged.** It opens when every line is ticked, and lands as one commit carrying its "
+            "description (`docs/protocols/module-routine.md`).") in adr
+    assert "A goal lands as one squash-merged PR of single-commit units" in adr and "rebase" not in adr.lower()
+    assert "rebase" not in claude.lower() and "rebase" not in routine.lower(), "no text keeps the rebase merge"
 
 
 def test_review_runs_on_a_trigger_once():
@@ -756,7 +768,7 @@ def test_claude_md_points_at_the_flow():
 _RETIRED_FLOW = re.compile(r"(?i)review-later|governor-decided|--resolve|\blands? flagged\b|flagged for review|"
                            r"\bLand and flag\b|one commit per PR|every PR it publishes|a PR covers|\bPR per unit\b|"
                            r"runs blind on every|for \*\*every\*\* unit it reviews|pr-open\.sh <\w+>\s+--refs|--closes\b|"
-                           r"\bunit review\b")
+                           r"\bunit review\b|rebase-merged|--rebase\b|--ruling\b")
 _FLOW_FILES = ("CLAUDE.md", "docs/protocols/module-routine.md", "docs/protocols/judge-protocol.md",
                "docs/protocols/goal-loop.md", "docs/modules/README.md", "docs/modules/schema.md", "docs/modules/safety.md",
                "docs/modules/persistence.md", "docs/modules/connectors.md", ".claude/agents/loom-judge.md",
@@ -766,14 +778,17 @@ _FLOW_FILES = ("CLAUDE.md", "docs/protocols/module-routine.md", "docs/protocols/
 @pytest.mark.parametrize("text", ["lands flagged `review-later`", "Land and flag", "governor-decided", "--resolve --decision-file <f>",
                                   "one commit per PR covering", "Every PR it publishes is one commit", "A PR covers some of its lines",
                                   "pr-open.sh 7 --closes", "`loom-judge` runs blind on every unit",
-                                  "The governor spawns the judge for **every** unit it reviews", "`govlog.py unit review <unit> --outcome clean`"])
+                                  "The governor spawns the judge for **every** unit it reviews", "`govlog.py unit review <unit> --outcome clean`",
+                                  "one PR per goal, rebase-merged at demo acceptance", "merges with `--rebase`, so every unit commit stays",
+                                  "plus `--ruling \"<line>\"` for each ruling"])
 def test_the_retired_flow_pin_bites(text):
     assert _RETIRED_FLOW.search(text), text
 
 
 @pytest.mark.parametrize("text", ["A unit covers some of its goal's checklist lines", "one commit per unit on a goal branch",
                                   "for **every** unit whose verdict reads `review: needed`", "`pr-open.sh <N> --open`",
-                                  "the goal PR says `Refs #N`, never `Closes`", "`unit set <unit> --review clean`"])
+                                  "the goal PR says `Refs #N`, never `Closes`", "`unit set <unit> --review clean`",
+                                  "one PR per goal, squash-merged at demo acceptance", "squash-merges the body under the PR's title"])
 def test_the_retired_flow_pin_spares_the_new(text):
     assert not _RETIRED_FLOW.search(text), text
 

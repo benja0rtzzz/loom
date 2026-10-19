@@ -1,35 +1,39 @@
 """pr_land — the governor's merge door for a goal's PR. What the change touches decides whether it lands (module-routine.md, Landing).
 
-Run through scripts/pr-land.sh (the name scripts/tracker-guard.sh denies raw `gh pr merge` for). Land: no hold, and the PR merges by
---rebase, so every unit commit stays. Hold: a decision question scripts/danger.py reads; nothing merges, the PR gets `needs-maintainer`,
-its Decision gives one plain sentence per question, and the maintainer merges once they have answered: the governor resolves no hold.
-What danger.py flags, or a test group run whole over CPU_FLAG_PERCENT of its budget (tests/budget.py, as main has it), is listed in the
-Danger section and the Decision and labels nothing: a review it triggers happens before landing. `--record` holds a PR the governor distrusts. The suite is the gate (Actions
+Run through scripts/pr-land.sh (the name scripts/tracker-guard.sh denies raw `gh pr merge` for). Land: no hold, and the PR squash-merges
+into one commit: its subject the PR's title, its message the PR body exactly as this door leaves it (one text, written to the PR too). The
+goal's branch stays on origin: no branch is deleted. Hold: a decision question scripts/danger.py reads; nothing merges, the PR gets
+`needs-maintainer`, its Decision gives one plain sentence per question, the same description is written to a file beside the governor log,
+and the maintainer's ready `gh pr merge` command prints: the governor resolves no hold. The signals (authority, harm), what danger.py flags
+and a test group run whole over CPU_FLAG_PERCENT of its budget (tests/budget.py, as main has it) print to the governor and reach no body
+or label: a review they trigger happens before landing. `--record` holds a PR the governor distrusts. The suite is the gate (Actions
 stays off): it runs on origin/main's tip with the goal's commits cherry-picked on, in a throwaway worktree: the product group always, the
 tooling group's mapped test files (scripts/tooling_map.py) for what the PR changed and what main gained since its merge base, each
-connector member the PR touches. The Outcome the body keeps carries each group's CPU from the suite's own `suite:` line; the product
+connector member the PR touches. The Outcome the Verified line keeps carries each group's CPU from the suite's own `suite:` line; the product
 figure and a whole tooling run's are kept beside the governor log, so the next landing's sentence names its delta (a mapped subset's CPU
 shows in the Outcome only). It selects the tests by main's pytest settings, never the PR's own (a PR's `testpaths` could hollow the run).
 """
 # `--dry-run` is the landing preview: every check runs and what it would do prints; nothing is written.
 # Before merging, main must still be the tip it tested, and the merge pins the head with --match-head-commit, so nothing untested lands.
-# The merge deletes only the REMOTE head branch: the goal's branch has no worktree. A fork PR's head is not ours to delete.
+# The merge goes first and the PR's body after it: a merge gh refuses leaves nothing written, and the edit budget whole for the rerun.
 
 from __future__ import annotations
 
 import ast
 import json
 import re
+import shlex
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pr_door
+import pr_open
 import tooling_map
-from pr_door import (HERE, MAX_BODY_EDITS, NEUTRAL, Proc, Refusal, Scratch, Shell, Signals, Usage, edits_spent, emit, hold_line,
-                     lf, lines_under, need, ran, relay, word_count)
+from pr_door import (HERE, LANDING_SLOT, MAX_BODY_EDITS, NEUTRAL, Proc, Refusal, Scratch, Shell, Signals, Usage, closing, edits_spent, emit,
+                     hold_line, lf, need, relay, word_count)
 
 # The two groups of the suite, as `-m` expressions (a second -m replaces addopts' own).
 PRODUCT_MARK = 'not tooling and not real_inference'
@@ -38,15 +42,13 @@ GROUPS = ("product", "tooling")  # tests/budget.py's two groups
 # The referee layer, as git pathspecs from the root: what hooks and doors run from the main checkout.
 REFEREE_PATHS = ("scripts", ".githooks", ".claude", ".mcp.json", "kinds.toml")
 MAX_DECISION_WORDS = 300
-CPU_FLAG_PERCENT = 85  # a group above this share of its budget is listed in the Danger section
+CPU_FLAG_PERCENT = 85  # a group above this share of its budget is printed to the governor
 HOLD_LABEL = "needs-maintainer"
-# What --outcome takes; a body carries it with the CPU of the groups the landing ran (a body landed before has none).
-# scripts/mainaudit.py reads BODY_OUTCOME_RE from this text, so both stay one quoted string with no escapes.
+# What --outcome takes; the Verified line carries it with the CPU of the groups the landing ran.
 OUTCOME_RE = '^Outcome: findings=[0-9]+ bounces=[0-9]+ mutation=(killed|survived|none) fixes=([0-9]+|-) minutes=[0-9]+$'
-BODY_OUTCOME_RE = '^Outcome: findings=[0-9]+ bounces=[0-9]+ mutation=(killed|survived|none) fixes=([0-9]+|-) minutes=[0-9]+(?: tooling=(?:[0-9]+[.][0-9]|-) product=(?:[0-9]+[.][0-9]|-))?$'
+NOT_HELD = "Not held: no decision question applies."  # what a landing with no question leaves in `## Decision`
 MEMBER_KINDS = ("adapters", "providers")  # the connector kinds the workspace has (pyproject.toml; tests/test_pr_land.py keeps them equal)
 CPU_FILE = "landing-cpu.jsonl"  # beside the governor log: one line per landing
-BRANCH_REF = "repos/{owner}/{repo}/git/refs/heads/"  # gh fills the owner and repo
 
 USAGE = """usage:
   pr-land.sh <pr> --outcome "<line>" [--dry-run]
@@ -115,33 +117,51 @@ def check_decision(path: str, text: str) -> None:
         raise Refusal(f"{path} must hold one each of {want.replace(' ', ', ')} at the start of a line, in that order.")
     if word_count(text) > MAX_DECISION_WORDS:
         raise Refusal(f"the decision is over {MAX_DECISION_WORDS} words: the maintainer reads it, so cut it to what decides.")
+    if heading := next((line for line in text.split("\n") if re.match(r" {0,3}#{1,6}(?:[ \t]|$)", line)), None):
+        raise Refusal(f"{path} has a line that is a markdown heading ({heading.strip()!r}): it would open a section of the PR body, so cut its `#`.")
 
 
 # --- the PR body ---------------------------------------------------------------------------------------
 
 
-def body_set(body: str, section: str, label: str, value: str) -> str | None:
-    """The body with the value of the first `<label>: ...` line under `## <section>` replaced; None when there is none,
-    so a body this door did not write refuses instead of passing. The text goes in as it is, backslashes included."""
-    out, inside, done = [], False, False
-    for line in body.split("\n"):
-        if line.startswith("## "):
-            inside = line == f"## {section}"
-        if inside and not done and line.startswith(f"{label}: "):
-            line, done = f"{label}: {value}", True
-        out.append(line)
-    return "\n".join(out).rstrip("\n") if done else None
+def _shape(body: str):
+    """(lines, d, v): where `## Decision` and `## Verified` sit in a body this door wrote, else None. Such a body starts `Refs #N` (the goal
+    report and the goal end's citations find a goal's PRs by that line), holds a line in `## Decision`, and has `## Verified` next, with a line."""
+    lines = body.split("\n")
+    try:
+        d, v = lines.index("## Decision"), lines.index("## Verified")
+    except ValueError:
+        return None
+    between = lines[d + 1:v]
+    sound = (re.fullmatch(r"Refs #[0-9]+", lines[0]) and any(line.strip() for line in between) and not any(line.startswith("## ") for line in between)
+             and v + 1 < len(lines) and lines[v + 1].strip() and not lines[v + 1].startswith("## "))
+    return (lines, d, v) if sound else None
 
 
-def body_without(body: str, section: str) -> str:
-    """The body without one `## <section>` (heading and lines, up to the next heading)."""
-    out, skip = [], False
-    for line in body.split("\n"):
-        if line.startswith("## "):
-            skip = line == f"## {section}"
+def is_held(body: str) -> bool:
+    """Did a landing hold this body? What the door wrote into `## Decision` says so: it is neither the slot nor the not-held sentence. The label
+    is only the mark you can see: an agent may remove it, and the guard refuses a raw edit of the body."""
+    lines, d, v = _shape(body)
+    return [line for line in lines[d + 1:v] if line.strip()] not in ([LANDING_SLOT], [NOT_HELD])
+
+
+def landed_body(body: str, verified: str, decision: str, decided: list[str]) -> str | None:
+    """The body with the real decisions (`## Decided`: the issue's lines as they are now, none when it holds none), `## Decision` (the landing's
+    lines alone: the slot, or what an earlier landing wrote) and the one line under `## Verified` replaced; None for a body this door did not
+    write, so it refuses instead of passing. The text goes in as it is, backslashes included."""
+    shape = _shape(body)
+    if shape is None:
+        return None
+    lines, d, v = shape
+    kept, skip = [], False
+    for line in lines[:d]:  # everything before `## Decision`, but for an earlier `## Decided`
+        skip = line == "## Decided" or (skip and not line.startswith("## "))
         if not skip:
-            out.append(line)
-    return "\n".join(out).rstrip("\n")
+            kept.append(line)
+    while kept and not kept[-1].strip():
+        kept.pop()
+    ruled = ["## Decided", *decided, ""] if decided else []
+    return "\n".join([*kept, "", *ruled, "## Decision", *decision.split("\n"), "", lines[v], verified, *lines[v + 2:]])
 
 
 # --- the PR's shape and checks -------------------------------------------------------------------------
@@ -150,9 +170,11 @@ def body_without(body: str, section: str) -> str:
 @dataclass
 class View:
     sha: str
-    head: str
-    cross: bool
+    title: str  # the squash commit's subject
     body: str
+    held: bool  # a landing held it: its body says so (`is_held`), or it carries the hold label
+    repo: str  # owner/name, from the PR's URL: the maintainer's ready command names it ("" when the URL is no PR's)
+    goal: str  # the goal issue's number, from the body's first line
 
 
 def _or(value, default):
@@ -171,16 +193,16 @@ def check_view(pr: str, text: str) -> View:
     except ValueError:
         view = None
     if not isinstance(view, dict):
-        raise Refusal(f"could not read PR #{pr}.")
+        raise Refusal(f"could not read PR #{pr}: gh's answer is not a JSON object.")
     commits = len(_or(view.get("commits"), []))
     if commits < 1:
         raise Refusal(f"PR #{pr} has {commits} commits; a goal's PR holds at least one unit commit.")
     base = view.get("baseRefName")
     if base != "main":
         raise Refusal(f"PR #{pr} targets '{_jq(base)}', not main.")
-    head = _or(view.get("headRefName"), "")
-    if not head:
-        raise Refusal(f"PR #{pr} reports no head branch.")
+    title = _or(view.get("title"), "")
+    if not (isinstance(title, str) and title.strip()):
+        raise Refusal(f"PR #{pr} reports no title: the squash commit's subject is the PR's title.")
     mergeable = view.get("mergeable")
     if mergeable != "MERGEABLE":
         raise Refusal(f"PR #{pr} is not mergeable (GitHub says: {_jq(mergeable)}).")
@@ -193,12 +215,12 @@ def check_view(pr: str, text: str) -> View:
     if bad:
         raise Refusal(f"PR #{pr} has checks that are not SUCCESS:\n" + "\n".join(bad))
     body = lf(str(_or(view.get("body"), ""))).rstrip("\n")
-    # The body must be one pr-open.sh wrote.
-    for section, label in (("Verified", "Gate"), ("Verified", "Outcome"), ("Danger", "Authority"), ("Danger", "Harm estimate"), ("Danger", "Governor")):
-        if body_set(body, section, label, "x") is None:
-            raise Refusal(f"PR #{pr}'s body has no '{label}:' line under '## {section}': pr-open.sh did not write it.\n"
-                          "  A goal's PR is opened with scripts/pr-open.sh <goal> --open, which generates the body.")
-    return View(sha, head, bool(_or(view.get("isCrossRepository"), False)), body)
+    if landed_body(body, "x", "x", []) is None:  # the body must be one pr-open.sh wrote
+        raise Refusal(f"PR #{pr}'s body lacks the first line `Refs #N`, a '## Decision' section, or a line under the '## Verified' after it: pr-open.sh did not write it.\n"
+                      "  A goal's PR is opened with scripts/pr-open.sh <goal> --open, which generates the body.")
+    labels = [label.get("name") for label in _or(view.get("labels"), []) if isinstance(label, dict)]
+    where = re.fullmatch(r"https://[^/]+/([^/]+/[^/]+)/pull/[0-9]+", str(_or(view.get("url"), "")))
+    return View(sha, title, body, HOLD_LABEL in labels or is_held(body), where[1] if where else "", body.split("\n", 1)[0].removeprefix("Refs #"))
 
 
 def check_edits(pr: str, spent: int) -> None:
@@ -241,20 +263,15 @@ def read_signals(pr: str, text: str) -> Signals:
     return found
 
 
-def is_held(body: str) -> bool:
-    """A body the door wrote as held stays held: the maintainer's merge lands it."""
-    return any(line.startswith("Governor: held for the maintainer") for line in body.split("\n"))
-
-
 def decide_mode(pr: str, args: Args, holds: list, held: bool) -> str:
-    """record, hold or land (what danger.py flags decides no mode); a held body is merged by the maintainer, never landed here."""
+    """record, hold or land (what danger.py flags decides no mode); a held PR (it carries the hold label) is merged by the maintainer, never landed here."""
     if args.record:
         return "record"
     if holds:
         return "hold"
     if held:
         raise Refusal(f"PR #{pr} was held for the maintainer and nothing the code reads holds it now: "
-                      "the governor does not land it, the maintainer merges it once they have answered.")
+                      "the governor does not land it, the maintainer merges it with the command the hold printed once they have answered.")
     return "land"
 
 
@@ -352,23 +369,10 @@ def flag_sentence_of(flags: list[str]) -> str:
     return "; ".join(flag for flag in flags if flag.strip())
 
 
-def verdict_of(mode: str, flag_sentence: str) -> str:
-    """The Governor line of the Danger section: how the PR ended, and what danger.py flagged (listed, no label)."""
-    listed = f"; review triggers: {flag_sentence}" if flag_sentence else ""
-    if mode == "land":
-        return "landed by governor under docs/protocols/module-routine.md" + listed
-    return "held for the maintainer, who merges (docs/protocols/module-routine.md)"
-
-
-def decision_of(mode: str, hold_lines: str, flag_sentence: str, decision_text: str) -> str:
-    """The Decision a landing leaves (the goal report reads it): a PR is never left with a pending slot."""
-    listed = f"Review triggers: {flag_sentence}." if flag_sentence else ""
-    recorded = decision_text.rstrip("\n")
-    if mode == "hold":
-        return hold_lines + (f"\n{listed}" if listed else "")
-    if mode == "record":
-        return (f"{hold_lines}\n" if hold_lines else "") + recorded + (f"\n{listed}" if listed else "")
-    return f"Not held: no decision question applies. {listed}" if listed else "Not held: no decision question applies and no review trigger fired."
+def decision_of(mode: str, hold_lines: str, decision_text: str) -> str:
+    """What `## Decision` holds after a landing (the goal report reads it): a line each, none blank, never a pending slot."""
+    text = {"hold": hold_lines, "record": f"{hold_lines}\n{decision_text}", "land": NOT_HELD}[mode]
+    return "\n".join(line for line in text.split("\n") if line.strip())
 
 
 def labels_of(mode: str) -> list[str]:
@@ -376,34 +380,23 @@ def labels_of(mode: str) -> list[str]:
     return ["--add-label", HOLD_LABEL] if mode in ("hold", "record") else []
 
 
-def landed_body(body: str, *, gate: str, outcome: str, verdict: str, signals: Signals, decision: str) -> str:
-    """The PR body the door writes: Gate, Outcome and Governor replaced, the signals refreshed, the Decision rewritten
-    (the governor's `Ruling:` lines stay)."""
-    rulings = "\n".join(lines_under(body, "Decision", "Ruling: "))
-    out = body_set(body, "Verified", "Gate", gate)
-    out = body_set(out, "Verified", "Outcome", outcome.removeprefix("Outcome: "))
-    out = body_set(out, "Danger", "Governor", verdict)
-    out = body_set(out, "Danger", "Authority", signals.authority.removeprefix("Authority: "))
-    out = body_set(out, "Danger", "Harm estimate", signals.harm.removeprefix("Harm estimate: "))
-    return f"{body_without(out, 'Decision')}\n\n## Decision\n{rulings + chr(10) if rulings else ''}{decision}".rstrip("\n")
-
-
 def hold_lines_of(holds: list) -> str:
     return "\n".join(hold_line(letter, sentence) for letter, sentence in holds if f"{letter}{sentence}".strip())
 
 
-def dry_run(pr: str, mode: str, *, gate: str, outcome: str, verdict: str, signals: Signals, hold_lines: str, flag_sentence: str,
-            labels: list, merge_cmd: str, cross: bool, head: str) -> list[str]:
-    """What a dry run prints: the landing, written nowhere."""
-    lines = [f"pr-land: dry run — every check passed for PR #{pr} ({mode}). Would:", f"  body:    Gate: {gate}", f"           {outcome}",
-             f"           Governor: {verdict}", f"  signals: {signals.authority}", f"           {signals.harm}"]
-    lines += [f"  hold:    {line}" for line in hold_lines.split("\n") if hold_lines]
-    lines += [f"  triggers: {flag_sentence}"] if flag_sentence else []
+def signal_lines(signals: Signals, flag_sentence: str) -> list[str]:
+    """What the governor sees of a landing and no body carries: the authority and harm signals, and what danger.py and the CPU flag name."""
+    return [f"  signals: {signals.authority}", f"           {signals.harm}", *([f"  triggers: {flag_sentence}"] if flag_sentence else [])]
+
+
+def dry_run(pr: str, mode: str, *, verified: str, decision: str, labels: list, merge_cmd: str, described: Path) -> list[str]:
+    """What a dry run prints, besides the signals: the landing, written nowhere."""
+    lines = [f"pr-land: dry run — every check passed for PR #{pr} ({mode}). Would:", f"  verified: {verified}",
+             *(f"  decision: {line}" for line in decision.split("\n"))]
     lines += [f"  labels:  {' '.join(labels)}"] if labels else []
-    if mode in ("hold", "record"):
-        return lines + [f"  record:  the maintainer then runs: {merge_cmd}"]
-    return lines + [f"  merge:   {merge_cmd}",
-                    f"  keep:    {head} (fork branch, not ours)" if cross else f"  delete:  gh api -X DELETE {BRANCH_REF}{head}"]
+    if mode == "land":
+        return lines + [f"  merge:   {merge_cmd}"]
+    return lines + [f"  write:   {described}", f"  record:  the maintainer then runs: {merge_cmd}"]
 
 
 # --- the landing ---------------------------------------------------------------------------------------------
@@ -424,8 +417,9 @@ class Landing:
         emit(sys.stdout, text + "\n")
 
     def group(self, *argv: str, failing: str) -> str:
-        """One suite run in the tree. A caller's venv must not leak in: the tree gets its own .venv from the cache."""
-        env = {k: v for k, v in self.shell.env.items() if k not in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT")}
+        """One suite run in the tree. A caller's venv must not leak in: the tree gets its own .venv from the cache. Nor does
+        DOOR_UV, the wrapper's name for the runner: a test of the doors would take it over the stub it was given."""
+        env = {k: v for k, v in self.shell.env.items() if k not in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "DOOR_UV")}
         env["LOOM_SUITE_REPORT"] = "1"  # tests/budget.py: the CPU line for a partial run too (the mapped tooling files)
         done = self.shell.run([self.shell.uv_bin, "run", "--offline", *argv], cwd=self.wt, env=env, merge=True)
         if done.returncode:
@@ -479,13 +473,17 @@ class Landing:
         # --- what the PR changes: the paths pick the suite groups and the member suites; danger.py reads what they mean.
         listed = shell.gh("pr", "diff", pr, "--name-only")
         if listed.returncode:
+            emit(sys.stderr, listed.stderr)
             raise Refusal(f"could not read the diff of PR #{pr}.")
         own = [name for name in listed.stdout.split("\n") if name]
-        fetched = shell.gh("pr", "view", pr, "--json", "commits,baseRefName,headRefName,headRefOid,isCrossRepository,mergeable,statusCheckRollup,body")
+        fetched = shell.gh("pr", "view", pr, "--json", "commits,baseRefName,headRefOid,mergeable,statusCheckRollup,body,title,url,labels")
         if fetched.returncode:
+            emit(sys.stderr, fetched.stderr)
             raise Refusal(f"could not read PR #{pr}.")
         self.view = view = check_view(pr, fetched.stdout)
         check_edits(pr, edits_spent(shell, pr))
+        # The real decisions are the issue's as they are now: one added since `--open` reaches main's message.
+        self.decided = pr_open.decided_of(pr_open.read_issue(shell, view.goal).body)
 
         # --- the main checkout holds nothing untracked outside the allowlist (kinds.toml [tree], ADR 0014).
         if not shell.which("uv"):
@@ -524,7 +522,7 @@ class Landing:
         if fork.returncode:
             raise Refusal(f"could not find where PR #{pr} forked from main ({base}).")
         self.fork = fork.stdout.strip()
-        # The goal's commits go onto main's tip in branch order, as the rebase merge will put them.
+        # The goal's commits go onto main's tip in branch order: the tree the squash merge will make.
         picked = shell.git("-C", str(self.wt), "-c", "user.name=pr-land", "-c", "user.email=pr-land@localhost", "cherry-pick", f"{self.fork}..{sha}")
         if picked.returncode:
             relay(Proc(0, "", picked.stdout + picked.stderr))
@@ -544,8 +542,9 @@ class Landing:
             if each.returncode:
                 raise Refusal("could not compute the holds and flags (scripts/danger.py).")
             read_signals(pr, each.stdout.rstrip("\n"))
-        held = is_held(view.body)
-        mode = decide_mode(pr, args, signals.holds, held)
+        mode = decide_mode(pr, args, signals.holds, view.held)
+        if mode != "land" and not view.repo:
+            raise Refusal(f"PR #{pr} reports no repository URL, so the maintainer's ready command cannot name it (gh pr merge -R).")
         # The budgets as main has them (this checkout may be stale on tests/budget.py): the PR's copy is never the line it is measured against.
         budgets = read_budgets(self.main_text("tests/budget.py", "what a group spent against"))
         everything = self.changed(own)  # the PR's diff, then what main gained since its merge base: asked before any suite runs
@@ -589,48 +588,65 @@ class Landing:
         if green:
             gate += f"; member suites green:{green}"
 
-        # --- the CPU flags, the body, then land
+        # --- the CPU flags, the description, then land or hold
         log_file = cpu_log(shell.env)
         # A mapped subset's tooling CPU is no figure of the group: the Outcome shows it, only a whole-group run is judged and kept.
         judged = {**figures, "tooling": figures["tooling"] if picked_tests.whole else None}
-        flags = signals.flags + cpu_flags(judged, budgets, last_figures(log_file))
-        flag_sentence = flag_sentence_of(flags)
+        flag_sentence = flag_sentence_of(signals.flags + cpu_flags(judged, budgets, last_figures(log_file)))
         if self.main_tip() != base:
             raise Refusal("main moved during the run; re-run pr-land.")
-        verdict = verdict_of(mode, flag_sentence)
-        outcome = args.outcome + cpu_tail(figures)
-        hold_lines = hold_lines_of(signals.holds)
-        labels = labels_of(mode)
-        new_body = landed_body(view.body, gate=gate, outcome=outcome, verdict=verdict, signals=signals,
-                               decision=decision_of(mode, hold_lines, flag_sentence, self.decision))
-        merge_cmd = f"gh pr merge {pr} --rebase --match-head-commit {sha}"
+        verified, hold_lines, labels = f"{gate}. {args.outcome}{cpu_tail(figures)}", hold_lines_of(signals.holds), labels_of(mode)
+        decision = decision_of(mode, hold_lines, self.decision)
+        new_body = landed_body(view.body, verified, decision, self.decided)  # the one text: the PR's body, and the squash commit's message
+        if found := closing(f"{view.title}\n{new_body}"):
+            raise Refusal(f"the description says '{found}', and GitHub would close that issue when the goal merges: say `Refs #N`.")
+        described = log_file.with_name(f"landing-{re.sub('[^A-Za-z0-9._-]', '-', view.repo)}-{pr}.md")  # a hold's, for the maintainer's merge: per repository
+        subject, pin = shlex.quote(view.title), f"--match-head-commit {sha}"
+        ready = f"gh pr merge {pr} -R {shlex.quote(view.repo)} --squash --subject {subject} --body-file {shlex.quote(str(described))} {pin}"
         if args.dry:
-            for line in dry_run(pr, mode, gate=gate, outcome=outcome, verdict=verdict, signals=signals, hold_lines=hold_lines,
-                                flag_sentence=flag_sentence, labels=labels, merge_cmd=merge_cmd, cross=view.cross, head=view.head):
+            for line in (*dry_run(pr, mode, verified=verified, decision=decision, labels=labels, described=described,
+                                  merge_cmd=ready if mode != "land" else f"gh pr merge {pr} --squash --subject {subject} --body <the description above> {pin}"),
+                         *signal_lines(signals, flag_sentence)):
                 self.say(line)
             return 0
+        for line in signal_lines(signals, flag_sentence):
+            self.say(line)
+        if mode == "land":
+            merged = shell.gh("pr", "merge", pr, "--squash", "--subject", view.title, "--body", new_body, "--match-head-commit", sha)
+            relay(merged)
+            if merged.returncode == 124:  # pr_door stopped a gh that never answered: the merge may have gone through
+                raise Refusal(f"gh pr merge timed out (above): PR #{pr} may have merged, and this door wrote nothing. Look at it: if it merged, close its "
+                              f"citations with `scripts/govlog.py cite --pr {pr} --text '<its body>'`; if not, rerun.")
+            if merged.returncode:
+                raise Refusal(f"gh pr merge failed (exit {merged.returncode}, above): nothing was written. Look at PR #{pr} before rerunning, "
+                              "in case the merge went through.")
+            edited = shell.gh("pr", "edit", pr, "--body", new_body)
+            emit(sys.stderr, edited.stderr)
+            self.after_merge(view, base, judged, log_file, new_body)
+            self.say(f"pr-land: PR #{pr} landed as one squash commit.")
+            if edited.returncode:
+                raise Refusal(f"PR #{pr} landed, and its commit carries the description, but its body could not be rewritten to match: set it by hand.")
+            return 0
+        try:
+            described.parent.mkdir(parents=True, exist_ok=True)
+            described.write_text(new_body, encoding="utf-8", errors="surrogateescape")
+        except OSError as exc:
+            raise Refusal(f"could not write the description to {described} ({exc.strerror or exc}) — nothing was written.")
         edited = shell.gh("pr", "edit", pr, "--body", new_body, *labels)
         emit(sys.stderr, edited.stderr)
         if edited.returncode:
+            described.unlink(missing_ok=True)
             raise Refusal(f"could not write PR #{pr}'s body and labels — nothing was merged.")
-        if mode == "record":
-            self.say(f"pr-land: PR #{pr} recorded; it waits for the maintainer.")
-            self.say(f"  {merge_cmd}")
-            return 0
+        self.say(f"pr-land: PR #{pr} recorded; it waits for the maintainer." if mode == "record" else f"pr-land: PR #{pr} held for the maintainer:")
         if mode == "hold":
-            self.say(f"pr-land: PR #{pr} held for the maintainer:")
             self.say("\n".join(f"  {line}" for line in hold_lines.split("\n")))
-            self.say(f"  {merge_cmd}")
-            return 0
-        ran(shell.gh("pr", "merge", pr, "--rebase", "--match-head-commit", sha))
-        self.after_merge(view, base, judged, log_file, new_body)
-        self.say(f"pr-land: PR #{pr} landed{f' (review triggers: {flag_sentence})' if flag_sentence else ''}.")
+        self.say(f"  {ready}")
         return 0
 
     def after_merge(self, view: View, base: str, figures: dict, log_file: Path, new_body: str) -> None:
         """The PR has landed. Its figures are kept for the next landing's delta, and every `govlog <id>` in its body or
         commit message closes that finding or blocker (govlog.py cite, goal-loop.md). A log that cannot be written never
-        un-merges: a warning. A hold the maintainer merges is read by the main audit."""
+        un-merges: a warning. A hold the maintainer merges is closed at the goal's end (`run stop --reason done`)."""
         shell, pr = self.shell, self.pr
         try:
             record_figures(log_file, pr, view.sha, base, figures)
@@ -647,9 +663,6 @@ class Landing:
             relay(cited)
             if cited.returncode:
                 emit(sys.stderr, f"pr-land: PR #{pr} landed, but the entries it cites were not closed; run: scripts/govlog.py cite --pr {pr} --text '<its body>'\n")
-        if not view.cross:
-            if shell.gh("api", "-X", "DELETE", BRANCH_REF + view.head).returncode:
-                raise Refusal(f"PR #{pr} landed, but deleting remote branch '{view.head}' failed — delete it by hand.")
 
 
 def read_text(path: str) -> str | None:

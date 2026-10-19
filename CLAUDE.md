@@ -30,7 +30,7 @@ what code, hooks or docs already own.
 
 ## Review & commit gate
 - Work runs by `docs/protocols/module-routine.md` and ADR 0015: lane workers, one commit
-  per unit on a goal branch, one PR per goal, rebase-merged at demo acceptance. A unit
+  per unit on a goal branch, one PR per goal, squash-merged at demo acceptance. A unit
   lands on its tests alone; code decides which earns one blind review or a plain question
   for the maintainer (the routine's Landing section).
 - Agents never run `git commit`, `git push`, `gh pr create` or `gh pr merge` raw

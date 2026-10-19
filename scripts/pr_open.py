@@ -1,12 +1,14 @@
 """pr_open — the one door for a goal's work to reach its branch on origin, and for the goal's PR to open.
 
 Run through scripts/pr-open.sh (the name scripts/tracker-guard.sh denies raw `gh pr create` for) from a unit's worktree. A unit is one
-commit: the staged change, committed with its suite, mutation and rulings as trailer lines (`Unit: <its branch>` finds it again), put on
+commit: the staged change, committed with its suite and mutation as trailer lines (`Unit: <its branch>` finds it again), put on
 the tip of the goal's branch `goal/<N>-<slug>` (a goal's first unit makes it from main) and pushed with --force-with-lease; no PR opens.
 The covered checklist lines are ticked on the goal issue through tracker.sh and the unit's review verdict is printed (scripts/danger.py
 over that unit's diff alone). `--amend` replaces the unit's commit and replays the ones above it. `--open` opens the goal's PR once, when
-every line is ticked, with a generated body that says `Refs #N`; after it a new unit is refused and an amend regenerates the body. A header
-the diff contradicts is refused, and so is a unit that touches how we work unless the goal carries the `gates` label.
+every line is ticked, with a generated body: `Refs #N`, what Loom now does (the checklist), the goal issue's `## Decided` lines, a
+`## Decision` slot for the landing's lines, one Verified line; nothing per unit, so an amend leaves the body alone. pr-land.sh squash-merges
+that body as main's one commit, the Decided lines read from the issue again.
+A header the diff contradicts is refused, and so is a unit that touches how we work unless the goal carries the `gates` label.
 """
 
 from __future__ import annotations
@@ -21,14 +23,12 @@ from typing import NamedTuple
 import danger
 import pr_door
 import tracker
-from pr_door import (MAX_BODY_EDITS, NEUTRAL, Failed, Proc, Refusal, Scratch, Shell, Signals, Usage, edits_spent, hold_line, lf, lines_under,
-                     need, ran, relay, text_of, word_count)
+from pr_door import (LANDING_SLOT, VERIFIED_SLOT, Failed, Proc, Refusal, Scratch, Shell, Signals, Usage, closing, hold_line, lf, need, ran, relay,
+                     text_of, word_count)
 
 GATES_LABEL = "gates"
 MAIN = "main"
 MAX_COVERS = 8
-MAX_RULINGS = 4
-MAX_RULING = 200
 MAX_WRITTEN_WORDS = 250
 MAX_SUITE = 120
 MAX_MUTATION = 200
@@ -37,15 +37,13 @@ MAX_COMMIT_WORDS = 120  # .githooks/commit-msg `_MAX_BODY_WORDS`: the hook count
 MAX_SLUG = 40
 
 USAGE = """usage:
-  pr-open.sh <issue-number> --msg-file <f> --suite <line> --mutation <line> --covers <line> [--covers <line> ...]
-             [--ruling <line> ...] [--amend]
+  pr-open.sh <issue-number> --msg-file <f> --suite <line> --mutation <line> --covers <line> [--covers <line> ...] [--amend]
     publish a unit: commit the staged change, put the commit on the goal branch, push it, tick the covered lines.
     --suite:       the result of the tests run on the change (the landing runs the full suite), e.g. "212 passed".
     --mutation:    the one change that made your main test fail, and the test.
     --covers:      a checklist line of the goal issue this unit finishes (up to 8), whole or its start; an --amend needs none.
-    --ruling:      a ruling the governor gave on this unit, one line, verbatim (up to 4); the goal's PR lists it.
     --amend:       rework a bounced unit: replace its commit on the goal branch, keep the commits above it.
-    The written parts (--covers, the commit body, --ruling) are capped together in words (MAX_WRITTEN_WORDS, above).
+    The written parts (--covers, the commit body) are capped together in words (MAX_WRITTEN_WORDS, above).
   pr-open.sh <issue-number> --open     open the goal's PR, once, when every checklist line is ticked; its body is generated.
 """
 
@@ -59,10 +57,6 @@ class Args:
     suite: str = ""
     mutation: str = ""
     covers: list[str] = field(default_factory=list)
-    rulings: list[str] = field(default_factory=list)
-
-
-_LISTS = {"--covers": "covers", "--ruling": "rulings"}
 
 
 def parse(argv: list[str]) -> Args:
@@ -75,12 +69,12 @@ def parse(argv: list[str]) -> Args:
     for flag in rest:
         if flag in ("--amend", "--open"):
             setattr(args, flag[2:], True)
-        elif flag in ("--msg-file", "--suite", "--mutation", *_LISTS):
+        elif flag in ("--msg-file", "--suite", "--mutation", "--covers"):
             value = next(rest, None)
             if value is None:
                 raise Usage
-            if flag in _LISTS:
-                getattr(args, _LISTS[flag]).append(value)
+            if flag == "--covers":
+                args.covers.append(value)
             else:
                 setattr(args, flag[2:].replace("-file", ""), value)
         else:
@@ -97,7 +91,7 @@ def check_args(args: Args, is_file) -> None:
     """The refusals that need no repository, in the order the door gives them. `is_file` says whether a path is a file."""
     if args.open:
         given = [flag for flag, value in (("--msg-file", args.msg), ("--suite", args.suite), ("--mutation", args.mutation),
-                                          ("--covers", args.covers), ("--ruling", args.rulings), ("--amend", args.amend)) if value]
+                                          ("--covers", args.covers), ("--amend", args.amend)) if value]
         if given:
             raise Refusal(f"--open opens the goal's PR from the issue and its branch: it takes no other flag (given: {', '.join(given)}).")
         return
@@ -111,11 +105,10 @@ def check_args(args: Args, is_file) -> None:
     if not args.mutation:
         raise Refusal('--mutation "<line>" is required: the one change that made your main test fail, and the test.')
     one_line("--mutation", args.mutation, MAX_MUTATION)
-    for flag, lines, cap, most in (("--covers", args.covers, MAX_COVER, MAX_COVERS), ("--ruling", args.rulings, MAX_RULING, MAX_RULINGS)):
-        for line in lines:
-            one_line(flag, line, cap)
-        if len(lines) > most:
-            raise Refusal(f"{flag} is given {len(lines)} times, cap is {most}: a unit finishes a few checklist lines and carries a few rulings.")
+    for line in args.covers:
+        one_line("--covers", line, MAX_COVER)
+    if len(args.covers) > MAX_COVERS:
+        raise Refusal(f"--covers is given {len(args.covers)} times, cap is {MAX_COVERS}: a unit finishes a few checklist lines.")
     if not args.covers and not args.amend:
         raise Refusal('--covers "<checklist line>" is required: which line(s) of the goal issue this unit finishes.')
 
@@ -140,33 +133,26 @@ def change_of(message: str) -> str:
     return "\n".join(lines[blank + 1:])
 
 
-def check_written(covers: list[str], change: str, rulings: list[str]) -> None:
-    c, ch, r = word_count(*covers), word_count(change), word_count(*rulings)
-    if c + ch + r > MAX_WRITTEN_WORDS:
-        raise Refusal(f"the unit's written parts are {c + ch + r} words, cap is {MAX_WRITTEN_WORDS} (Covers {c}, Change {ch}, Rulings {r}).\n"
-                      "  The Unit, Suite and Mutation lines the door adds are not counted here: cut the commit body, the covers or the rulings.")
-
-
-def merge_rulings(kept: list[str], new: list[str]) -> list[str]:
-    merged = kept + [line for line in new if line not in kept]
-    if len(merged) > MAX_RULINGS:
-        raise Refusal(f"the unit would carry {len(merged)} rulings, cap is {MAX_RULINGS}: a unit carries a few rulings.")
-    return merged
+def check_written(covers: list[str], change: str) -> None:
+    c, ch = word_count(*covers), word_count(change)
+    if c + ch > MAX_WRITTEN_WORDS:
+        raise Refusal(f"the unit's written parts are {c + ch} words, cap is {MAX_WRITTEN_WORDS} (Covers {c}, Change {ch}).\n"
+                      "  The Unit, Suite and Mutation lines the door adds are not counted here: cut the commit body or the covers.")
 
 
 def compose_message(message: str, args: Args, unit: str) -> str:
-    """The commit as it lands: the worker's message, then one paragraph of trailer lines the goal PR's body is generated from."""
-    lines = [f"Unit: {unit}", f"Suite: {args.suite.strip()}", f"Mutation: {args.mutation.strip()}", *(f"Ruling: {r.strip()}" for r in args.rulings)]
+    """The commit as it lands on the goal branch: the worker's message, then one paragraph of trailer lines (`Unit:` finds it again)."""
+    lines = [f"Unit: {unit}", f"Suite: {args.suite.strip()}", f"Mutation: {args.mutation.strip()}"]
     return re.sub(r"\A(?:[ \t\v\f]*\n)+", "", message).rstrip() + "\n\n" + "\n".join(lines) + "\n"
 
 
 def check_composed(composed: str) -> None:
-    """The commit as it will land: its words, and no closing keyword (a rebase merge keeps it, and GitHub closes the issue it names)."""
+    """The commit as it will land on the goal branch: its words, and no closing keyword (GitHub closes the issue a merged commit names)."""
     if (words := word_count(composed.split("\n", 1)[1])) > MAX_COMMIT_WORDS:
-        raise Refusal(f"the commit body is {words} words with the Unit, Suite, Mutation and Ruling lines the door adds, cap is "
+        raise Refusal(f"the commit body is {words} words with the Unit, Suite and Mutation lines the door adds, cap is "
                       f"{MAX_COMMIT_WORDS} (.githooks/commit-msg): cut {words - MAX_COMMIT_WORDS} words from it.")
-    if found := re.search(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b[ \t]*:?[ \t]*(?:[\w.-]+/[\w.-]+)?#[0-9]+", composed):
-        raise Refusal(f"the commit message says '{found[0]}', and GitHub would close that issue when the goal's PR merges: say `Refs #N`.")
+    if found := closing(composed):
+        raise Refusal(f"the commit message says '{found}', and GitHub would close that issue when the goal's PR merges: say `Refs #N`.")
 
 
 _TRAILER = re.compile(r"([A-Za-z][A-Za-z-]*): (.*\S)[ \t]*")
@@ -186,13 +172,12 @@ class UnitCommit:
     unit: str = ""
     suite: str = ""
     mutation: str = ""
-    rulings: list[str] = field(default_factory=list)
 
 
 def unit_commit(sha: str, message: str) -> UnitCommit:
     trailers = trailers_of(message)
     first = lambda key: next((value for name, value in trailers if name == key), "")  # noqa: E731
-    return UnitCommit(sha, header_of(message), first("Unit"), first("Suite"), first("Mutation"), [v for k, v in trailers if k == "Ruling"])
+    return UnitCommit(sha, header_of(message), first("Unit"), first("Suite"), first("Mutation"))
 
 
 def slug_of(title: str) -> str:
@@ -311,7 +296,6 @@ class Where(NamedTuple):
     tip: str  # "" before a goal's first unit
     target: str  # the ref a first publish lands on: the goal's tip, else main's
     mine: UnitCommit | None  # the unit's commit on the branch, for an --amend
-    pr: str = ""  # the goal's open PR, once --open has opened it
 
 
 def goal_pr(shell: Shell, goal: str, number: str) -> dict | None:
@@ -328,11 +312,9 @@ def locate(args: Args, shell: Shell, issue: Issue, unit: str) -> Where:
     found = remote_goal(shell, args.issue)
     goal, tip = found if found else (f"goal/{args.issue}-{slug_of(issue.title)}", "")
     target = f"origin/{goal}" if tip else f"origin/{MAIN}"
-    pr = str(opened["number"]) if (opened := goal_pr(shell, goal, args.issue)) else ""
-    if pr and not args.amend:
-        raise Refusal(f"goal #{args.issue} is demo-ready: every line is ticked and its PR #{pr} is open, so no new unit is published (an --amend reworks one).")
-    if pr and (spent := edits_spent(shell, pr)) >= MAX_BODY_EDITS - 1:
-        raise Refusal(f"PR #{pr}'s body already took {spent} of its {MAX_BODY_EDITS} edits, and the last is pr-land.sh's: the amend would leave it none.")
+    if (opened := goal_pr(shell, goal, args.issue)) and not args.amend:
+        raise Refusal(f"goal #{args.issue} is demo-ready: every line is ticked and its PR #{opened['number']} is open, so no new unit is published "
+                      "(an --amend reworks one).")
     units = [u for u in (read_units(shell, tip) if tip else []) if u.unit == unit]
     if not args.amend:
         if units:
@@ -345,12 +327,12 @@ def locate(args: Args, shell: Shell, issue: Issue, unit: str) -> Where:
         raise Refusal(f"--amend: origin holds no branch for goal #{args.issue}, so unit '{unit}' has no commit to rework.")
     if len(units) != 1:
         raise Refusal(f"--amend: {goal} holds {len(units)} commits of unit '{unit}'; an --amend replaces exactly one.")
-    return Where(goal, tip, target, units[0], pr)
+    return Where(goal, tip, target, units[0])
 
 
 def rebuild(shell: Shell, scratch: Scratch, unit: str, where: Where, commit: str) -> str:
     """`commit` cherry-picked onto the target, or folded into the unit's commit with the ones above replayed (--amend): a conflict refuses."""
-    goal, tip, target, mine, _ = where
+    goal, tip, target, mine = where
     scratch.add(mine.sha if mine else target)
     git = lambda *a: shell.git("-C", str(scratch.wt), *a)  # noqa: E731
 
@@ -382,16 +364,12 @@ def publish(args: Args, shell: Shell) -> None:
         raise Refusal("HEAD is detached — run from a unit's worktree on its branch.")
     if unit == MAIN:
         raise Refusal("refusing on main — publish from a unit's worktree branch.")
-    if not args.amend:
-        if shell.git("diff", "--cached", "--quiet").returncode == 0:
-            raise Refusal("nothing staged — stage the change first (git add).")
-        check_written(args.covers, change_of(message), args.rulings)  # before gh or origin are asked anything
+    if not args.amend and shell.git("diff", "--cached", "--quiet").returncode == 0:
+        raise Refusal("nothing staged — stage the change first (git add).")
+    check_written(args.covers, change_of(message))  # before gh or origin are asked anything
     issue = read_issue(shell, args.issue)
     with_ticks(issue.body, args.covers, args.issue)  # a covered line the issue does not hold refuses here, before anything is pushed
     where = locate(args, shell, issue, unit)
-    if args.amend:  # the rulings the unit's commit holds stay, and count
-        args.rulings = merge_rulings(where.mine.rulings, args.rulings)
-        check_written(args.covers, change_of(message), args.rulings)
     composed = compose_message(message, args, unit)
     check_composed(composed)
 
@@ -419,8 +397,6 @@ def publish(args: Args, shell: Shell) -> None:
         said = f"pr-open: {'amended' if args.amend else 'published'} unit '{unit}' as {unit_tip[:7]} on {where.goal}.\n"
         pr_door.emit(sys.stdout, said + "".join(f"{line}\n" for line in verdict_lines(signals)))
         tick(shell, scratch, args, unit, where.goal)
-        if where.pr:
-            refresh(shell, where, need(shell.git("-C", str(scratch.wt), "rev-parse", "HEAD")))
     finally:
         scratch.close()
 
@@ -436,37 +412,18 @@ def tick(shell: Shell, scratch: Scratch, args: Args, unit: str, goal: str) -> No
         raise Refusal(f"unit '{unit}' is on {goal}, but ticking its boxes on #{args.issue} failed: rerun with --amend and the same --covers to tick them.")
 
 
-def change_lines(units: list[UnitCommit]) -> list[str]:
-    return [f"- {u.subject} ({u.unit})" for u in units]
+def decided_of(body: str) -> list[str]:
+    """The goal issue's `## Decided` lines as typed (backslashes, `#N` and all): the real decisions its PR carries."""
+    return [line.rstrip() for line in tracker.section(body, ("decided",)) if tracker.states(line)]
 
 
-def verified_text(units: list[UnitCommit]) -> str:
-    return "".join(f"Suite: {u.suite} (unit {u.unit})\nMutation: {u.mutation} (unit {u.unit})\n" for u in units)
-
-
-def refresh_body(body: str, units: list[UnitCommit]) -> str:
-    """The goal PR's body with Change and Verified regenerated from the commits and their new rulings added to the Decision; the rest stays.
-    Each match starts a line, so a `Gate: ` inside a Suite line is no slot."""
-    kept = lines_under(body, "Decision", "Ruling: ")
-    added = "".join(f"{line}\n" for u in units for r in u.rulings if (line := f"Ruling: {r}") not in kept)
-    body = re.sub(r"(?ms)(^## Change\n).*?(\n\n^## Verified\n).*?(?=^Gate: )", lambda m: m[1] + "\n".join(change_lines(units)) + m[2]
-                  + verified_text(units), body, count=1)
-    return re.sub(r"(?m)^## Decision\n(?:Ruling: .*\n)*", lambda m: m[0] + added, body, count=1)
-
-
-def refresh(shell: Shell, where: Where, tip: str) -> None:
-    body = (gh_json(shell, "pr", "view", where.pr, "--json", "body") or {}).get("body")
-    if body is None or shell.gh("pr", "edit", where.pr, "--body", refresh_body(lf(body), read_units(shell, tip))).returncode:
-        raise Refusal(f"{where.goal} is amended, but PR #{where.pr}'s body could not be regenerated: tell the governor.")
-
-
-def compose_goal_body(number: str, texts: list[str], units: list[UnitCommit], signals: Signals) -> str:
-    """The goal PR's body, generated once: `Refs`, never `Closes` (the goal closes at demo acceptance), and a slot pr-land.sh fills."""
-    rulings = "".join(f"Ruling: {ruling}\n" for u in units for ruling in u.rulings)
-    return (f"Refs #{number}\n\n## Covers\n" + "\n".join(f"- {text}" for text in texts) + "\n\n## Change\n"
-            + "\n".join(change_lines(units)) + f"\n\n## Verified\n{verified_text(units)}"
-            "Gate: pending (pr-land.sh runs the suite on main plus the goal branch)\nOutcome: pending (pr-land.sh writes it)\n\n"
-            f"## Danger\n{signals.authority}\n{signals.harm}\nGovernor: pending\n\n## Decision\n{rulings}Landing: pending (pr-land.sh writes it)")
+def compose_goal_body(number: str, texts: list[str], decided: list[str]) -> str:
+    """The goal PR's body, generated once, and nothing in it per unit: `Refs`, never `Closes` (the goal closes at demo acceptance),
+    what Loom now does, the real decisions (`## Decided`, the issue's lines, none when it holds none), `## Decision` for the landing's
+    lines alone (pr-land.sh's slot), and the one Verified line it fills. pr-land.sh reads the issue's Decided lines again when it lands."""
+    ruled = "## Decided\n" + "".join(f"{line}\n" for line in decided) + "\n" if decided else ""
+    return (f"Refs #{number}\n\n## What Loom now does\n" + "\n".join(f"- {text}" for text in texts)
+            + f"\n\n{ruled}## Decision\n{LANDING_SLOT}\n\n## Verified\n{VERIFIED_SLOT}")
 
 
 def open_goal(args: Args, shell: Shell) -> None:
@@ -489,10 +446,11 @@ def open_goal(args: Args, shell: Shell) -> None:
         if not (u.unit and u.suite and u.mutation):
             raise Refusal(f"commit {u.sha[:7]} '{u.subject}' on {goal} carries no Unit, Suite and Mutation lines: "
                           "every commit of a goal branch comes through this door.")
-    read = shell.danger("--base", need(shell.git("merge-base", f"origin/{MAIN}", tip)), "--head", tip, "--subject", NEUTRAL)
-    if not units or read.returncode:
-        raise Refusal(f"{goal} holds no unit commit, or its diff could not be read (scripts/danger.py).")
-    body = compose_goal_body(number, [task.text for task in tasks], units, read_signals(read.stdout.rstrip("\n")))
+    if not units:
+        raise Refusal(f"{goal} holds no unit commit.")
+    body = compose_goal_body(number, [task.text for task in tasks], decided_of(issue.body))
+    if found := closing(body):
+        raise Refusal(f"goal #{number}'s checklist or Decided lines say '{found}', and GitHub would close that issue when the goal merges: say `Refs #N`.")
     ran(shell.gh("pr", "create", "--base", MAIN, "--head", goal, "--title", f"goal(#{number}): {issue.title}", "--body", body))
 
 

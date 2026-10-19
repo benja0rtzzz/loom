@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# pr-land.sh — the governor's merge door for a goal's PR. What the change touches decides whether it lands or is held
-# for the maintainer, and no number a person or an agent guessed is an input
+# pr-land.sh — the governor's merge door for a goal's PR, which lands as one squash commit whose message is its description. What
+# the change touches decides whether it lands or is held for the maintainer, and no number a person or an agent guessed is an input
 # (docs/protocols/module-routine.md, Landing). Raw `gh pr merge` is denied by scripts/tracker-guard.sh, so this is the
 # only path. This is a wrapper: every decision (the arguments and their refusals, the holds and flags, the suite gate
-# and the tooling tests it picks, the CPU figures and their flag, the body it writes) lives in scripts/pr_land.py,
+# and the tooling tests it picks, the CPU figures and their flag, the description it squash-merges) lives in scripts/pr_land.py,
 # which tests/test_pr_land.py calls in-process; tests/test_pr_doors.py runs this wrapper as a process (the part only a
 # process shows: the calls in order, temp files under TMPDIR, the throwaway worktree gone on every exit path).
 # `GH` (default `gh`) and `UV` (default `uv`: the suite's runner) are the binaries, and `DANGER_BIN` (default: scripts/danger.py through uv)
