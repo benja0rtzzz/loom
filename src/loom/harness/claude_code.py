@@ -8,10 +8,11 @@ so a missing backend fails the run instead of running unconfined), confines Bash
 writes to the workspace with its git dir read-only and no network, and denies
 ``git commit`` and ``git push``; ``--permission-prompts none`` turns anything the
 rules do not allow into a denial, and ``--setting-sources ""`` keeps user and
-project settings from loosening any of it. Probed on ``claude`` 2.1.283.
-
-A fresh run is given its session id (``--session-id``), so a run that dies before
-it prints anything still has one to resume (``--resume``).
+project settings from loosening any of it. Probed on ``claude`` 2.1.283. A fresh
+run is given its session id (``--session-id``), so a run that dies before it prints
+anything still has one to resume (``--resume``). A run may load Loom's plugin
+(``plugin_dir``) and be told where its hooks send session events (``events``); the
+bound does not move for it: Bash has no network, and the plugin's write tools are denied.
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ from ..tools.claude_cli import (
     ClaudeCliTimeout,
     run_claude,
 )
-from ..tools.git import require_worktree, staged_change
+from ..tools.git import GitError, require_worktree, staged_change
 from .types import (
     Harness,
     HarnessResult,
@@ -59,11 +60,18 @@ SANDBOX_CHECKS: Mapping[str, Sequence[str]] = {
 }
 
 
+#: What the plugin's hooks read (``clients/claude-code/README.md``): Loom's address and the adapter that takes events.
+EVENT_ENV = ("LOOM_URL", "LOOM_ADAPTER")
+
+#: The plugin's tools that write to Loom (``mcp__plugin_<plugin>_<server>__<tool>``): a session has none of them.
+PLUGIN_WRITE_TOOLS = ("mcp__plugin_loom_loom__loom_run_cycle", "mcp__plugin_loom_loom__loom_add_observations")
+
+
 def bound_settings(workspace: Path) -> dict:
     """The ``--settings`` document that holds a run to its workspace."""
     return {
         "permissions": {
-            "deny": ["Bash(git commit)", "Bash(git commit *)", "Bash(git push)", "Bash(git push *)"],
+            "deny": ["Bash(git commit)", "Bash(git commit *)", "Bash(git push)", "Bash(git push *)", *PLUGIN_WRITE_TOOLS],
         },
         "sandbox": {
             "enabled": True,
@@ -109,12 +117,18 @@ class ClaudeCodeHarness(Harness):
         env: Mapping[str, str] | None = None,
         timeout: float | None = 1800.0,
         sandbox_check: Sequence[str] | None = SANDBOX_CHECKS.get(sys.platform),
+        plugin_dir: Path | None = None,
+        events: tuple[str, str] | None = None,
     ) -> None:
+        if events is not None and plugin_dir is None:
+            raise ValueError("`events` is read by the plugin's hooks: name the `plugin_dir` that carries them")
         self.model = model
         self.binary = binary
         self.env = env
         self.timeout = timeout
         self.sandbox_check = tuple(sandbox_check) if sandbox_check else None
+        self.plugin_dir = Path(plugin_dir).resolve() if plugin_dir is not None else None
+        self.events = events
 
     def _env(self) -> dict[str, str]:
         """This process's env (or ``self.env``) minus the nested-session markers."""
@@ -123,8 +137,13 @@ class ClaudeCodeHarness(Harness):
 
     def _run_env(self, scratch: Path) -> dict[str, str]:
         """The run's env, its temp dir pointed at a folder made for this run alone: Claude
-        Code's sandbox always lets Bash write to ``$TMPDIR``, so that must never be a shared one."""
-        return {**self._env(), "TMPDIR": str(scratch)}
+        Code's sandbox always lets Bash write to ``$TMPDIR``, so that must never be a shared one.
+        Loom's address and adapter reach it only as ``events`` says: any in this process's own env
+        is dropped, so no run posts session events by accident."""
+        env = {k: v for k, v in self._env().items() if k not in EVENT_ENV}
+        if self.events is not None:
+            env.update(zip(EVENT_ENV, self.events))
+        return {**env, "TMPDIR": str(scratch)}
 
     async def probe(self) -> None:
         try:
@@ -189,6 +208,7 @@ class ClaudeCodeHarness(Harness):
                 "--permission-mode", "acceptEdits",
                 "--permission-prompts", "none",
                 "--strict-mcp-config",
+                *(["--plugin-dir", str(self.plugin_dir)] if self.plugin_dir is not None else []),
                 "--resume" if job.session else "--session-id", session,
             ]
             try:
@@ -225,6 +245,8 @@ class ClaudeCodeHarness(Harness):
         if not isinstance(message, str):
             raise HarnessRunFailed(f"claude code reply had no text 'result' field: {body!r}", session=session)
 
-        return HarnessResult(
-            session=session, change=await staged_change(workspace), message=message, usage=_usage(body)
-        )
+        try:
+            change = await staged_change(workspace)
+        except GitError as exc:  # the run happened (an index lock, say): a failed run that carries its session, so the next call resumes it
+            raise HarnessRunFailed(f"claude code ran, but reading its change from git failed: {exc}", session=session) from exc
+        return HarnessResult(session=session, change=change, message=message, usage=_usage(body))

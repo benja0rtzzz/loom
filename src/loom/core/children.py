@@ -41,13 +41,15 @@ from ..storage.backend import StorageBackend
 from ..storage.records import ChildExit, LineageRecord
 from ..storage.sqlite_backend import read_lineage
 from ..storage.workspace import children_dir
-from ..tools.children import ChildError, ChildrenUnwired, ParentRefused, ParentUnreachable, spawn_child
+from ..tools.children import (
+    ChildError, ChildrenUnwired, ParentRefused, ParentUnreachable, hand_to_child, spawn_child,
+)
 from ..util.time import now_utc
 from .compose import compose_child, dry_spawn, place_store
 from .runner import Launch, ParentLink, ProcessRunner, Runner
 
 __all__ = [
-    "Boundary", "ChildCapReached", "ChildError", "ChildNotDeclared", "ChildNotLive", "ChildRefused",
+    "Boundary", "ChildBusy", "ChildCapReached", "ChildError", "ChildNotDeclared", "ChildNotLive", "ChildRefused",
     "ChildTagBusy", "ChildUnreachable", "ChildrenUnwired", "DepthExceeded", "ParentRefused",
     "ParentUnreachable", "Spawned", "Supervision", "Supervisor", "SupervisedRegistry",
 ]
@@ -73,6 +75,10 @@ class ChildNotLive(ChildError):
 
 class ChildTagBusy(ChildError):
     """A live `persistent` child already holds that tag, and so its store."""
+
+
+class ChildBusy(ChildError):
+    """The child is running another cycle: a task handed to it started none, so it is not being worked on yet."""
 
 
 class DepthExceeded(ChildError):
@@ -125,9 +131,9 @@ class Spawned:
 
 
 class SupervisedRegistry(Registry):
-    """A `Registry` whose `spawn_child` capabilities are bound to the parent's supervisor, so
-    a request to spawn passes validate, approve and execute like any action and then meets
-    the same restrictions as any other asker."""
+    """A `Registry` whose `spawn_child` and `hand_to_child` capabilities are bound to the parent's
+    supervisor, so a request to spawn or to hand a task passes validate, approve and execute like
+    any action and then meets the same restrictions as any other asker."""
 
     def __init__(self, bundle: Bundle, supervisor: Supervisor) -> None:
         super().__init__(bundle)
@@ -135,7 +141,9 @@ class SupervisedRegistry(Registry):
 
     def handler(self, method: str) -> Callable[..., Any] | None:
         resolved = super().handler(method)
-        return self._supervisor.request_spawn if resolved is spawn_child else resolved
+        if resolved is spawn_child:
+            return self._supervisor.request_spawn
+        return self._supervisor.request_hand if resolved is hand_to_child else resolved
 
 
 class Supervisor:
@@ -276,6 +284,40 @@ class Supervisor:
             raise type(exc)(f"{exc} (child {spawned.instance} was spawned and is still open)") from exc
         return result
 
+    async def request_hand(self, child: str, tag: str, task: list[Any]) -> dict[str, Any]:
+        """The capability's hand: `task` as observations on the one push adapter of the live child
+        `child` that holds `tag`, then the start of a cycle there (waiting at most the supervision's
+        `cycle_wait`, as a spawn does). The child must be tagged (a tag is what names one across
+        parent cycles) and running, or `ChildNotLive` says so. The result is JSON, for the audit row."""
+        async with self._lock:
+            row = await self._live_tagged(child, tag)
+        push = [a.name for a in compose_child(child, self._bundle.agents.children[child], self._base_dir).bundle.adapters
+                if a.trigger.mode is TriggerMode.push]
+        if len(push) != 1:
+            raise ChildRefused(f"child {child!r} has {len(push)} push adapters {push}: a task needs exactly one to take it")
+        handed = await self.hand_task(row.instance, push[0], task)
+        refused = [r["reason"] for r in handed["records"] if r["status"] != "stored"]
+        if refused:  # the parent must not believe a worker has work it never got
+            raise ChildRefused(f"child {child!r} refused {len(refused)} of {len(handed['records'])} task record(s): {refused}")
+        cycle, started = await self._start_cycle(row.instance, f"hand-{uuid.uuid4().hex}", wait=self._cycle_wait)  # a new key: a resend would start nothing
+        if not started:  # the parent must not believe a worker is on a task that no cycle there has begun
+            raise ChildBusy(f"child {row.instance} ({child!r} tagged {tag!r}) is busy with another cycle: the task is stored there but "
+                            "no cycle started; hand it again once the child is idle")
+        return {"alias": child, "instance": row.instance, "task": {"stored": len(handed["records"])}, "cycle": cycle}
+
+    async def _live_tagged(self, alias: str, tag: str) -> LineageRecord:
+        """The open lineage row of the running child `alias` held under `tag`. A child spawned without a
+        tag lives in a folder named by its instance, so it has no tag: asking for it by that name is refused too."""
+        if alias not in self._bundle.agents.children:
+            raise ChildNotDeclared(f"no child {alias!r}: this agent declares {sorted(self._bundle.agents.children)}")
+        folder = str(self._children_dir / alias / tag)
+        row = next((r for r in self._store.query_lineage(open_only=True) if r.alias == alias and r.store == folder), None)
+        if not _TAG.fullmatch(tag) or row is None or row.instance == tag:  # an instance's own name is no tag
+            raise ChildNotLive(f"no live child {alias!r} is tagged {tag!r}: only a spawn that named the tag can be handed a task")
+        if not await self._runner.alive(row.handle):
+            raise ChildNotLive(f"the child {alias!r} tagged {tag!r} is no longer running")
+        return row
+
     # --- talking to a child (its Agent API, in JSON) --------------------------------------
 
     async def hand_task(self, instance: str, adapter: str, records: list[Any]) -> dict[str, Any]:
@@ -287,6 +329,10 @@ class Supervisor:
         """Start one cycle in the child (`POST /cycles` under `key`) and wait at most `wait`
         seconds for it. `finished: False` means it still runs there: send the same key again to
         read its result once it has ended (a resend never starts a second cycle)."""
+        return (await self._start_cycle(instance, key, wait=wait))[0]
+
+    async def _start_cycle(self, instance: str, key: str, *, wait: float) -> tuple[dict[str, Any], bool]:
+        """`start_cycle`'s answer, and whether a cycle was started (a 409 started none)."""
         row = self._open_row(instance)
         try:
             async with self._runner.client(row.handle, row.api or "") as client:
@@ -294,14 +340,14 @@ class Supervisor:
                     "/cycles", json={"key": key}, timeout=httpx.Timeout(max(wait, 0.05), connect=5.0)
                 )
         except httpx.ReadTimeout:
-            return {"key": key, "finished": False}
+            return {"key": key, "finished": False}, True
         except httpx.TransportError as exc:
             raise ChildUnreachable(f"child {row.instance} did not answer POST /cycles: {exc}") from exc
         if response.status_code == 409:  # another cycle holds the child's store: this one has not started
-            return {"key": key, "finished": False}
+            return {"key": key, "finished": False}, False
         if response.status_code != 200:
             raise ChildRefused(f"child {row.instance} refused POST /cycles: {response.status_code} {response.text[:300]}")
-        return {"key": key, "finished": True, **response.json()}
+        return {"key": key, "finished": True, **response.json()}, True
 
     async def _call(self, row: LineageRecord, method: str, path: str, body: dict[str, Any]) -> dict[str, Any]:
         try:

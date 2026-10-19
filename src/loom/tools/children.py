@@ -1,6 +1,7 @@
-"""The two capability handlers of a parent and its children (DESIGN.md §5).
+"""The capability handlers of a parent and its children (DESIGN.md §5).
 
-A parent's bundle binds `handler: loom.tools.children:spawn_child` to ask for a child; a
+A parent's bundle binds `handler: loom.tools.children:spawn_child` to ask for a child and
+`handler: loom.tools.children:hand_to_child` to hand a task to one that is already live; a
 child's binds `handler: loom.tools.children:report_to_parent` to hand results back. They live
 here, with the packaged handlers, and import nothing of Loom's data: ADR 0008 §1 keeps a handler
 off `loom.storage`, and `tests/test_handler_import_boundary.py` scans this file for it. The
@@ -19,7 +20,7 @@ from ..errors import LoomError
 
 __all__ = [
     "PARENT_ADAPTER_ENV", "PARENT_API_ENV", "ChildError", "ChildrenUnwired", "ParentRefused",
-    "ParentUnreachable", "report_to_parent", "spawn_child",
+    "ParentUnreachable", "hand_to_child", "report_to_parent", "spawn_child",
 ]
 
 # What a child's own handlers read to report back to the parent that spawned it
@@ -54,6 +55,14 @@ def spawn_child(
     ask for a child. It runs only through a `SupervisedRegistry`, which binds the request to
     the parent's supervisor: the child's alias, task, tag and reply adapter are `Supervisor.request_spawn`'s."""
     raise ChildrenUnwired("spawn_child runs only through the engine's supervised registry (core.children)")
+
+
+def hand_to_child(child: str, tag: str, task: list[Any]) -> dict[str, Any]:
+    """The handler a parent's capability names (`handler: loom.tools.children:hand_to_child`) to hand
+    `task` to the live `persistent` child `child` that holds `tag`, and start a cycle there. It runs
+    only through a `SupervisedRegistry`, which binds the request to the parent's supervisor: a child
+    that was spawned without a tag, or is no longer running, is refused there."""
+    raise ChildrenUnwired("hand_to_child runs only through the engine's supervised registry (core.children)")
 
 
 async def report_to_parent(records: list[Any]) -> dict[str, Any]:

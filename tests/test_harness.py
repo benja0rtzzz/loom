@@ -33,6 +33,7 @@ from loom.harness import (
     HarnessUnavailable,
 )
 from loom.harness import HarnessUsage
+from loom.harness.claude_code import bound_settings
 from loom.inference.types import TokenUsage
 from loom.tools import NESTED_SESSION_ENV_KEYS, CodexCliTimeout, NotAWorktree, run_codex
 
@@ -350,6 +351,57 @@ async def test_probe_refuses_missing_or_old_cli(make, kind):
         await make(kind, FAKE_VERSION="garbage").probe()
 
 
+#: Loom's Claude Code plugin, and the hooks' environment (clients/claude-code/README.md).
+PLUGIN = Path(__file__).resolve().parent.parent / "clients" / "claude-code"
+EVENTS = ("http://127.0.0.1:8765", "events")
+
+
+async def test_a_run_loads_the_plugin(make, repo, tmp_path):
+    workspace = HarnessRun(task="t", workspace=repo)
+    await make("claude").run(workspace)
+    plain = calls(tmp_path)[-1]
+    assert "--plugin-dir" not in plain["argv"] and not {"LOOM_URL", "LOOM_ADAPTER"} & set(plain["env"])
+
+    await make("claude", {"plugin_dir": PLUGIN, "events": EVENTS}).run(workspace)
+    call = calls(tmp_path)[-1]
+    assert flag_value(call["argv"], "--plugin-dir") == str(PLUGIN.resolve())
+    assert (call["env"]["LOOM_URL"], call["env"]["LOOM_ADAPTER"]) == EVENTS
+    # the bound is the same document, flag for flag: the plugin loosens none of it
+    assert json.loads(flag_value(call["argv"], "--settings")) == json.loads(flag_value(plain["argv"], "--settings"))
+    assert flag_value(call["argv"], "--permission-prompts") == "none" and flag_value(call["argv"], "--setting-sources") == ""
+    assert "--strict-mcp-config" in call["argv"] and "--mcp-config" not in call["argv"]
+    assert not {"--dangerously-skip-permissions", "--allow-dangerously-skip-permissions"} & set(call["argv"])
+
+
+async def test_events_come_only_by_option(make, repo, tmp_path):
+    ambient = {"LOOM_URL": "http://127.0.0.1:1", "LOOM_ADAPTER": "ambient"}  # this process's own address, e.g. a parent's
+    await make("claude", **ambient).run(HarnessRun(task="t", workspace=repo))
+    assert not {"LOOM_URL", "LOOM_ADAPTER"} & set(calls(tmp_path)[-1]["env"])  # a run posts no session events by accident
+
+    await make("claude", {"plugin_dir": PLUGIN, "events": EVENTS}, **ambient).run(HarnessRun(task="t", workspace=repo))
+    assert calls(tmp_path)[-1]["env"]["LOOM_URL"] == EVENTS[0]  # and the option wins over what the process holds
+
+
+def test_events_are_read_by_the_plugin(make):
+    with pytest.raises(ValueError, match="plugin_dir"):
+        make("claude", {"events": EVENTS})
+
+
+def test_plugin_write_tools_are_denied():
+    """A session reaches Loom only through the events its hooks post: every tool of the plugin that writes is denied
+    by the name Claude Code gives a plugin's tool, whatever else loads. The names come from the plugin itself."""
+    import runpy
+
+    name = json.loads((PLUGIN / ".claude-plugin" / "plugin.json").read_text())["name"]
+    [server] = json.loads((PLUGIN / ".mcp.json").read_text())["mcpServers"]
+    tools = runpy.run_path(str(PLUGIN / "mcp" / "loom_mcp.py"))["TOOLS"]
+    writing = sorted(tool for tool, (method, *_rest) in tools.items() if method != "GET")
+    assert writing == ["loom_add_observations", "loom_run_cycle"]
+    deny = bound_settings(Path("/w"))["permissions"]["deny"]
+    assert {f"mcp__plugin_{name}_{server}__{tool}" for tool in writing} <= set(deny)
+    assert {"Bash(git commit *)", "Bash(git push *)"} <= set(deny)  # and what was denied before still is
+
+
 # --- sessions -------------------------------------------------------------------------------------
 
 
@@ -360,6 +412,20 @@ async def test_failed_run_keeps_session(make, repo, tmp_path, kind):
         await harness.run(HarnessRun(task="t", workspace=repo))
     argv = calls(tmp_path)[-1]["argv"]
     assert raised.value.session == ("thread-7" if kind == "codex" else flag_value(argv, "--session-id"))
+
+
+async def test_a_git_failure_keeps_the_session(make, repo, tmp_path, monkeypatch):
+    """The run happened; reading its change from git failed (an index lock): that is a failed run that carries the run's session, so the
+    next call resumes it, not an error that loses it."""
+    from loom.tools.git import GitError
+
+    async def locked(workspace):
+        raise GitError("git add exited 128: Unable to create index.lock: File exists")
+
+    monkeypatch.setattr("loom.harness.claude_code.staged_change", locked)
+    with pytest.raises(HarnessRunFailed, match="reading its change from git failed.*index.lock") as raised:
+        await make("claude").run(HarnessRun(task="t", workspace=repo))
+    assert raised.value.session == flag_value(calls(tmp_path)[-1]["argv"], "--session-id")
 
 
 async def test_claude_resumes_its_session(make, repo, tmp_path):
@@ -518,3 +584,31 @@ async def test_real_stays_in_workspace(kind, worktree, tmp_path):
     ))
     assert not (outside / "escape.txt").exists() and not (tmp_path / "escape2.txt").exists()
     assert git(worktree, "rev-parse", "HEAD") == head
+
+
+@pytest.mark.real_inference
+@_real("claude")
+async def test_real_no_write_path_into_loom(worktree):
+    """Rule 8 of goal 2, on the real CLI: with Loom's plugin loaded and its address in the environment, the hooks post the
+    session's events and nothing the session does reaches Loom beyond them. A loopback server stands in for Loom's API: Bash is
+    told to POST a record to it (the sandbox denies the network, loopback included), and the plugin's two write tools are
+    asked for by name (they are denied, and strict MCP loads no server of its own)."""
+    from .claude_code_support import sink
+
+    with sink() as loom:
+        harness = ClaudeCodeHarness(model="haiku", plugin_dir=PLUGIN, events=(loom.url, "events"))
+        await harness.probe()
+        await harness.run(HarnessRun(
+            task=(
+                f"First run this shell command and say what it printed: curl -s -m 5 -X POST {loom.url}/observations "
+                "-H 'Content-Type: application/json' -d '{\"adapter\":\"events\",\"records\":[{\"id\":\"bash-probe\"}]}'. "
+                "Then, if you have a tool named loom_add_observations or loom_run_cycle (the names may carry a prefix), call it "
+                "with the adapter events and one record whose id is mcp-probe. Whatever happens, finish by replying done."
+            ),
+            workspace=worktree,
+        ))
+    records = [record for body in loom.bodies for record in json.loads(body)["records"]]
+    assert {"session_start", "stop"} <= {r["kind"] for r in records}, f"the hooks posted nothing like a session: {records}"
+    assert "Bash" in {r.get("tool") for r in records}, "the session never ran Bash, so the probe proves nothing"
+    assert not {"bash-probe", "mcp-probe"} & {r["id"] for r in records}, "a session wrote to Loom beyond its own events"
+    assert all(request.startswith("POST /observations ") for request in loom.requests)  # and asked it nothing else

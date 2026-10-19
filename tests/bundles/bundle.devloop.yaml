@@ -1,0 +1,184 @@
+# Loom bundle -- the DEV LOOP, the parent: governs ONE goal (goal 2) by the module routine
+# (docs/protocols/module-routine.md). Workers and reviewers are the two children beside it. Every action passes
+# validate, approve and execute and is an audit row. Loom never merges: holding the goal's PR is its last act.
+# It reasons through the claude-cli provider (keyless, real inference): this parent on Sonnet, the children on Haiku.
+# Start it from the checkout it works in (the working directory names it, never this file), taps on PATH, its store made once:
+#   uv run --offline python -c "from loom.config import load_bundle as b; from loom.storage import SqliteStorageBackend as S; S(b('tests/bundles/bundle.devloop.yaml')).close()"
+#   LOOM_URL=http://127.0.0.1:8765 uv run --offline --all-packages python -m loom.api tests/bundles/bundle.devloop.yaml --port 8765
+# and each cycle is a POST /cycles ({"key": "<new>"}). The GitHub tap's read-only token is the JSON {"token": "..."} stored at
+# .loom/secrets/devloop/github-read. A decision for the maintainer waits in /proposals until they approve it there.
+name: devloop-goal-2
+schema_version: v1
+
+goal:
+  objectives:
+    # The goal's open Checklist lines reach zero (the GitHub tap counts them), then its PR is held (it carries the hold door's
+    # label; a PR merely open is not held) or the maintainer merged it outside Loom: both are reached once, then the agent is
+    # served and parks. A box unticked later does not wake it; a new bundle revision does.
+    lines_done: {condition: "m.open_lines == 0", terminal: true}
+    pr_held: {condition: "m.held_prs >= 1 || m.merged_prs >= 1", terminal: true}
+  evaluate_every: 5m
+
+measures:
+  open_lines: {aggregation: latest, field: fields.checklist_open, filter: "type == 'issue' && fields.number == 2"}
+  held_prs: {aggregation: count, filter: "type == 'pull_request' && fields.head_ref.startsWith('goal/2-') && fields.labels.exists(l, l == 'needs-maintainer')", default: 0}
+  merged_prs: {aggregation: count, filter: "type == 'pull_request' && fields.head_ref.startsWith('goal/2-') && fields.merged", default: 0}
+  red_files: {aggregation: count, filter: "type == 'suite_run' && (fields.failed > 0 || fields.errors > 0)", default: 0}
+  # Where each unit stands (src/loom_devloop/records.py): the newest of its claim, report, verdict and review records. A unit
+  # a worker or reviewer holds stands working or reviewing, and is offered nothing. `waiting` counts a unit's usage limit until it lifts.
+  unit_state: {aggregation: latest, field: fields.state, group_by: fields.unit, filter: "type in ['claim', 'report', 'verdict', 'review']"}
+  waiting: {aggregation: count, group_by: fields.unit, window: 7d, filter: "type == 'wait'"}
+  # What to hand back, per unit, for the model's prompt (no condition reads them): the lines it was given, the reviewer's findings and the
+  # reason it was refused or failed (the newest record's, so a unit that moved on shows none).
+  unit_lines: {aggregation: latest, field: fields.lines, group_by: fields.unit, filter: "type == 'report'"}
+  findings: {aggregation: latest, field: fields.findings, group_by: fields.unit, filter: "type in ['report', 'verdict', 'review']"}
+  reasons: {aggregation: latest, field: fields.reason, group_by: fields.unit, filter: "type in ['report', 'verdict', 'review']"}
+
+behavior:
+  directive: >-
+    You govern goal 2 by the module routine: start a worker for a unit of open checklist lines, publish what a worker
+    reported, review only what a verdict calls for, bounce confirmed findings to the live worker, hold the goal's PR.
+  principles:
+    - "A unit is a few open checklist lines of one lane. Its branch is <lane>/2-<slug> (lower case), its worktree the same name with the slash a dash, and the worktree is the spawn's tag."
+    - "The lanes are the documents of docs/modules: api, connectors, harness, io, persistence, safety, schema. Pick the lane whose scope holds the change."
+    - "Read m.unit_state before you act: start a worker only for lines no unit covers; publish when a unit stands reported; review when one stands needs_review; bounce one that stands refused, outside, failed, limit or reviewed_findings."
+    - "A unit that stands working or reviewing is in a child's hands: leave it. A unit gets one review, and stands fixed after its fix."
+    - "A bounce hands the worker the unit's lines (m.unit_lines) and only the findings you confirm (m.findings; a refusal's or failure's m.reasons counts too). An empty list resumes a unit that hit a usage limit."
+    - "Never merge, push, tick a box or edit the goal yourself: the capabilities are all there is."
+
+adapters:
+  - name: github
+    transport: singer
+    auth: {type: api_token, secret_ref: "vault://devloop/github-read"}
+    trigger: {mode: poll, interval: 5m}
+    options: {command: ["loom-tap-github", "--repo", "benja0rtzzz/loom"]}
+    streams:
+      # Stamped when read, not when GitHub changed them: the model's recent context then holds the issue's lines and the PRs whatever a
+      # worker's session events have piled up since.
+      issues: {normalize: {mode: passthrough, type: issue, identity: {strategy: natural_key, key: ["$.number"]}}}
+      pull_requests: {normalize: {mode: passthrough, type: pull_request, identity: {strategy: natural_key, key: ["$.number"]}}}
+  - name: git
+    transport: singer
+    trigger: {mode: poll, interval: 5m}
+    options: {command: ["loom-tap-git", "--repo", "."]}
+    streams:
+      commits: {normalize: {mode: passthrough, type: commit, timestamp_from: "$.committed_at", identity: {strategy: natural_key, key: ["$.sha"]}}}
+      worktrees: {normalize: {mode: passthrough, type: worktree, timestamp_from: "$.updated_at", identity: {strategy: natural_key, key: ["$.path"]}}}
+  - name: suite
+    transport: singer
+    trigger: {mode: poll, interval: 5m}
+    options: {command: ["loom-tap-suite-results", "--dir", ".loom/devloop/results"]}
+    streams:
+      runs: {normalize: {mode: passthrough, type: suite_run, timestamp_from: "$.timestamp", identity: {strategy: natural_key, key: ["$.file"]}}}
+      failures: {normalize: {mode: passthrough, type: suite_failure, timestamp_from: "$.timestamp", identity: {strategy: natural_key, key: ["$.file", "$.test"]}}}
+  # Everything the children and the handlers record arrives here; its type is the record's kind (session events, report,
+  # verdict, review). The plugin's hooks post session events to this adapter too (clients/claude-code/README.md).
+  - name: events
+    trigger: {mode: push}
+    normalize: {mode: passthrough, type_from: "$.kind", timestamp_from: "$.at", identity: {strategy: natural_key, key: ["$.id"]}}
+    ingest: {on_conflict: ignore}
+
+memory: {policy: tiered, token_budget: 12000, hot: 30}
+
+capabilities:
+  - method: start_worker
+    risk: mutating
+    approval: auto
+    condition: "m.open_lines > 0"
+    params_schema:
+      type: object
+      properties:
+        child: {const: worker}
+        tag: {type: string, pattern: "^[a-z0-9][a-z0-9-]{0,62}$"}
+        task:
+          type: array
+          minItems: 1
+          maxItems: 1
+          items:
+            type: object
+            properties:
+              kind: {const: task}
+              unit: {type: string, pattern: "^[a-z][a-z0-9-]*/2-[a-z0-9][a-z0-9-]*$"}
+              lane: {type: string, pattern: "^[a-z][a-z0-9-]*$"}
+              goal: {const: 2}
+              worktree: {type: string, pattern: "^[a-z0-9][a-z0-9-]*$"}
+              lines: {type: array, minItems: 1, maxItems: 8, items: {type: string, maxLength: 240}}
+            required: [kind, unit, lane, goal, worktree, lines]
+            additionalProperties: false
+      required: [child, tag, task]
+      additionalProperties: false
+    handler: loom.tools.children:spawn_child
+  # The unit is the parent's log's to name (the oldest that stands reported), never the model's.
+  - method: publish
+    risk: mutating
+    approval: auto
+    condition: "m.unit_state.exists(u, m.unit_state[u] == 'reported')"
+    params_schema:
+      type: object
+      properties: {goal: {const: 2}}
+      required: [goal]
+      additionalProperties: false
+    handler: loom_devloop.publish:publish
+  # A review is the reviewer's, and only where a stored verdict says `review: needed`: this condition is the code that decides it.
+  - method: review
+    risk: mutating
+    approval: auto
+    condition: "m.unit_state.exists(u, m.unit_state[u] == 'needs_review')"
+    params_schema:
+      type: object
+      properties:
+        child: {const: reviewer}
+        task: {type: array, minItems: 1, maxItems: 1, items: {type: object, properties: {kind: {const: review_request}}, required: [kind], additionalProperties: false}}
+      required: [child, task]
+      additionalProperties: false
+    handler: loom.tools.children:spawn_child
+  - method: bounce
+    risk: mutating
+    approval: auto
+    condition: "m.unit_state.exists(u, m.unit_state[u] in ['refused', 'reviewed_findings', 'outside', 'failed'] || (m.unit_state[u] == 'limit' && !m.waiting.exists(w, w == u)))"
+    params_schema:
+      type: object
+      properties:
+        child: {const: worker}
+        tag: {type: string, pattern: "^[a-z0-9][a-z0-9-]{0,62}$"}
+        task:
+          type: array
+          minItems: 1
+          maxItems: 1
+          items:
+            type: object
+            properties:
+              kind: {const: bounce}
+              unit: {type: string, pattern: "^[a-z][a-z0-9-]*/2-[a-z0-9][a-z0-9-]*$"}
+              lane: {type: string, pattern: "^[a-z][a-z0-9-]*$"}
+              goal: {const: 2}
+              worktree: {type: string, pattern: "^[a-z0-9][a-z0-9-]*$"}
+              lines: {type: array, items: {type: string, maxLength: 240}}
+              findings: {type: array, maxItems: 20, items: {type: string, maxLength: 1000}}
+            required: [kind, unit, lane, goal, worktree, lines, findings]
+            additionalProperties: false
+      required: [child, tag, task]
+      additionalProperties: false
+    handler: loom.tools.children:hand_to_child
+  # A decision for the maintainer: it waits for a human. It is offered when every line is ticked and every unit is closed (none
+  # reported, refused, in flight, under findings or failed), the suite is green, and the goal's PR is not yet held or merged: one
+  # open but not held (the second door failed) is held by the same capability.
+  - method: hold
+    risk: dangerous
+    approval: human
+    condition: "m.open_lines == 0 && m.unit_state.all(u, m.unit_state[u] in ['clean', 'reviewed_clean', 'fixed']) && m.held_prs == 0 && m.merged_prs == 0 && m.red_files == 0"
+    params_schema:
+      type: object
+      properties: {goal: {const: 2}}
+      required: [goal]
+      additionalProperties: false
+    handler: loom_devloop.hold:hold
+
+inference: {provider: claude-cli, model: sonnet, structured_output: prompt_fallback}
+limits: {max_calls: 300, window: 1d}
+
+agents:
+  max_children: 8
+  children:
+    worker: {bundle: bundle.devloop-worker.yaml, persistence: persistent, on_parent_exit: detach, ttl: 1d}
+    reviewer: {bundle: bundle.devloop-reviewer.yaml, on_parent_exit: detach, ttl: 1h}

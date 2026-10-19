@@ -206,7 +206,7 @@ def test_issues_in_the_real_shape(serve, config, capsys):
     assert records["issues"][1] == {
         "number": 2, "title": "The dev loop on Claude Code", "state": "open", "labels": ["gates"], "milestone": "Loom builds Loom",
         "body": BODY, "created_at": "2026-10-04T15:12:31Z", "updated_at": "2026-10-16T21:40:02Z", "closed_at": None,
-        "url": f"https://github.com/{REPO}/issues/2",
+        "url": f"https://github.com/{REPO}/issues/2", "checklist_open": 2,
         "checklist": [{"section": "checklist", "text": "The harness type: task in, session out.", "checked": True, "depth": 0},
                       {"section": "checklist", "text": "Adapters: GitHub, git, the suite.", "checked": False, "depth": 0},
                       {"section": "checklist", "text": "A nested line.", "checked": False, "depth": 1},
@@ -215,6 +215,18 @@ def test_issues_in_the_real_shape(serve, config, capsys):
                       {"section": "done", "text": "A guided walkthrough.", "checked": False, "depth": 0}]}
     closed = records["issues"][0]
     assert (closed["state"], closed["labels"], closed["milestone"], closed["body"], closed["checklist"]) == ("closed", [], None, "", [])
+    assert closed["checklist_open"] == 0
+
+
+def test_open_lines_count_the_checklist():
+    """Goal 2's objective reads this count: only unchecked entries of `## Checklist`, nested ones too, never a
+    ticked one (in capitals too), a line of another section, or one inside a code fence."""
+    body = ("## Why\n- [ ] not a checklist line\n\n## Checklist (proof)\n- [ ] one\n  - [ ] nested\n- [X] ticked\n- [x] ticked too\n"
+            "```\n- [ ] fenced\n```\n\n## Tricky cases to test\n- [ ] another section\n\n## Done\n- [ ] the demo\n")
+    assert tap._issue({**ISSUE, "body": body})["checklist_open"] == 2
+    assert tap._issue({**ISSUE, "body": "## Checklist\n- [x] done\n"})["checklist_open"] == 0
+    assert tap._issue({**ISSUE, "body": None})["checklist_open"] == 0
+    assert tap._issue(ISSUE)["checklist_open"] == 2  # the real shape the stream test pins whole
 
 
 def test_closed_items_arrive_in_pages(serve, config, capsys):

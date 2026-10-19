@@ -5,9 +5,10 @@ Arguments: `--config <file>` (JSON `{"token": ...}`, written by Loom from the ad
 Only GET is sent, only to that host: a redirect, or a page link elsewhere, is an error. The read is
 buffered and stateless: any failed request exits 1 with nothing on stdout, and the token is never
 printed. Streams, with their key in brackets:
-- issues [number]: number, title, state, labels, milestone, body, checklist, created_at, updated_at,
-  closed_at, url. A checklist entry is {section, text, checked, depth}: a `- [ ]` line outside code
-  fences, `section` the `##` heading it sits under as the tracker names it, nested lines deeper.
+- issues [number]: number, title, state, labels, milestone, body, checklist, checklist_open, created_at,
+  updated_at, closed_at, url. A checklist entry is {section, text, checked, depth}: a `- [ ]` line outside
+  code fences, `section` the `##` heading it sits under as the tracker names it, nested lines deeper.
+  checklist_open counts the unchecked entries of the `checklist` section, whatever their depth.
 - pull_requests [number]: number, title, state, draft, base, head_sha, head_ref, labels, merged
   (merged_at is set, whoever merged it), merged_at, merged_by (login; merged ones), merge_commit_sha
   (merged ones), the times, url.
@@ -132,9 +133,11 @@ class Github:
 
 def _issue(item: dict[str, Any]) -> dict[str, Any]:
     body = item.get("body") or ""
+    checklist = _checklist(body)
+    open_lines = sum(1 for entry in checklist if entry["section"] == "checklist" and not entry["checked"])
     return {"number": item["number"], "title": item["title"], "state": item["state"],
             "labels": [label["name"] for label in item["labels"]], "milestone": (item["milestone"] or {}).get("title"),
-            "body": body, "checklist": _checklist(body), "created_at": item["created_at"],
+            "body": body, "checklist": checklist, "checklist_open": open_lines, "created_at": item["created_at"],
             "updated_at": item["updated_at"], "closed_at": item["closed_at"], "url": item["html_url"]}
 
 
@@ -165,7 +168,8 @@ def collect(github: Github, repo: str) -> list[dict[str, Any]]:
     labels = [{key: label[key] for key in ("name", "color", "description", "default")}
               for label in github.pages(f"/repos/{repo}/labels")]
     issue_fields = {"number": "integer", "title": "string", "state": "string", "labels": "array",
-                    "milestone": _NULL, "body": "string", "checklist": "array", "created_at": "string",
+                    "milestone": _NULL, "body": "string", "checklist": "array", "checklist_open": "integer",
+                    "created_at": "string",
                     "updated_at": "string", "closed_at": _NULL, "url": "string"}
     pull_fields = {"number": "integer", "title": "string", "state": "string", "draft": "boolean", "base": "string",
                    "head_sha": "string", "head_ref": "string", "labels": "array", "merged": "boolean",

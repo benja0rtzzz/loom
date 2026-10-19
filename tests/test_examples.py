@@ -112,8 +112,10 @@ def test_example_field_typo_refused():
 @pytest.mark.parametrize("path", EXAMPLES, ids=lambda p: p.name)
 def test_every_example_adapter_builds(path, monkeypatch, tmp_path):
     # An example declares only what runs, so every adapter it names
-    # has a constructor today and `python -m loom.core` builds each one.
+    # has a constructor today and `python -m loom.core` builds each one
+    # (a pushed-to adapter has none: it is never fetched, its records are handed in).
     from loom.config import load_bundle
+    from loom.contracts.adapter import TriggerMode
     from loom.core.__main__ import _build_adapters
 
     monkeypatch.chdir(tmp_path)
@@ -122,7 +124,7 @@ def test_every_example_adapter_builds(path, monkeypatch, tmp_path):
         bundle = load_bundle(str(path))
     assert bundle.adapters, f"{path.name} declares no adapter"
     built = _build_adapters(bundle)
-    assert [a.config.name for a in built] == [a.name for a in bundle.adapters]
+    assert [a.config.name for a in built] == [a.name for a in bundle.adapters if a.trigger.mode is not TriggerMode.push]
 
 
 def test_load_config_accepts_json_and_yaml(tmp_path):

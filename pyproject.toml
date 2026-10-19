@@ -57,12 +57,12 @@ build-backend = "hatchling.build"
 allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
-# src/loom_example: the reference bundle's own capability handlers.
-# src/loom_finance: the finance demo bundle's own capability handler.
-# Both deliberately outside src/loom/ so the core stays domain-neutral; must
-# ship so a bundle's declared "loom_example.actions:..." /
-# "loom_finance.actions:..." handler strings are genuinely importable.
-packages = ["src/loom", "src/loom_example", "src/loom_finance"]
+# src/loom_example, src/loom_finance and src/loom_devloop: the reference, finance and dev-loop
+# bundles' own capability handlers (tests/bundles/bundle.devloop*.yaml). All deliberately
+# outside src/loom/ so the core stays domain-neutral; they must ship so a bundle's declared
+# "loom_example.actions:..." / "loom_finance.actions:..." / "loom_devloop.worker:..." handler
+# strings are genuinely importable.
+packages = ["src/loom", "src/loom_example", "src/loom_finance", "src/loom_devloop"]
 
 [tool.uv.workspace]
 # Members: connectors/CLAUDE.md. `tests` is the suite's own virtual member,

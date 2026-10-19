@@ -147,7 +147,7 @@ total = 108
 globs = ["tests/bundles/*.yaml"]
 unit = "lines"
 per_file = 258
-total = 1179
+total = 1579
 code = false
 
 [kind.fixture]
