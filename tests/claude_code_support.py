@@ -1,8 +1,8 @@
-"""Rigs for the Claude Code plugin tests (`clients/claude-code/`): a real `python -m loom.api` over a bundle
-with a push adapter (the one its README documents), the plugin's MCP server as a process spoken to line by
-line, its hook run the way Claude Code runs it (the command `hooks.json` declares, through a shell, the
-event JSON on stdin), both under the `python3` Claude Code would find outside this venv, and a loopback
-server standing in for Loom. Not a test module: pytest collects nothing here.
+"""Rigs for the Claude Code plugin tests (`clients/claude-code/`): the API server over a bundle with a push adapter (the one
+its README documents), served in this process, the plugin's MCP server as a process spoken to line by line, its hook run
+the way Claude Code runs it (the command `hooks.json` declares, through a shell, the event JSON on stdin), both under the
+`python3` Claude Code would find outside this venv, and a loopback server standing in for Loom. Not a test module: pytest
+collects nothing here.
 """
 
 from __future__ import annotations
@@ -26,10 +26,12 @@ import httpx
 import pytest
 import yaml
 
+from loom.api import __main__ as api_main_module
+from loom.api.__main__ import main as api_main
 from loom.contracts import Bundle
 from loom.storage import SqliteStorageBackend
 
-from .children_support import free_port, inference, write_json
+from .children_support import free_port, inference, serving, write_json
 
 ROOT = Path(__file__).resolve().parent.parent
 PLUGIN = ROOT / "clients" / "claude-code"
@@ -61,45 +63,35 @@ def bundle_dict(store: Path) -> dict[str, Any]:
 
 
 class Loom:
-    """`python -m loom.api` for `bundle_dict`, a real process on a loopback port; with `store=False` its store
-    is not made yet, so every command is a 503 (ADR 0005 §10)."""
+    """The API server for `bundle_dict`, built by its own `main()` and served on a loopback port in this process; with `store=False` its
+    store is not made yet, so every command is a 503 (ADR 0005 §10). The plugin's scripts run as processes of their own (that launch is
+    what is under test) and reach it over HTTP like any client."""
 
     def __init__(self, tmp: Path, *, store: bool = True) -> None:
         data = bundle_dict(tmp)
         if store:
             SqliteStorageBackend(Bundle.model_validate(data)).close()
-        self.base = f"http://127.0.0.1:{free_port()}"
-        self.log = tmp / "api.log"
-        with open(self.log, "wb") as log:
-            self.proc = subprocess.Popen(
-                [sys.executable, "-m", "loom.api", str(write_json(tmp / "bundle.json", data)),
-                 "--port", self.base.rsplit(":", 1)[1]],
-                stdout=log, stderr=subprocess.STDOUT, cwd=ROOT,
-            )
-        deadline = time.monotonic() + 40
-        while time.monotonic() < deadline:
-            assert self.proc.poll() is None, f"the API exited with {self.proc.returncode}:\n{self.log.read_text()}"
-            try:
-                if httpx.get(f"{self.base}/health", timeout=1).status_code == 200:
-                    return
-            except httpx.TransportError:
-                time.sleep(0.1)
-        pytest.fail(f"the API never answered:\n{self.log.read_text()}")
+        served = {}
+        patch = pytest.MonkeyPatch()
+        patch.setattr(api_main_module.uvicorn, "run", lambda app, host, port: served.update(app=app))
+        try:
+            assert api_main([str(write_json(tmp / "bundle.json", data)), "--port", "8000"]) == 0
+        finally:
+            patch.undo()
+        self.context = serving(served["app"])
+        self.base = self.context.__enter__()
+        self.client = httpx.Client(base_url=self.base, trust_env=False)
 
     def rows(self, where: str | None = None) -> list[dict[str, Any]]:
         """The observation log as Loom serves it to any client, every column, oldest first."""
         params: dict[str, Any] = {"select": COLUMNS, "limit": 1000}
         if where:
             params["filter"] = where
-        return httpx.get(f"{self.base}/observations", params=params, timeout=10).json()["rows"]
+        return self.client.get("/observations", params=params, timeout=10).json()["rows"]
 
     def stop(self) -> None:
-        self.proc.terminate()
-        try:
-            self.proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait(timeout=5)
+        self.client.close()
+        self.context.__exit__(None, None, None)
 
 
 @pytest.fixture(scope="module")

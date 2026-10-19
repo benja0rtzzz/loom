@@ -1,21 +1,26 @@
 """Rigs for the dev loop's tests (`tests/bundles/bundle.devloop*.yaml`, `src/loom_devloop/`): the stand-ins of what a real loop
-reaches, and `World`, a real parent as a `python -m loom.api` process over a temporary repository with a bare origin.
+reaches, and `World`, the real parent (the API server's own `main()`, with its worker and reviewer children running inside it) over a
+temporary repository with a bare origin.
 
-The stand-ins: a `claude` on PATH that is the parent's and the children's model (it answers each model call with the next reply a
-test queued for that role) and the harness the workers and reviewers run (it applies the edits a test queued, logs what it was
-given, prints the CLI's reply shape); GitHub's REST API, served on a loopback port in GitHub's shapes and read by the REAL GitHub
-tap; the real git and suite-results taps behind the names the bundle gives them; and `uv`, which runs pytest itself and hands
-everything else to the real one. The doors are the real ones, over `GH` and `DANGER_BIN` stubs (`tests/doors.py`). Not a test
-module: pytest collects nothing here.
+The stand-ins: `Claude`, a function that stands where the `claude` program stands (`run_claude`): it is the parent's and the
+children's model (it answers each model call with the next reply a test queued for that role) and the harness the workers and
+reviewers run (it applies the edits a test queued in the worktree it is given, logs what it was given, answers in the CLI's reply
+shape). The launch of the program itself is `tests/test_harness.py`'s. GitHub's REST API, served on a loopback port in GitHub's shapes
+and read by the REAL GitHub tap; the real git and suite-results taps behind the names the bundle gives them; and `uv`, which runs
+pytest itself and hands everything else to the real one. The doors are the real ones, over `GH` and `DANGER_BIN` stubs
+(`tests/doors.py`). Not a test module: pytest collects nothing here.
 """
 
 from __future__ import annotations
 
 import asyncio
+import copy
+import functools
 import importlib.util
 import json
 import os
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -30,22 +35,28 @@ import yaml
 from fastapi import FastAPI
 
 from loom.adapters.gate import NormalizeGate
+from loom.api import create_app
+from loom.api import __main__ as api_main_module
+from loom.api.__main__ import main as api_main
+from loom.core import __main__ as core_main_module
 from loom.config import load_bundle
 from loom.contracts import ApprovalMode, Bundle, OnConflict, Principal, PrincipalKind
-from loom.api import create_app
 from loom.core import Commands, Supervision, Supervisor, run_cycle
 from loom.core.children import SupervisedRegistry
-from loom.core.runner import Launch, ProcessRunner, Runner as Runner_, Started, _lock_held
+from loom.core.runner import Launch, Runner as Runner_, Started, _lock_held
+from loom.harness import ClaudeCodeHarness
 from loom.safety.executor import Executor
 from loom.safety.gate import evaluate_gate
 from loom.safety.registry import Registry
 from loom.storage import SqliteStorageBackend, workspace_dir
+from loom.tools.children import Parent
+from loom.tools.claude_cli import ClaudeResult
 from loom.util.time import now_utc
-from loom_devloop import records
+from loom_devloop import proc, records, sandbox
 
-from .children_support import free_port, serving
+from .children_support import Host, left_running, serving
 from .support import copy_tree
-from .doors import BUDGET_FILE, CHECKLIST, GOOD_VIEW, MAIN_PYPROJECT, UV_STUB, Lane, issue_body
+from .doors import BUDGET_FILE, CHECKLIST, GOOD_VIEW, MAIN_PYPROJECT, Lane, Memory, clean_env, issue_body, pr_land, pr_open, run_door
 from .test_core_loop import _ScriptedTransport as Scripted
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -108,112 +119,89 @@ DEMO_EDITS = [["write", "src/demo.py", "VALUE = 1\n"], ["write", "tests/test_dem
 
 # --- the stand-in `claude` ----------------------------------------------------------------------------------------------------
 
-STANDIN_CLAUDE = r'''#!/usr/bin/env python3
-import json, os, subprocess, sys, time
+class Claude:
+    """A function that stands where the `claude` program stands (`run_claude`, which the model transport and the Claude Code harness both
+    call), for tests that are not about launching the program. `queue(name, *items)` scripts it, `calls(name)` reads what it was given.
 
-args = sys.argv[1:]
-if "--version" in args:
-    print("2.1.283 (Claude Code)")
-    sys.exit(0)
-home = os.environ["STANDIN_DIR"]
-prompt = sys.stdin.read()
+    A call that carries `--settings` is a harness run: the next item of `harness-work` (or `harness-review`, in a scratch worktree
+    named `review-...`) says what happens in the worktree it is given (`edits`: writes and removals; `peek`: files to read back; `run`:
+    commands to log the answer of; `hold_index`; `wait_for`: a file a test creates to let it go), how it ends (`mode`: ok, crash, limit)
+    and what it says (`reply`). Any other call is a model call: the next `model-parent`, `model-worker` or `model-reviewer` item, by
+    the role its system prompt names, is its reply. `--version` answers as the program does."""
 
+    def __init__(self) -> None:
+        self._queues: dict[str, list[dict[str, Any]]] = {}
+        self._taken: dict[str, int] = {}
+        self._log: dict[str, list[dict[str, Any]]] = {}
 
-def pop(queue):
-    path = os.path.join(home, queue + ".jsonl")
-    lines = open(path).read().splitlines() if os.path.exists(path) else []
-    seen = int(open(path + ".n").read()) if os.path.exists(path + ".n") else 0
-    open(path + ".n", "w").write(str(seen + 1))
-    return json.loads(lines[seen]) if seen < len(lines) else None
+    def queue(self, name: str, *items: dict[str, Any]) -> None:
+        self._queues.setdefault(name, []).extend(items)
 
+    def calls(self, name: str) -> list[dict[str, Any]]:
+        return list(self._log.get(name, []))
 
-def log(name, entry):
-    with open(os.path.join(home, name + ".jsonl"), "a") as handle:
-        handle.write(json.dumps(entry) + "\n")
+    def install(self, monkeypatch) -> Claude:
+        """In place of the program, in the model transport and the harness. The harness also probes that the OS sandbox can be applied,
+        which a stand-in cannot answer and a test run may itself be inside one: that one check becomes `/usr/bin/true`."""
+        monkeypatch.setattr("loom.inference.claude.run_claude", self)
+        monkeypatch.setattr("loom.harness.claude_code.run_claude", self)
+        monkeypatch.setitem(ClaudeCodeHarness.__init__.__kwdefaults__, "sandbox_check", ("/usr/bin/true",))
+        return self
 
+    def _pop(self, name: str) -> dict[str, Any] | None:
+        taken = self._taken.get(name, 0)
+        self._taken[name] = taken + 1
+        queue = self._queues.get(name, [])
+        return queue[taken] if taken < len(queue) else None
 
-if "--settings" in args:
-    kind = "review" if os.path.basename(os.getcwd()).startswith("review-") else "work"
-    item = pop("harness-" + kind) or {}
-    resumed = "--resume" in args
-    session = args[args.index("--resume") + 1] if resumed else args[args.index("--session-id") + 1]
-    peek = {name: open(name).read() for name in item.get("peek", []) if os.path.exists(name)}
-    ran = {" ".join(argv): subprocess.run(argv, capture_output=True, text=True).stdout for argv in item.get("run", [])}
-    log("harness", {"kind": kind, "argv": args, "cwd": os.getcwd(), "stdin": prompt, "session": session, "resumed": resumed, "peek": peek,
-                    "ran": ran, "env": {k: v for k, v in os.environ.items() if k.startswith("LOOM_")}})
-    if item.get("hold_index"):  # a git failure after the run: the worktree's index is locked when Loom reads the change
-        lock = subprocess.run(["git", "rev-parse", "--git-path", "index.lock"], capture_output=True, text=True).stdout.strip()
-        open(os.path.abspath(lock), "w").write("")
-    deadline = time.time() + 60  # bounded: a test releases the run by creating this file
-    while item.get("wait_for") and not os.path.exists(item["wait_for"]) and time.time() < deadline:
-        time.sleep(0.1)
-    for op in item.get("edits", []):
-        if op[0] == "write":
-            os.makedirs(os.path.dirname(op[1]) or ".", exist_ok=True)
-            open(op[1], "w").write(op[2])
-        else:
-            os.remove(op[1])
-    mode = item.get("mode", "ok")
-    if mode == "crash":
-        sys.exit(137)
-    body = {"type": "result", "session_id": session, "is_error": mode == "limit", "result": item.get("reply", "done"),
-            "usage": {"input_tokens": 11, "output_tokens": 7}, "total_cost_usd": 0.01}
-    if mode == "limit":
-        body["result"] = item.get("limit", "Claude AI usage limit reached|1760000000")
-    print(json.dumps(body))
-    sys.exit(1 if mode == "limit" else 0)
+    def _record(self, name: str, entry: dict[str, Any]) -> None:
+        self._log.setdefault(name, []).append(entry)
 
-system = args[args.index("--system-prompt") + 1]
-role = "reviewer" if "dev-loop reviewer" in system else "worker" if "dev-loop worker" in system else "parent"
-item = pop("model-" + role) or {"proposals": [], "output": {"recommendation": "nothing", "rationale": "nothing to do"}}
-log("model", {"role": role, "model": args[args.index("--model") + 1], "system": system, "prompt": prompt})
-print(json.dumps({"type": "result", "is_error": False, "result": json.dumps(item), "usage": {"input_tokens": 3, "output_tokens": 2}}))
-'''
+    async def __call__(self, args, *, stdin=None, binary="claude", cwd=None, env=None, timeout=None, check=True) -> ClaudeResult:
+        args = list(args)
+        if "--version" in args:
+            return ClaudeResult("2.1.283 (Claude Code)\n", "", 0)
+        if "--settings" in args:
+            return await self._harness(args, stdin or "", cwd or os.getcwd(), env or {})
+        system = args[args.index("--system-prompt") + 1]
+        role = "reviewer" if "dev-loop reviewer" in system else "worker" if "dev-loop worker" in system else "parent"
+        item = self._pop("model-" + role) or QUIET
+        self._record("model", {"role": role, "model": args[args.index("--model") + 1], "system": system, "prompt": stdin})
+        body = {"type": "result", "is_error": False, "result": json.dumps(item), "usage": {"input_tokens": 3, "output_tokens": 2}}
+        return ClaudeResult(json.dumps(body), "", 0)
 
+    async def _harness(self, args: list[str], prompt: str, cwd: str, env) -> ClaudeResult:
+        kind = "review" if os.path.basename(cwd).startswith("review-") else "work"
+        item = self._pop("harness-" + kind) or {}
+        resumed = "--resume" in args
+        session = args[args.index("--resume") + 1] if resumed else args[args.index("--session-id") + 1]
+        peek = {name: Path(cwd, name).read_text() for name in item.get("peek", []) if Path(cwd, name).exists()}
+        ran = {" ".join(argv): subprocess.run(argv, cwd=cwd, capture_output=True, text=True).stdout for argv in item.get("run", [])}
+        self._record("harness", {"kind": kind, "argv": args, "cwd": cwd, "stdin": prompt, "session": session, "resumed": resumed, "peek": peek,
+                                 "ran": ran, "env": {k: v for k, v in env.items() if k.startswith("LOOM_")}})
+        if item.get("hold_index"):  # a git failure after the run: the worktree's index is locked when Loom reads the change
+            lock = subprocess.run(["git", "rev-parse", "--git-path", "index.lock"], cwd=cwd, capture_output=True, text=True).stdout.strip()
+            Path(cwd, lock).write_text("")
+        for _ in range(1200):  # bounded: a test releases the run by creating this file
+            if not item.get("wait_for") or os.path.exists(item["wait_for"]):
+                break
+            await asyncio.sleep(0.05)
+        for op in item.get("edits", []):
+            target = Path(cwd, op[1])
+            if op[0] == "write":
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(op[2])
+            else:
+                target.unlink()
+        mode = item.get("mode", "ok")
+        if mode == "crash":
+            return ClaudeResult("", "", 137)
+        body = {"type": "result", "session_id": session, "is_error": mode == "limit", "result": item.get("reply", "done"),
+                "usage": {"input_tokens": 11, "output_tokens": 7}, "total_cost_usd": 0.01}
+        if mode == "limit":
+            body["result"] = item.get("limit", "Claude AI usage limit reached|1760000000")
+        return ClaudeResult(json.dumps(body), "", 1 if mode == "limit" else 0)
 
-# The harness probes that the OS sandbox can be applied (`/usr/bin/sandbox-exec`), which no stand-in can answer, and a test run may itself be
-# inside a sandbox, where nothing can; the publish handler runs a worker's tests under the same sandbox. The processes a world starts get this
-# `sitecustomize` ahead of everything on PYTHONPATH: when (and only when) one of them imports the Claude Code harness, that one check becomes
-# `/usr/bin/true` (the argument the harness tests pass), and when it imports `loom_devloop.sandbox`, its program becomes the stand-in beside
-# (`bin/sandbox-standin`: it applies nothing and logs the profile it was handed) and its check the same `/usr/bin/true`. No flag of the
-# bound itself is touched. It imports nothing at start, so a process that never meets either pays nothing.
-SITECUSTOMIZE = """import importlib.abc
-import importlib.util
-import os
-import sys
-
-
-def harness(module):
-    module.ClaudeCodeHarness.__init__.__kwdefaults__["sandbox_check"] = ("/usr/bin/true",)
-
-
-def sandbox(module):
-    module.PREFIX = (os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", "sandbox-standin"), "-p")
-    module.CHECK = ("/usr/bin/true",)
-
-
-PATCHES = {"loom.harness.claude_code": harness, "loom_devloop.sandbox": sandbox}
-
-
-class Finder(importlib.abc.MetaPathFinder):
-    def find_spec(self, name, path, target=None):
-        if name not in PATCHES:
-            return None
-        sys.meta_path.remove(self)
-        spec = importlib.util.find_spec(name)
-        sys.meta_path.insert(0, self)
-        execute = spec.loader.exec_module
-
-        def exec_module(module):
-            execute(module)
-            PATCHES[name](module)
-
-        spec.loader.exec_module = exec_module
-        return spec
-
-
-sys.meta_path.insert(0, Finder())
-"""
 
 # The sandbox the processes of a world run a worker's tests under: it applies nothing, logs the profile and the environment it was handed
 # (`sandbox.jsonl` in the stand-ins' folder), and runs the command.
@@ -255,11 +243,10 @@ def real_uv() -> str:
 
 
 def install_standins(bin_dir: Path, github_url: str) -> None:
-    """On PATH ahead of everything: `claude`, the three taps (the real ones, by the names the bundle gives) and `uv`."""
+    """In a folder to put on PATH ahead of everything: the three taps (the real ones, by the names the bundle gives, the GitHub one
+    pointed at `github_url`), the sandbox stand-in and `uv`, which runs the worker's pytest itself (or `synth_pytest`) and hands
+    everything else to the real one."""
     python = sys.executable
-    (bin_dir.parent / "site").mkdir(parents=True, exist_ok=True)
-    (bin_dir.parent / "site" / "sitecustomize.py").write_text(SITECUSTOMIZE)
-    executable(bin_dir / "claude", STANDIN_CLAUDE)
     executable(bin_dir / "sandbox-standin", STANDIN_SANDBOX)
     taps = ROOT / "connectors" / "adapters"
     executable(bin_dir / "loom-tap-github", f'#!/bin/sh\nexec "{python}" "{taps}/github/src/loom_tap_github/tap.py" "$@" --api-url "{github_url}"\n')
@@ -322,7 +309,7 @@ class GitHub:
         self.context.__exit__(None, None, None)
 
 
-# --- the world: a parent process over a temporary repository ---------------------------------------------------------------------------
+# --- the world: the parent over a temporary repository -------------------------------------------------------------------------------------
 
 
 def lines_body(ticked: int, lines: list[str] = CHECKLIST) -> str:
@@ -330,29 +317,36 @@ def lines_body(ticked: int, lines: list[str] = CHECKLIST) -> str:
 
 
 class World:
-    """A real `python -m loom.api tests/bundles/bundle.devloop.yaml` in a clone of a bare origin, with the stand-ins ahead on PATH.
-    `queue` scripts the model and harness replies; `cycle` runs one cycle; `rows` reads the parent's log as any client does. `stop` ends the
-    parent and every child it started, the detached ones too, and says which could not be stopped: a test never leaves a process behind.
+    """The real parent for tests/bundles/bundle.devloop.yaml, built by the API server's own `main()` and served on the test file's host,
+    with the worker and the reviewer children it starts running inside it, in a clone of a bare origin with the stand-ins ahead on PATH.
+    `queue` scripts the model and harness replies (`Claude`); `cycle` runs one cycle; `rows` reads the parent's log as any client does.
+    `stop` ends the children it started, the detached ones too, and says which could not be stopped: a test leaves nothing running.
+    A cycle reads the taps its `polls` name (each is a process of its own, the git one several): the ones whose data the cycle
+    acts on, or the test then reads back from the log.
 
     A world that `landing` has what the land door asks of a checkout (the budgets and pytest settings on main, a suite runner that prints its
-    CPU line, a PR head on origin) as well as the open door: the hold capability runs both for real, over the `GH` stub."""
+    CPU line, a PR head on origin) as well as the open door: the hold capability runs both over the `GH` stub. The two doors are the real
+    ones, their Python run in this process as tests/test_pr_open.py runs it, with git for real: a test that started a door as a process
+    would belong to the tooling group (tests/tooling.py), and these are the product's."""
 
-    def __init__(self, tmp_path: Path, lane_template: Path, *, landing: bool = False) -> None:
-        self.landing = landing
+    def __init__(self, tmp_path: Path, lane_template: Path, host: Host, monkeypatch, *, landing: bool = False) -> None:
+        self.landing, self.host, self._patch = landing, host, monkeypatch
         self.lane = Lane(tmp_path, lane_template)
         self.stub, self.work_dir = self.lane.stub, self.lane.work
         self.stub.set_issue(title=GOAL_TITLE, body=lines_body(0), labels=("gates",))
         self.standin = tmp_path / "standin"
         self.standin.mkdir()
+        self.claude = Claude().install(monkeypatch)
         self.github = GitHub(self.stub.issue_body)
-        self.suite_runner = executable(tmp_path / "uv-stub", UV_STUB)  # the land door's suite, which prints its CPU line
-        (tmp_path / "uv.log").write_text("")
+        self.doors: list[Memory] = []  # one for each door the loop ran: what the stubs saw (`suites` for the land door's)
         install_standins(tmp_path / "bin", self.github.url)
         self._seed_repository()
-        self.port = free_port()
-        self.url = f"http://127.0.0.1:{self.port}"
-        self.log = tmp_path / "parent.log"
-        self.proc: subprocess.Popen | None = None
+        self.url = host.url
+        self._built: list[Commands] = []
+        self._storage: list[Any] = []
+        self._taps: list[Any] | None = None  # the parent's adapters as built, and `live` the list its cycles read
+        self._live: list[Any] | None = None
+        self._polls: tuple[str, ...] = ()
 
     def _seed_repository(self) -> None:
         """main carries the lane's document; the doors, the plugin and the judge's role are the real ones, linked and never tracked."""
@@ -374,56 +368,92 @@ class World:
             subprocess.run(["git", *args], cwd=work, check=True, capture_output=True)
         subprocess.run(["git", "checkout", "-q", "-B", "main", "origin/main"], cwd=work, check=True, capture_output=True)
 
-    def env(self) -> dict[str, str]:
-        base = {k: v for k, v in os.environ.items() if not k.startswith("LOOM_")}
-        path = f"{self.lane.root / 'bin'}{os.pathsep}{base.get('PATH', '')}"
-        site = os.pathsep.join(filter(None, [str(self.lane.root / "site"), base.get("PYTHONPATH", "")]))
-        landing = {"UV": str(self.suite_runner), "UV_LOG": str(self.lane.root / "uv.log"), "STUB_CPU": "1.5"} if self.landing else {}
-        return {**base, **self.stub.env(), **landing, "PATH": path, "PYTHONPATH": site, "STANDIN_DIR": str(self.standin), "LOOM_URL": self.url,
-                "TMPDIR": str(self.lane.tmpdir), "GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@example.com",
-                "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@example.com"}
-
     def start(self) -> World:
         secret = self.work_dir / ".loom" / "secrets" / "devloop"
         secret.mkdir(parents=True)
         (secret / "github-read").write_text(json.dumps({"token": "t0k3n"}))
         SqliteStorageBackend(load_bundle(PARENT), base_dir=self.work_dir / ".loom" / "data").close()  # the store a first cycle needs
-        with open(self.log, "wb") as log:
-            self.proc = subprocess.Popen([sys.executable, "-m", "loom.api", str(PARENT), "--port", str(self.port)],
-                                         cwd=self.work_dir, env=self.env(), stdout=log, stderr=subprocess.STDOUT)
-        deadline = time.monotonic() + 40
-        while time.monotonic() < deadline:
-            assert self.proc.poll() is None, f"the parent exited with {self.proc.returncode}:\n{self.log.read_text()}"
-            try:
-                if httpx.get(f"{self.url}/health", timeout=1).status_code == 200:
-                    return self
-            except httpx.TransportError:
-                time.sleep(0.1)
-        raise AssertionError(f"the parent never answered:\n{self.log.read_text()}")
+        patch = self._patch
+        # What the loop's handlers read of the process they run in: the checkout it was started in, its PATH (the taps, the stubs of the
+        # doors), the sandbox stand-in the worker's tests run under, and its own address.
+        patch.chdir(self.work_dir)
+        for name, value in {**self.stub.env(), "STANDIN_DIR": str(self.standin), "LOOM_URL": self.url, "TMPDIR": str(self.lane.tmpdir),
+                            "PATH": f"{self.lane.root / 'bin'}{os.pathsep}{os.environ['PATH']}", "GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@example.com",
+                            "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@example.com"}.items():
+            patch.setenv(name, value)
+        patch.setattr(sandbox, "PREFIX", (str(self.lane.root / "bin" / "sandbox-standin"), "-p"))
+        patch.setattr(sandbox, "CHECK", ("/usr/bin/true",))
+        patch.setattr(proc, "run", partial(self._run, real=proc.run))
+        # The app as the API server builds it, handed to the file's host instead of uvicorn, at the port the children are told to report to.
+        built, storage, served = self._built, self._storage, {}
+        real_build, real_pending = api_main_module.build_commands, api_main_module.PendingStorage
+
+        def build(bundle, pending, **more):
+            built.append(real_build(bundle, pending, **more))
+            return built[-1]
+
+        def pending(bundle):
+            storage.append(real_pending(bundle))
+            return storage[-1]
+
+        patch.setattr(core_main_module, "_build_adapters", self._taps_of(core_main_module._build_adapters))
+        patch.setattr(api_main_module, "build_commands", build)
+        patch.setattr(api_main_module, "PendingStorage", pending)
+        patch.setattr(api_main_module.uvicorn, "run", lambda app, host, port: served.update(app=app))
+        assert api_main([str(PARENT), "--port", str(self.host.port)]) == 0
+        self.host.use(served["app"])
+        return self
 
     def stop(self) -> list[str]:
-        """End the parent and every child under it (their process groups: the harness stand-ins go too), and return the child locks still
-        held afterwards. A child lock is held by exactly the live child that owns it, so this is the list of processes left behind."""
-        if self.proc is not None:
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait(timeout=5)
-        locks = sorted((self.work_dir / ".loom" / "data" / "children").rglob("child.lock"))
-        runner = ProcessRunner(grace=3.0)
-        for lock in locks:  # (a child outlives its parent on purpose: `detach`)
-            asyncio.run(runner.stop(json.dumps({"lock": str(lock)})))
+        """Stop every child under the parent, and return what was left running: a child or a request of one the parent's rows did not name, and
+        the child locks still held afterwards. A child lock is held by exactly the live child that owns it."""
+        left = asyncio.run_coroutine_threadsafe(self._stop_children(), self.host.loop).result(60) if self._built else []
+        self.host.use(None)
+        for pending in self._storage:
+            pending.close()
+        if hasattr(self, "_client"):
+            self._client.close()
         self.github.close()
-        return [str(lock) for lock in locks if _lock_held(str(lock))]
+        locks = sorted((self.work_dir / ".loom" / "data" / "children").rglob("child.lock"))
+        return left + [str(lock) for lock in locks if _lock_held(str(lock))]
+
+    def _taps_of(self, build_adapters):
+        """`build_adapters` that keeps the adapters it makes, and hands the wiring a list that `polls` narrows."""
+        def taps(bundle):
+            made = build_adapters(bundle)
+            if bundle.name == "devloop-goal-2":  # (its children are built by the same function: their adapters are theirs)
+                self._live, self._taps = made, list(made)
+                self._narrow()
+            return made
+
+        return taps
+
+    def _narrow(self) -> None:
+        self._live[:] = [tap for tap in self._taps if tap.config.name in self._polls]
+
+    async def _run(self, argv, *, cwd, env=None, stdin=None, timeout=1800.0, real):
+        """`proc.run`, except that the two doors run in this process (everything else is the real thing)."""
+        name = Path(str(argv[0])).name
+        if name not in (proc.OPEN_DOOR, proc.LAND_DOOR):
+            return await real(argv, cwd=cwd, env=env, stdin=stdin, timeout=timeout)
+        landing = {"UV": str(self.lane.root / "uv-stub"), "STUB_CPU": "1.5"} if self.landing else {}
+        memory = Memory(self.stub, clean_env({**self.stub.env(), **landing, "TMPDIR": str(self.lane.tmpdir)}), cwd=Path(cwd))
+        self.doors.append(memory)
+        done = run_door(pr_open if name == proc.OPEN_DOOR else pr_land, [str(a) for a in argv[1:]], memory)
+        return proc.Done(done.returncode, done.stdout, done.stderr)
+
+    async def _stop_children(self) -> list[str]:
+        supervisor = self._built[0]._wiring["supervisor"]
+        for row in supervisor._store.query_lineage(open_only=True):  # (a child outlives its parent's cycle on purpose: `detach`)
+            await supervisor._runner.stop(row.handle)
+        return await left_running(supervisor._runner)  # and nothing the rows did not name is left running, nor a request one was serving
 
     def wait_for_state(self, unit: str, state: str, *, timeout: float = 90.0) -> None:
         """Poll the parent's log until `unit` stands `state`: a child's work is asynchronous to the cycle that started it."""
         deadline = time.monotonic() + timeout
         while self.states().get(unit) != state:
-            assert time.monotonic() < deadline, f"{unit} never stood {state}: {self.states()}\n{self.log.read_text()[-1500:]}"
-            time.sleep(0.3)
+            assert time.monotonic() < deadline, f"{unit} never stood {state}: {self.states()}"
+            time.sleep(0.1)
 
     # --- scripting and reading -------------------------------------------------------------------------------------------------
 
@@ -433,22 +463,29 @@ class World:
 
     def queue(self, name: str, *items: dict[str, Any]) -> None:
         """Append replies to a stand-in queue: `model-parent`, `model-worker`, `model-reviewer`, `harness-work`, `harness-review`."""
-        with open(self.standin / f"{name}.jsonl", "a") as handle:
-            handle.writelines(json.dumps(item) + "\n" for item in items)
+        self.claude.queue(name, *items)
 
     def calls(self, name: str) -> list[dict[str, Any]]:
-        path = self.standin / f"{name}.jsonl"
-        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        return self.claude.calls(name)
 
-    def cycle(self, key: str, *, timeout: float = 240.0) -> dict[str, Any]:
-        response = httpx.post(f"{self.url}/cycles", json={"key": key}, timeout=timeout)
+    def cycle(self, key: str, *, polls: tuple[str, ...] = (), timeout: float = 240.0) -> dict[str, Any]:
+        self._polls = polls
+        if self._live is not None:
+            self._narrow()
+        response = self.client.post("/cycles", json={"key": key}, timeout=timeout)
         assert response.status_code == 200, response.text
         done = response.json()
-        assert done.get("error") is None, f"cycle {key} raised: {done}\n{self.log.read_text()[-2000:]}"
+        assert done.get("error") is None, f"cycle {key} raised: {done}"
         return done
 
+    @property
+    def client(self) -> httpx.Client:
+        if not hasattr(self, "_client"):
+            self._client = httpx.Client(base_url=self.url, trust_env=False)
+        return self._client
+
     def rows(self, where: str, select: tuple[str, ...] = ("type", "fields")) -> list[dict[str, Any]]:
-        return httpx.get(f"{self.url}/observations", params={"select": list(select), "filter": where, "limit": 200}, timeout=20).json()["rows"]
+        return self.client.get("/observations", params={"select": list(select), "filter": where, "limit": 200}, timeout=20).json()["rows"]
 
     def states(self) -> dict[str, str]:
         """Each unit's newest lifecycle record's state, from the parent's log."""
@@ -459,7 +496,7 @@ class World:
 
     def proposals(self, cycle_id: str) -> list[dict[str, Any]]:
         """What the model proposed in a cycle and how each ended: method, checkpoint_stage, outcome."""
-        cycles = httpx.get(f"{self.url}/cycles", params={"limit": 50}, timeout=20).json()["cycles"]
+        cycles = self.client.get("/cycles", params={"limit": 50}, timeout=20).json()["cycles"]
         return next(c for c in cycles if c["cycle_id"] == cycle_id)["proposals"]
 
     def goal_commits(self, branch: str = GOAL_BRANCH) -> list[str]:
@@ -471,12 +508,19 @@ class World:
         return self.work_dir / ".loom" / "data" / "children" / "devloop-goal-2" / alias / tag
 
 
+@functools.cache
+def _parent_file() -> str:
+    return PARENT.read_text()
 
-def load_parent_config(store: Path) -> dict[str, Any]:
-    """The parent bundle's file as a mapping, its store moved into `store`."""
-    data = yaml.safe_load(PARENT.read_text())
-    data["storage"] = {"options": {"path": str(store / "devloop.sqlite3")}}
-    return data
+
+@functools.cache
+def _parent_config() -> dict[str, Any]:
+    return yaml.safe_load(_parent_file())  # (read once for the file's tests: the parse is most of building a loop)
+
+
+@functools.cache
+def _parent_bundle() -> Bundle:
+    return Bundle.model_validate(_parent_config())  # (validated once for the file's tests: its store is placed by the `base_dir` it is opened with)
 
 
 # --- the parent in this process, for the cases that need no process ----------------------------------------------------------------------
@@ -513,17 +557,20 @@ class Loop:
 
     def __init__(self, tmp_path: Path, data: dict[str, Any] | None = None) -> None:
         tmp_path.mkdir(parents=True, exist_ok=True)
-        self.bundle = Bundle.model_validate(data or load_parent_config(tmp_path))
-        self.storage = SqliteStorageBackend(self.bundle)
+        self.folder = tmp_path
+        self.bundle = Bundle.model_validate(data) if data is not None else _parent_bundle()
+        self.storage = SqliteStorageBackend(self.bundle, base_dir=tmp_path)
         self.runner = Runner()
+        self._gates: dict[tuple[str, str | None], NormalizeGate] = {}
         self._wire()
         self.transport = Scripted([])
 
     def _wire(self) -> None:
-        supervision = Supervision(base_dir=BUNDLES, runner=self.runner, self_api="http://127.0.0.1:9")
+        supervision = Supervision(base_dir=BUNDLES, runner=self.runner, self_api="http://127.0.0.1:9", data_dir=self.folder)
         self.supervisor = Supervisor(self.bundle, self.storage, supervision)
         self.registry = SupervisedRegistry(self.bundle, self.supervisor)
-        self.executor = Executor(self.registry, self.storage, audit=self.bundle.audit, workspace_for=partial(workspace_dir, self.bundle))
+        self.executor = Executor(self.registry, self.storage, audit=self.bundle.audit,
+                                 workspace_for=lambda method: workspace_dir(self.bundle, method, self.folder))
 
     def revise(self, note: str) -> None:
         """The same bundle with one more principle: a new revision, over the same store."""
@@ -535,7 +582,10 @@ class Loop:
 
     def put(self, adapter: str, record: dict[str, Any], stream: str | None = None) -> None:
         config = next(a for a in self.bundle.adapters if a.name == adapter)
-        gate = NormalizeGate(config, normalize=config.streams[stream].normalize, source=f"{adapter}.{stream}") if stream else NormalizeGate(config)
+        if (adapter, stream) not in self._gates:  # (a gate compiles its expressions: once for each recipe, not for each record)
+            self._gates[adapter, stream] = (NormalizeGate(config, normalize=config.streams[stream].normalize, source=f"{adapter}.{stream}")
+                                            if stream else NormalizeGate(config))
+        gate = self._gates[adapter, stream]
         self.storage.write_envelope(gate.normalize(record), OnConflict.ignore if stream is None else OnConflict.update)
 
     def issue(self, ticked: int, lines: int = 3) -> None:
@@ -585,34 +635,6 @@ def issue_record(body: str, number: int = 2) -> dict[str, Any]:
 
 # --- rigs for the handlers, each in this process ---------------------------------------------------------------------------------------------
 
-
-class Standins:
-    """The stand-in `claude` and its queues for a test that runs a handler in this process: `install` puts it ahead on PATH and relaxes the
-    harness's probe of the OS sandbox (a stand-in cannot answer it, and a test run may itself be inside one)."""
-
-    def __init__(self, root: Path) -> None:
-        self.dir = root / "standin"
-        self.dir.mkdir()
-        self.bin = root / "claude-bin"
-        executable(self.bin / "claude", STANDIN_CLAUDE)
-
-    def install(self, monkeypatch) -> Standins:
-        from loom.harness import ClaudeCodeHarness
-
-        monkeypatch.setenv("PATH", f"{self.bin}{os.pathsep}{os.environ['PATH']}")
-        monkeypatch.setenv("STANDIN_DIR", str(self.dir))
-        monkeypatch.setitem(ClaudeCodeHarness.__init__.__kwdefaults__, "sandbox_check", ("/usr/bin/true",))
-        return self
-
-    def queue(self, name: str, *items: dict[str, Any]) -> None:
-        with open(self.dir / f"{name}.jsonl", "a") as handle:
-            handle.writelines(json.dumps(item) + "\n" for item in items)
-
-    def calls(self, name: str) -> list[dict[str, Any]]:
-        path = self.dir / f"{name}.jsonl"
-        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
-
-
 def gh_stub(root: Path, body: str = "the goal's body") -> Path:
     """A `gh` that answers an issue read with `body` and keeps the argv of each call beside itself (`calls.log`)."""
     where = executable(root / "gh-bin" / "gh", f'#!/bin/sh\necho "$@" >> "$(dirname "$0")/calls.log"\ncat <<\'END\'\n{body}\nEND\n')
@@ -620,11 +642,11 @@ def gh_stub(root: Path, body: str = "the goal's body") -> Path:
 
 
 class Log:
-    """A real Agent API over a store that declares the parent's events adapter (the one in the bundle): the parent's log as a handler
-    reaches it, to read and to write. `fields` reads back what was stored."""
+    """A real Agent API over a store that declares the parent's events adapter (the one in the bundle), served on the test file's host: the
+    parent's log as a handler reaches it, to read and to write. `parent` is how a child reaches it; `fields` reads back what was stored."""
 
-    def __init__(self, tmp_path: Path) -> None:
-        events = next(a for a in yaml.safe_load(PARENT.read_text())["adapters"] if a["name"] == "events")
+    def __init__(self, tmp_path: Path, host: Host) -> None:
+        events = next(a for a in copy.deepcopy(_parent_config())["adapters"] if a["name"] == "events")
         (tmp_path / "log").mkdir()
         data = {"name": "fake-parent", "schema_version": "v1", "goal": {"objectives": {"noop": "m.events >= 0"}},
                 "measures": {"events": {"aggregation": "count", "default": 0}}, "behavior": {"directive": "a log"}, "adapters": [events],
@@ -634,15 +656,32 @@ class Log:
         self.storage = SqliteStorageBackend(bundle, shared_across_threads=True)
         registry = Registry(bundle)
         commands = Commands(bundle, self.storage, registry, Executor(registry, self.storage))
-        self.context = serving(create_app(bundle, self.storage, commands=commands))
-        self.url = self.context.__enter__()
+        self.host, self.path = host, tmp_path / "log" / "log.sqlite3"
+        self.url = host.use(create_app(bundle, self.storage, commands=commands))
+        self.parent = Parent(self.url, records.EVENTS)
+
+    def reset(self) -> Log:
+        """Empty the log, for the next test of a file that serves one log from its one server (building a Loom is most of a handler test)."""
+        side = sqlite3.connect(self.path)
+        with side:
+            side.execute("delete from observations")
+        side.close()
+        return self
 
     def fields(self, where: str = "true") -> list[dict[str, Any]]:
-        rows = httpx.get(f"{self.url}/observations", params={"select": ["fields"], "filter": where, "limit": 500}, timeout=20).json()["rows"]
+        rows = self.parent_client.get("/observations", params={"select": ["fields"], "filter": where, "limit": 500}, timeout=20).json()["rows"]
         return [row["fields"] for row in rows]
 
+    @property
+    def parent_client(self) -> httpx.Client:
+        if not hasattr(self, "_client"):
+            self._client = httpx.Client(base_url=self.url, trust_env=False)
+        return self._client
+
     def close(self) -> None:
-        self.context.__exit__(None, None, None)
+        self.host.use(None)
+        if hasattr(self, "_client"):
+            self._client.close()
         self.storage.close()
 
 

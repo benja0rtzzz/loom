@@ -1,7 +1,7 @@
 """`report_to_parent`, the handler a child reports with (DESIGN.md §5): every way a report can
 fail, against a real loopback server that answers as the parent's Agent API would. The server is
 scripted per connection (answer, or drop the connection), so a retry is a second connection
-the test can count. The happy path through two real processes is `tests/test_core_children_e2e.py`.
+the test can count. The happy path through a parent and its child is `tests/test_core_children_e2e.py`.
 """
 
 from __future__ import annotations
@@ -15,9 +15,7 @@ from contextlib import contextmanager
 import pytest
 
 from loom.tools import children
-from loom.tools.children import (
-    PARENT_ADAPTER_ENV, PARENT_API_ENV, ParentRefused, ParentUnreachable, report_to_parent,
-)
+from loom.tools.children import Parent, ParentRefused, ParentUnreachable, report_to_parent
 
 RECORDS = [{"task": "t1"}, {"task": "t2"}]
 STORED = {"records": [{"index": 0, "status": "stored", "reason": None}, {"index": 1, "status": "stored", "reason": None}]}
@@ -80,57 +78,48 @@ def quick_retries(monkeypatch):
     monkeypatch.setattr(children, "_REPORT_PAUSE", 0.01)
 
 
-def _link(monkeypatch, server: _Parent, adapter: str = "results") -> None:
-    monkeypatch.setenv(PARENT_API_ENV, f"http://127.0.0.1:{server.server_address[1]}")
-    monkeypatch.setenv(PARENT_ADAPTER_ENV, adapter)
+def _link(server: _Parent, adapter: str = "results") -> Parent:
+    return Parent(api=f"http://127.0.0.1:{server.server_address[1]}", adapter=adapter)
 
 
-async def test_a_report_is_posted_to_the_adapter(monkeypatch):
+async def test_a_report_is_posted_to_the_adapter():
     with parent([(200, STORED)]) as server:
-        _link(monkeypatch, server)
-        assert await report_to_parent(RECORDS) == {"stored": 2}
+        assert await report_to_parent(RECORDS, parent=_link(server)) == {"stored": 2}
     assert server.requests == [("POST /observations HTTP/1.1", {"adapter": "results", "records": RECORDS})]
 
 
-@pytest.mark.parametrize("env", [{}, {PARENT_API_ENV: "http://127.0.0.1:1"}, {PARENT_ADAPTER_ENV: "results"}], ids=["none", "api_only", "adapter_only"])
-async def test_no_parent_link_nothing_to_report(monkeypatch, env):
-    monkeypatch.delenv(PARENT_API_ENV, raising=False)
-    monkeypatch.delenv(PARENT_ADAPTER_ENV, raising=False)
-    for name, value in env.items():
-        monkeypatch.setenv(name, value)
+async def test_no_parent_link_nothing_to_report():
     with pytest.raises(ParentUnreachable, match="no parent to report to"):
-        await report_to_parent(RECORDS)  # half a link is no link: it must not even try the address
+        await report_to_parent(RECORDS)  # (half a link is not spellable: a `Parent` has its address and its adapter)
+    with pytest.raises(ParentUnreachable, match="no parent to report to"):
+        await report_to_parent(RECORDS, parent=None)
 
 
-async def test_a_gate_refusal_fails_the_report(monkeypatch):
+async def test_a_gate_refusal_fails_the_report():
     refused = {"records": [
         {"index": 0, "status": "stored", "reason": None},
         {"index": 1, "status": "refused", "reason": "the gate wants a `task` field"},
     ]}
     with parent([(200, refused)]) as server:
-        _link(monkeypatch, server)
         with pytest.raises(ParentRefused, match=r"refused 1 record\(s\).*the gate wants a `task` field"):
-            await report_to_parent(RECORDS)  # a 200 that stored nothing of one record is not a delivered report
+            await report_to_parent(RECORDS, parent=_link(server))  # a 200 that stored nothing of one record is not a delivered report
 
 
-async def test_an_error_status_fails_the_report(monkeypatch):
+async def test_an_error_status_fails_the_report():
     with parent([(503, {"detail": "the parent has no store yet"})]) as server:
-        _link(monkeypatch, server)
         with pytest.raises(ParentRefused, match="503.*no store yet"):
-            await report_to_parent(RECORDS)
+            await report_to_parent(RECORDS, parent=_link(server))
     assert server.connections == 1  # an answer, even a refusal, is not retried
 
 
-async def test_a_late_parent_is_retried(monkeypatch):
+async def test_a_late_parent_is_retried():
     with parent([None, None, (200, STORED)]) as server:
-        _link(monkeypatch, server)
-        assert await report_to_parent(RECORDS) == {"stored": 2}  # the third try lands
+        assert await report_to_parent(RECORDS, parent=_link(server)) == {"stored": 2}  # the third try lands
     assert server.connections == 3
 
 
-async def test_a_silent_parent_is_unreachable(monkeypatch):
+async def test_a_silent_parent_is_unreachable():
     with parent([None]) as server:
-        _link(monkeypatch, server)
         with pytest.raises(ParentUnreachable, match="did not answer 3 times"):
-            await report_to_parent(RECORDS)
+            await report_to_parent(RECORDS, parent=_link(server))
     assert server.connections == 3

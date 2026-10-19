@@ -1,17 +1,18 @@
 """Running a child: the runner interface and its two implementations (DESIGN.md §10).
 
 A parent never holds a child, only a `Runner` and the opaque handle it gave back. The
-`ProcessRunner` starts one OS process per child (`python -m loom.core.child`), so a crash
-in a child takes nothing of its parent's down, and a handle names that process well
-enough for a *restarted* parent to find it again: liveness is asked of the runner, from
-the operating system, never remembered by the parent (ADR 0007 §2, lineage). A child is
-named by its lock file alone, which the parent locks before the child exists and hands it
-down, so there is no instant at which a child runs that a lineage row written first could
-not find (`Runner.locate`). The `InProcessRunner` serves a child's app inside this process
-for tests; it isolates nothing.
+`InProcessRunner` serves each child's app inside the parent's own process, over a store of its
+own, and is the default (`core.children` says why). The `ProcessRunner` starts one OS process per
+child (`python -m loom.core.child`), so a crash in a child takes nothing of its parent's down, and
+a handle names that process well enough for a *restarted* parent to find it again: liveness is
+asked of the runner, from the operating system, never remembered by the parent (ADR 0007 §2,
+lineage). Either way a child is named by its lock file alone, which the runner locks before the
+child exists, so there is no instant at which a child runs that a lineage row written first could
+not find (`Runner.locate`).
 
-What crosses to a child is one JSON `Launch` on its stdin, once, and from then on only its
-own Agent API (`POST /observations`, `POST /cycles`): no shared memory, store or file.
+What crosses to a child is one JSON `Launch`, once, and from then on only its own Agent API
+(`POST /observations`, `POST /cycles`): no shared store, object or environment. Where the child
+reports back is in the `Launch` too (`parent`), one per child.
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ import time
 import uuid
 import warnings
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -35,24 +36,29 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..errors import LoomError
-from ..tools.children import PARENT_ADAPTER_ENV, PARENT_API_ENV
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
 
     from ..storage.backend import StorageBackend
 
-__all__ = [
-    "InProcessRunner", "Launch", "ParentLink", "ProcessRunner", "Runner", "RunnerError", "Started",
-    "PARENT_ADAPTER_ENV", "PARENT_API_ENV", "child_env",
-]
+__all__ = ["ForeignChild", "InProcessRunner", "Launch", "ParentLink", "ProcessRunner", "Runner", "RunnerError", "Started"]
 
 LOCK_NAME = "child.lock"
 LOG_NAME = "child.log"
+#: What an in-process child writes in its lock file in place of a pid: the process that runs it is its parent's own, which
+#: no runner may ever signal, and `ProcessRunner` reads this as "not mine" at once instead of waiting for a pid.
+IN_PROCESS = "in-process"
 
 
 class RunnerError(LoomError):
     """A child could not be started, or would not stop."""
+
+
+class ForeignChild(RunnerError):
+    """A live child that is not this runner's to stop: it runs in another process, or was started by the other kind
+    of runner (a handle is `{"lock", "pid"}` for a child process and `{"lock", "id"}` for one in-process). Asking whether
+    it lives is fine (that is its lock); stopping it is its own runner's, in its own process."""
 
 
 class ParentLink(BaseModel):
@@ -94,6 +100,11 @@ class Started:
 class Runner(ABC):
     """How a child comes to run, is asked about, spoken to and stopped."""
 
+    #: Whether a child goes on running when the process that started it ends. When it does not, the
+    #: process that finds such a child gone starts it again from its lineage row (`core.children`)
+    #: instead of closing the row: its state is in its own store, which is all a restart needs.
+    survives_parent: bool = True
+
     def locate(self, workdir: Path) -> str:
         """The handle a child started in `workdir` is found by, known before it starts, so the
         supervisor can write its lineage row first and replace this with the handle `start`
@@ -121,15 +132,11 @@ class Runner(ABC):
     def client(self, handle: str, api: str) -> httpx.AsyncClient:
         """A client of the child's Agent API, which the caller closes."""
 
-
-def child_env(parent: ParentLink | None) -> dict[str, str]:
-    """The environment a child starts with: this process's, except for the parent link, which is
-    the child's own parent's or none. One inherited from this process's own parent would point
-    a grandchild's reports at its grandparent."""
-    env = {k: v for k, v in os.environ.items() if k not in (PARENT_API_ENV, PARENT_ADAPTER_ENV)}
-    if parent is not None:
-        env[PARENT_API_ENV], env[PARENT_ADAPTER_ENV] = parent.api, parent.adapter
-    return env
+    def parent_client(self, api: str) -> httpx.AsyncClient:
+        """A client of the Agent API at `api`, the address a child of this runner was told to report to,
+        which the caller closes. The parent is reached over the network unless it is itself one of this
+        runner's children."""
+        return httpx.AsyncClient(base_url=api, trust_env=False, timeout=5.0, verify=api.startswith("https://"))
 
 
 def _lock_held(path: str) -> bool:
@@ -161,14 +168,13 @@ def _reap_zombie(pid: int) -> int | None:
     return os.waitstatus_to_exitcode(status) if done == pid else None
 
 
-def _recorded_pid(lock: str) -> int | None:
-    """The pid written in the lock file (by the parent that started the child, and again by the
-    child), for a handle that names the child by its lock alone."""
+def _lock_text(lock: str) -> str:
+    """What the lock file says its holder is: the pid of a child process (written by the parent that started it, and
+    again by the child) or `IN_PROCESS`; empty before either is written."""
     try:
-        text = Path(lock).read_text().strip()
+        return Path(lock).read_text().strip()
     except OSError:
-        return None
-    return int(text) if text.isdigit() else None
+        return ""
 
 
 class ProcessRunner(Runner):
@@ -177,6 +183,8 @@ class ProcessRunner(Runner):
     port race) and passed down. The parent also locks the child's lock file before the start and
     hands the locked descriptor down, so the child is alive to `alive` from the moment it exists,
     whether or not its parent lives on. The handle is the lock file, and the child's pid once known."""
+
+    survives_parent = True
 
     def __init__(self, *, start_timeout: float = 60.0, grace: float = 5.0) -> None:
         self._start_timeout = start_timeout
@@ -192,7 +200,6 @@ class ProcessRunner(Runner):
             raise RunnerError(f"a child process needs fcntl, which this platform ({sys.platform}) lacks") from exc
         workdir.mkdir(parents=True, exist_ok=True)
         lock_path, log_path = workdir / LOCK_NAME, workdir / LOG_NAME
-        env = child_env(launch.parent)
         lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
@@ -200,16 +207,16 @@ class ProcessRunner(Runner):
                 fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise RunnerError(f"a child already runs in {workdir}: its lock is held") from exc
+            os.ftruncate(lock_fd, 0)  # the file holds a predecessor's pid, which a held lock must never be read to name
             sock.bind(("127.0.0.1", 0))
             sock.listen(128)
             port = sock.getsockname()[1]
             with open(log_path, "ab") as log:
                 proc = subprocess.Popen(
                     [sys.executable, "-m", "loom.core.child", "--fd", str(sock.fileno()), "--lock-fd", str(lock_fd)],
-                    stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, env=env,
+                    stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
                     pass_fds=(sock.fileno(), lock_fd), start_new_session=True,
                 )
-            os.ftruncate(lock_fd, 0)  # a persistent child's folder holds its predecessor's pid
             os.pwrite(lock_fd, str(proc.pid).encode(), 0)
         finally:
             sock.close()  # the child holds its own descriptor; connections queue on it meanwhile
@@ -264,7 +271,11 @@ class ProcessRunner(Runner):
         lock = info["lock"]
         if not _lock_held(lock):
             return _reap_zombie(info["pid"]) if "pid" in info else None
+        if "id" in info:  # an in-process child's handle: its holder is a Loom, whose pid is not a child's to signal
+            raise ForeignChild("that child runs inside another Loom process, which is the one to stop it")
         pid = info.get("pid") or await self._await_recorded_pid(lock)
+        if pid == os.getpgrp():  # whatever a lock or a handle says, this process's own group is never a child's to signal
+            raise ForeignChild(f"{pid} is this process's own group, not a child's")
         # Its whole process group (it leads one): whatever the child started goes with it.
         await self._signal_group(pid, signal.SIGTERM, self._grace, lock)
         if _lock_held(lock):
@@ -276,12 +287,14 @@ class ProcessRunner(Runner):
     @staticmethod
     async def _await_recorded_pid(lock: str) -> int:
         """The pid of a child found by its lock alone, which the child or its starter writes into
-        the lock file within moments of its start."""
+        the lock file within moments of its start. A lock that says `IN_PROCESS` is not a child process's."""
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
-            pid = _recorded_pid(lock)
-            if pid is not None:
-                return pid
+            text = _lock_text(lock)
+            if text == IN_PROCESS:
+                raise ForeignChild("that child runs inside another Loom process, which is the one to stop it")
+            if text.isdigit():
+                return int(text)
             await asyncio.sleep(0.05)
         raise RunnerError(f"the child holding {lock} has not recorded its pid there")
 
@@ -307,33 +320,107 @@ def _tail(path: Path, lines: int = 20) -> str:
         return "(no log)"
 
 
+class _PatientTransport(httpx.ASGITransport):
+    """An ASGI transport that treats a request as a socket does: when its caller stops waiting (the read
+    timeout), the call raises `httpx.ReadTimeout` and the app goes on with the request. The request lives
+    in `calls` until it ends, or until the child is stopped."""
+
+    def __init__(self, app: FastAPI, calls: set[asyncio.Future]) -> None:
+        super().__init__(app=app)
+        self._calls = calls
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        call = asyncio.ensure_future(super().handle_async_request(request))
+        self._calls.add(call)
+        # (a request nobody awaits any more must not leave an unretrieved exception behind)
+        call.add_done_callback(lambda done: (self._calls.discard(done), done.cancelled() or done.exception()))
+        finished, _ = await asyncio.wait({call}, timeout=request.extensions.get("timeout", {}).get("read"))
+        if not finished:
+            raise httpx.ReadTimeout("the child has not answered yet and goes on with the request", request=request)
+        return call.result()
+
+
+@dataclass
+class _Child:
+    app: FastAPI
+    storage: StorageBackend
+    origin: str
+    lock_fd: int
+    calls: set[asyncio.Future] = field(default_factory=set)
+
+
 class InProcessRunner(Runner):
-    """For tests only: a child's app served inside this process, reached through ASGI. It is
-    not isolated (a crash is the caller's, its environment is the caller's, so it carries no
-    parent link) and "stopping" it closes its store; use `ProcessRunner` for anything real."""
+    """Each child's app served inside this process, reached through ASGI: its own bundle, store, cycles
+    and registry, and nothing shared with its parent but the JSON that crosses (`Launch` in, the
+    child's Agent API, the parent's push adapter back). A child is found by its lock file, as a
+    process child is: held by this process while the child runs, and by no one once the process that ran
+    it is gone, which is how a restarted parent knows the child must be started again (`survives_parent`).
+    Nothing isolates a child from its parent: its code runs on the parent's event loop, and `stop`
+    cancels what it is doing and closes its store."""
+
+    survives_parent = False
 
     def __init__(self) -> None:
-        self._running: dict[str, tuple[FastAPI, StorageBackend]] = {}
+        self._running: dict[str, _Child] = {}
+
+    def locate(self, workdir: Path) -> str:
+        return json.dumps({"lock": str(workdir / LOCK_NAME)})
 
     async def start(self, launch: Launch, *, workdir: Path) -> Started:
+        try:
+            import fcntl
+        except ImportError as exc:  # POSIX only, as the cycle lock: refused, never run unguarded
+            raise RunnerError(f"a child needs fcntl, which this platform ({sys.platform}) lacks") from exc
         from .child import build_child_app
 
-        app, storage = build_child_app(launch, runner=self, self_api="http://127.0.0.1")
-        handle = json.dumps({"id": uuid.uuid4().hex})
-        self._running[handle] = (app, storage)
-        return Started(handle=handle, api="http://127.0.0.1")
+        workdir.mkdir(parents=True, exist_ok=True)
+        lock_path = workdir / LOCK_NAME
+        lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RunnerError(f"a child already runs in {workdir}: its lock is held") from exc
+            os.ftruncate(lock_fd, 0)  # (before anything is written: a longer predecessor's pid must leave no digits behind)
+            os.pwrite(lock_fd, IN_PROCESS.encode(), 0)  # never this process's pid: `ProcessRunner.stop` signals the one a lock names
+            origin = f"http://{uuid.uuid4().hex}.in-process.invalid"  # (never resolves: only this runner answers it)
+            try:
+                app, storage = build_child_app(launch, runner=self, self_api=origin)
+            except Exception as exc:  # a child's bundle is a trust boundary: whatever it does, the child did not come up
+                raise RunnerError(f"child {launch.alias!r} did not come up: {type(exc).__name__}: {exc}") from exc
+        except BaseException:
+            os.close(lock_fd)
+            raise
+        handle = json.dumps({"lock": str(lock_path), "id": uuid.uuid4().hex})
+        self._running[handle] = _Child(app, storage, origin, lock_fd)
+        return Started(handle=handle, api=origin)
 
     async def alive(self, handle: str) -> bool:
-        return handle in self._running
+        return _lock_held(json.loads(handle)["lock"])
 
     async def stop(self, handle: str) -> int | None:
         entry = self._running.pop(handle, None)
-        if entry is not None:
-            entry[1].close()
-        return 0 if entry is not None else None
+        if entry is None:
+            if _lock_held(json.loads(handle)["lock"]):  # held, and not by a child of this runner (a child process's, or another Loom's)
+                raise ForeignChild("that child runs in another process, which is the one to stop it")
+            return None
+        here = asyncio.get_running_loop()
+        calls = [c for c in entry.calls if not c.done() and c.get_loop() is here]
+        for call in calls:
+            call.cancel()
+        await asyncio.gather(*calls, return_exceptions=True)
+        entry.storage.close()
+        os.close(entry.lock_fd)  # drops the lock
+        return 0
 
     def client(self, handle: str, api: str) -> httpx.AsyncClient:
-        if handle not in self._running:
-            raise RunnerError("that child is not running")
-        app, _ = self._running[handle]
-        return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=api)
+        entry = self._running.get(handle)
+        if entry is None:
+            raise RunnerError("that child is not running here")
+        return httpx.AsyncClient(transport=_PatientTransport(entry.app, entry.calls), base_url=api)
+
+    def parent_client(self, api: str) -> httpx.AsyncClient:
+        entry = next((c for c in self._running.values() if c.origin == api), None)
+        if entry is None:
+            return super().parent_client(api)
+        return httpx.AsyncClient(transport=httpx.ASGITransport(app=entry.app), base_url=api)

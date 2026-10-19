@@ -1,8 +1,8 @@
 """Rigs for the children tests: bundle dicts written to disk as a parent and its child sit
 beside each other, a real model endpoint (an OpenAI-compatible HTTP server with canned
 replies, in a thread), and any FastAPI app served over a real loopback socket in a thread.
-The child processes themselves are real (`core.runner.ProcessRunner`), over real stores.
-Not a test module: pytest collects nothing here.
+The children run inside the test's own process (`core.runner.InProcessRunner`), over real stores, and `children_settled` fails a test
+that leaves one or its work going. Not a test module: pytest collects nothing here.
 """
 
 from __future__ import annotations
@@ -18,8 +18,12 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+import pytest
 import uvicorn
 from fastapi import FastAPI, Request
+
+from loom.core.runner import InProcessRunner
+from loom.tools.claude_cli import run_claude
 
 REPORT = {
     "proposals": [{
@@ -39,6 +43,21 @@ CRASH = {
 def crash() -> None:
     """A capability handler that takes its whole process down, mid-cycle."""
     os._exit(7)
+
+
+async def run_program(binary: str, argument: str) -> None:
+    """A capability handler that runs a program as a harness call does (`run_claude`) and waits for it."""
+    await run_claude([argument], binary=binary, timeout=120.0)
+
+
+def with_parent(records, *, parent=None):
+    """A capability handler that takes the `parent` keyword the engine passes it, and says which it got."""
+    return parent
+
+
+def model_parent(parent):
+    """A capability handler whose `parent` is the model's own parameter: the engine passes it nothing."""
+    return parent
 
 
 def free_port() -> int:
@@ -66,6 +85,46 @@ def serving(app: FastAPI, port: int = 0) -> Iterator[str]:
         server.should_exit = True
         thread.join(10)
         sock.close()
+
+
+class Host:
+    """One loopback Loom server for a test file, started once and stopped with the file (a module-scoped fixture): the app behind it is
+    the test's own (`use`), so each test has a store of its own while the address, which children are told to report to, stays. `loop`
+    is the event loop the server runs on, where whatever runs in the served process (a parent's children, say) runs too."""
+
+    def __init__(self) -> None:
+        self.app: Any = None
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self._serving = serving(self)
+        self.url = self._serving.__enter__()
+        self.port = int(self.url.rsplit(":", 1)[1])
+
+    def __enter__(self) -> Host:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._serving.__exit__(None, None, None)
+
+    def use(self, app: Any) -> str:
+        """Serve `app` from now on (none: refuse every request), and return the address."""
+        self.app = app
+        return self.url
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] == "lifespan":
+            self.loop = asyncio.get_running_loop()
+            while True:
+                message = await receive()
+                if message["type"] == "lifespan.startup":
+                    await send({"type": "lifespan.startup.complete"})
+                else:
+                    await send({"type": "lifespan.shutdown.complete"})
+                    return
+        elif self.app is not None:
+            await self.app(scope, receive, send)
+        elif scope["type"] == "http":
+            await send({"type": "http.response.start", "status": 503, "headers": [(b"content-length", b"0")]})
+            await send({"type": "http.response.body", "body": b""})
 
 
 def model_app(replies: list[dict[str, Any]], calls: list[Any] | None = None, delay: float = 0.0) -> FastAPI:
@@ -163,6 +222,41 @@ def write_json(path: Path, data: dict[str, Any]) -> Path:
     return path
 
 
+async def left_running(runner: Any) -> list[str]:
+    """What an in-process `runner` still ran when this was called, named: each child, and each request a child was serving. All of it is
+    ended here, so the next test starts clean (a detached child outlives its parent's cycle on purpose, and a child's own children run
+    in the same runner). `[]`: nothing was left. A process runner's children are proven gone by their pids (`test_core_runner_e2e.py`)."""
+    if not isinstance(runner, InProcessRunner):
+        return []
+    entries = dict(runner._running)
+    left = [f"child {h}" for h in entries] + [f"request of {h}" for h, e in entries.items() for c in e.calls if not c.done()]
+    for handle in entries:
+        await runner.stop(handle)
+    return left
+
+
+@pytest.fixture
+async def children_settled(monkeypatch):
+    """For a test file's `pytestmark`: the test's children run inside its loop, and at the end of every test none is left, of any runner
+    it made: no child running, no request a child served pending, no task the test started still going. It is set up first and torn
+    down last, so it sees what the file's own teardown left. A leak fails the test; it is stopped all the same."""
+    runners: list[InProcessRunner] = []
+    real_init = InProcessRunner.__init__
+
+    def init(self) -> None:
+        real_init(self)
+        runners.append(self)
+
+    monkeypatch.setattr(InProcessRunner, "__init__", init)
+    before = asyncio.all_tasks()
+    yield
+    left = [item for runner in runners for item in await left_running(runner)]
+    await asyncio.sleep(0)  # (a task just cancelled gets its turn to end)
+    tasks = [t for t in asyncio.all_tasks() - before if t is not asyncio.current_task() and not t.done()]
+    assert not left, f"left running: {left}"
+    assert not tasks, f"tasks left going: {tasks}"
+
+
 def until(condition, *, timeout: float = 20.0, what: str = "the condition") -> None:
     """Poll `condition()` until true, failing (never hanging) after `timeout` seconds."""
     deadline = time.monotonic() + timeout
@@ -170,4 +264,14 @@ def until(condition, *, timeout: float = 20.0, what: str = "the condition") -> N
         if condition():
             return
         time.sleep(0.05)
+    raise AssertionError(f"{what} did not hold within {timeout}s")
+
+
+async def eventually(condition, *, timeout: float = 20.0, what: str = "the condition") -> None:
+    """`until` for a test whose children run on its own event loop: it waits by yielding the loop, so they go on while it waits."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if condition():
+            return
+        await asyncio.sleep(0.02)
     raise AssertionError(f"{what} did not hold within {timeout}s")

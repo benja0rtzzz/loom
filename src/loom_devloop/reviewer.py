@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from loom.harness import ClaudeCodeHarness, HarnessRun, HarnessRunFailed, HarnessUnavailable
-from loom.tools.children import PARENT_ADAPTER_ENV, report_to_parent
+from loom.tools.children import Parent, report_to_parent
 
 from . import log, proc, records
 from .proc import DevloopError
@@ -82,9 +82,10 @@ async def _issue_body(root: Path, goal: int) -> str:
     return done.out.strip()
 
 
-async def judge() -> dict[str, Any]:
-    api = log.parent_api()
-    found = await log.history(api)
+async def judge(parent: Parent | None = None) -> dict[str, Any]:
+    if parent is None:
+        raise DevloopError("this agent was spawned with no parent to read: there is no log to find a review due in")
+    found = await log.history(parent)
     reviewed = {r["unit"] for r in found if r["kind"] == records.REVIEW and r["state"] in (records.REVIEWED_CLEAN, records.REVIEWED_FINDINGS)}
     due = [(unit, rec) for unit, rec in log.newest(found).items() if rec["state"] == records.NEEDS_REVIEW and unit not in reviewed]
     if not due:
@@ -93,19 +94,19 @@ async def judge() -> dict[str, Any]:
     sha, goal, root = verdict.get("sha"), records.parse_unit(unit)[1], proc.checkout()
     if not sha:
         raise DevloopError(f"the verdict of {unit} names no commit (none carried its Unit: trailer), so there is nothing to read")
-    await report_to_parent([records.record(records.CLAIM, unit, records.REVIEWING, sha=sha)])
     try:
-        return await _judge(api, root, unit, verdict, sha, goal)
-    except BaseException:  # a review that did not finish gives the unit back: it is not a clean review and not a finding
+        await report_to_parent([records.record(records.CLAIM, unit, records.REVIEWING, sha=sha)], parent=parent)
+        return await _judge(parent, root, unit, verdict, sha, goal)
+    except BaseException:  # a review that did not finish gives the unit back (a stop while the claim is sent included): it is not a clean review and not a finding
         released = {k: v for k, v in verdict.items() if k not in ("id", "kind", "unit", "state", "at", "released")}
         try:
-            await report_to_parent([records.record(records.CLAIM, unit, records.NEEDS_REVIEW, released=True, **released)])
+            await report_to_parent([records.record(records.CLAIM, unit, records.NEEDS_REVIEW, released=True, **released)], parent=parent)
         except Exception:
             pass
         raise
 
 
-async def _judge(api: str, root: Path, unit: str, verdict: dict[str, Any], sha: str, goal: int) -> dict[str, Any]:
+async def _judge(parent: Parent, root: Path, unit: str, verdict: dict[str, Any], sha: str, goal: int) -> dict[str, Any]:
     message = await proc.git("show", "-s", "--format=%B", sha, cwd=root)
     rulings = "\n".join(line for line in message.splitlines() if line.startswith("Ruling: ")) or "(none)"
     task = TASK.format(
@@ -122,8 +123,7 @@ async def _judge(api: str, root: Path, unit: str, verdict: dict[str, Any], sha: 
             diff.write_text(await proc.git("diff", "--binary", "--full-index", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", f"{sha}^", sha, cwd=root))
             await proc.git("apply", "--index", "--whitespace=nowarn", str(diff), cwd=scratch)
             shutil.copyfile(diff, scratch / DIFF_FILE)
-        events = (api, os.environ[PARENT_ADAPTER_ENV]) if PARENT_ADAPTER_ENV in os.environ else None
-        harness = ClaudeCodeHarness(model=MODEL, env=proc.session_env(), plugin_dir=root / proc.PLUGIN, events=events)
+        harness = ClaudeCodeHarness(model=MODEL, plugin_dir=root / proc.PLUGIN, events=(parent.api, parent.adapter))
         try:
             await harness.probe()
             result = await harness.run(HarnessRun(task=task, workspace=scratch))
@@ -135,5 +135,5 @@ async def _judge(api: str, root: Path, unit: str, verdict: dict[str, Any], sha: 
     state = records.REVIEWED_FINDINGS if findings else records.REVIEWED_CLEAN
     usage = {"tokens": result.usage.tokens.model_dump(), "cost": result.usage.report.get("total_cost_usd")} if result.usage else None
     report = records.record(records.REVIEW, unit, state, sha=sha, findings=findings, mutations=mutations, parsed=parsed, session=result.session, usage=usage)
-    await report_to_parent([report])
+    await report_to_parent([report], parent=parent)
     return {"unit": unit, "state": state, "findings": len(findings)}

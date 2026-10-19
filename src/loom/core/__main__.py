@@ -35,7 +35,8 @@ from ..safety.executor import Executor
 from ..safety.registry import Registry
 from ..secrets import FileSecretBackend, SecretBackend
 from ..storage import CycleRunning, SqliteStorageBackend, StorageBackend, workspace_dir
-from .children import SupervisedRegistry, Supervision, Supervisor
+from ..tools.children import Parent
+from .children import ParentedRegistry, SupervisedRegistry, Supervision, Supervisor
 from .commands import Commands
 from .loop import CycleResult, run_cycle
 
@@ -71,10 +72,13 @@ class Wiring:
     supervisor: Supervisor | None = None
 
 
-def build_wiring(bundle, storage: StorageBackend, *, supervision: Supervision | None = None) -> Wiring:
+def build_wiring(
+    bundle, storage: StorageBackend, *, supervision: Supervision | None = None, parent: Parent | None = None
+) -> Wiring:
     """A bundle that declares `agents.children` needs `supervision` (where its children's bundles
     sit, and the rest of `Supervision`): its supervisor dry-spawns them here, so a parent whose
-    children could not spawn is refused (`ChildBundleInvalid`) before its first cycle."""
+    children could not spawn is refused (`ChildBundleInvalid`) before its first cycle. A child has
+    the `parent` it reports to, which its handlers are passed (`ParentedRegistry`)."""
     supervisor = None
     if bundle.agents.children:
         if supervision is None:
@@ -83,7 +87,10 @@ def build_wiring(bundle, storage: StorageBackend, *, supervision: Supervision | 
                 "its children's bundles resolve beside its own file"
             )
         supervisor = Supervisor(bundle, storage, supervision)
-    registry = Registry(bundle) if supervisor is None else SupervisedRegistry(bundle, supervisor)
+    if supervisor is not None:
+        registry: Registry = SupervisedRegistry(bundle, supervisor, parent)
+    else:
+        registry = Registry(bundle) if parent is None else ParentedRegistry(bundle, parent)
     return Wiring(
         registry=registry,
         executor=Executor(
@@ -105,11 +112,13 @@ def _model_transport(bundle, who: str) -> ChatTransport | None:
         return None
 
 
-def build_commands(bundle, storage: StorageBackend, *, supervision: Supervision | None = None) -> Commands:
-    """`Commands` over `storage`, wired as this CLI wires a cycle, for `python -m loom.api`.
+def build_commands(
+    bundle, storage: StorageBackend, *, supervision: Supervision | None = None, parent: Parent | None = None
+) -> Commands:
+    """`Commands` over `storage`, wired as this CLI wires a cycle, for the API server.
     The model is not probed here: the server starts without one, as it starts without a
     store, and a cycle that needs a missing model reports it."""
-    wiring = build_wiring(bundle, storage, supervision=supervision)
+    wiring = build_wiring(bundle, storage, supervision=supervision, parent=parent)
     return Commands(
         bundle, storage, wiring.registry, wiring.executor,
         transport=_model_transport(bundle, "loom api"), adapters=wiring.adapters, secrets=wiring.secrets,

@@ -44,8 +44,8 @@ def outcome_line(history: list[dict[str, Any]], now: datetime) -> str:
 
 
 async def hold(goal: int) -> dict[str, Any]:
-    root, api = proc.checkout(), log.own_api()
-    unclosed = {unit: rec["state"] for unit, rec in (await log.states(api)).items() if rec["state"] not in records.CLOSED}
+    root, own = proc.checkout(), log.own()
+    unclosed = {unit: rec["state"] for unit, rec in (await log.states(own)).items() if rec["state"] not in records.CLOSED}
     if unclosed:
         raise DevloopError(f"goal #{goal} is not ready to hold: {', '.join(f'{u} stands {s}' for u, s in unclosed.items())} (a PR is held when every unit is closed)")
     opened = await proc.run([root / "scripts" / proc.OPEN_DOOR, str(goal), "--open"], cwd=root, timeout=300.0)
@@ -53,7 +53,7 @@ async def hold(goal: int) -> dict[str, Any]:
     if found is None:
         raise DevloopError(f"the open door did not open goal #{goal}'s PR (exit {opened.code}): {(opened.err or opened.out).strip()[-400:]}")
     pr = found[1]
-    outcome = outcome_line(await log.history(api), datetime.now(timezone.utc))
+    outcome = outcome_line(await log.history(own), datetime.now(timezone.utc))
     scratch = Path(tempfile.mkdtemp(prefix="devloop-"))
     try:
         decision = scratch / "decision.txt"

@@ -3,7 +3,7 @@
 The parent's model proposes `publish` for goal N and nothing else: which unit is not its word. This handler reads the parent's log
 for the unit whose newest record is a worker's `reported` and works from that record, never from a worker's words. It runs the unit's
 covering tests (its test files; for a connectors member that member's suite through `--package`, connectors/CLAUDE.md) under the OS
-sandbox (`sandbox`), because they are the worker's code: no network, no Loom address or parent link in their environment, writes only
+sandbox (`sandbox`), because they are the worker's code: no network, no Loom address in their environment, writes only
 in the worktree and two folders made for the run. Loom copies what pytest wrote into the folder the suite-results tap reads
 (`RESULTS`), where they cannot write. A run passes only when pytest exited 0, its file is whole, nothing failed and at least one test
 passed. The publish door is then run from the worktree, and its answer is recorded as a `verdict` record, tied to the unit's commit,
@@ -24,6 +24,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple
 from xml.etree import ElementTree
+
+from loom.tools.children import Parent
 
 from . import log, proc, records, sandbox
 from .proc import DevloopError
@@ -133,8 +135,8 @@ async def commit_of(root: Path, unit: str, door_sha: str) -> str | None:
     return None
 
 
-async def refuse(api: str, unit: str, reason: str, *, pushed: bool = False, **more: Any) -> dict[str, Any]:
-    await log.post(api, records.record(records.VERDICT, unit, records.REFUSED, pushed=pushed, reason=reason[-900:], **more))
+async def refuse(own: Parent, unit: str, reason: str, *, pushed: bool = False, **more: Any) -> dict[str, Any]:
+    await log.post(own, records.record(records.VERDICT, unit, records.REFUSED, pushed=pushed, reason=reason[-900:], **more))
     return {"unit": unit, "state": records.REFUSED, "reason": reason[-300:]}
 
 
@@ -181,8 +183,8 @@ async def run_suites(root: Path, worktree: Path, name: str, runs: list[Suite], s
 
 
 async def publish(goal: int) -> dict[str, Any]:
-    root, api = proc.checkout(), log.own_api()
-    ready = [(unit, rec) for unit, rec in (await log.states(api)).items() if rec["state"] == records.REPORTED and records.parse_unit(unit)[1] == goal]
+    root, own = proc.checkout(), log.own()
+    ready = [(unit, rec) for unit, rec in (await log.states(own)).items() if rec["state"] == records.REPORTED and records.parse_unit(unit)[1] == goal]
     if not ready:
         raise DevloopError(f"no unit of goal #{goal} stands reported, so there is nothing to publish")
     unit, report = ready[0]
@@ -190,13 +192,13 @@ async def publish(goal: int) -> dict[str, Any]:
     worktree = root / proc.WORKTREES / name
     if not worktree.is_dir():
         raise DevloopError(f"the worktree of {unit} is gone ({worktree})")
-    history = await log.history(api, unit)
+    history = await log.history(own, unit)
     amend = any(r["kind"] == records.VERDICT and r.get("pushed") for r in history)
     reviewed = any(r["kind"] == records.REVIEW and r["state"] in (records.REVIEWED_CLEAN, records.REVIEWED_FINDINGS) for r in history)
 
     runs = suites(worktree, name, report["paths"])
     if not runs:
-        return await refuse(api, unit, f"no test file covers the change ({len(report['paths'])} path(s)): a unit lands on its tests")
+        return await refuse(own, unit, f"no test file covers the change ({len(report['paths'])} path(s)): a unit lands on its tests")
     scratch = Path(tempfile.mkdtemp(prefix="devloop-"))  # outside every worktree
     try:
         why, tests, count, skipped = await run_suites(root, worktree, name, runs, scratch)
@@ -204,7 +206,7 @@ async def publish(goal: int) -> dict[str, Any]:
         suite = (f"{count} passed" + (f", {skipped} skipped" if skipped else "") + f" in {len(tests)} covering file(s)"
                  + (f" and member suite(s) {', '.join(members)}" if members else ""))
         if why is not None:
-            return await refuse(api, unit, why, tests=tests)
+            return await refuse(own, unit, why, tests=tests)
 
         message = scratch / "message.txt"
         message.write_text(report["commit_message"].rstrip("\n") + "\n", encoding="utf-8")
@@ -219,10 +221,10 @@ async def publish(goal: int) -> dict[str, Any]:
         # (The door prints its verdict before it ticks the boxes: a non-zero exit after "published" has pushed the commit, so the
         # retry amends; it is never a clean verdict.)
         words = (done.err or done.out).strip()
-        return await refuse(api, unit, f"the door exited {done.code}: {words}" if said else words, pushed=said is not None, tests=tests, suite=suite)
+        return await refuse(own, unit, f"the door exited {done.code}: {words}" if said else words, pushed=said is not None, tests=tests, suite=suite)
 
     sha = await commit_of(root, unit, said["door_sha"])
     state = records.CLEAN if said["review"] == "none" else records.FIXED if reviewed else records.NEEDS_REVIEW
     verdict = records.record(records.VERDICT, unit, state, pushed=True, sha=sha, tied=sha is not None, tests=tests, suite=suite, reviewed=reviewed, **said)
-    await log.post(api, verdict)
+    await log.post(own, verdict)
     return {"unit": unit, "state": state, "review": said["review"], "sha": sha, "questions": said["questions"], "amended": amend}

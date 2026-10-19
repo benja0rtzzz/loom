@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Mapping, Sequence
 
 from ..errors import LoomError
+from ..util.procgroup import end_group
 
 
 class CodexCliError(LoomError):
@@ -77,6 +78,7 @@ async def run_codex(
             stderr=asyncio.subprocess.PIPE,
             cwd=cwd,
             env=dict(env) if env is not None else None,
+            start_new_session=True,  # its own process group: `end_group` ends it and what it started
         )
     except FileNotFoundError as exc:
         raise CodexCliNotFound(
@@ -105,14 +107,17 @@ async def run_codex(
             timeout=timeout,
         )
     except TimeoutError:
-        proc.kill()
-        await proc.wait()
+        await end_group(proc)
         raise CodexCliTimeout(
             f"codex call exceeded {timeout}s and was killed",
             returncode=None,
             stderr=err.decode(errors="replace"),
             stdout=out.decode(errors="replace"),
         ) from None
+    except asyncio.CancelledError:
+        # The caller was stopped (a child reaped mid-harness): nothing it started outlives it.
+        await end_group(proc)
+        raise
 
     result = CodexResult(
         stdout=out.decode(errors="replace"),

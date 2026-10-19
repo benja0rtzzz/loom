@@ -19,9 +19,10 @@ from loom.core.runner import InProcessRunner
 from loom.safety.registry import Registry
 from loom.tools.children import ChildrenUnwired, hand_to_child, spawn_child
 
-from .children_support import QUIET, child_bundle, model_app, serving, spawn_capability
+from .children_support import QUIET, child_bundle, children_settled, model_app, serving, spawn_capability  # noqa: F401  (a fixture)
 from .test_core_children import Rig, rig  # noqa: F401  (the fixture is this file's too)
 
+pytestmark = pytest.mark.usefixtures("children_settled")  # every child these tests start is gone, with its work, when each ends
 KEEPER = {"keeper": {"bundle": "worker.json", "persistence": "persistent", "on_parent_exit": "detach"}}
 
 

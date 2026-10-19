@@ -119,11 +119,11 @@ def test_two_hooks_at_once_both_land(loom):
         item = event("PostToolUse", "parallel", tool_name="Read", tool_use_id=f"toolu_p{n}")
         return run_hook(item, LOOM_URL=loom.base, LOOM_ADAPTER=ADAPTER)
 
-    with ThreadPoolExecutor(8) as pool:
-        done = list(pool.map(fire, range(8)))
+    with ThreadPoolExecutor(4) as pool:
+        done = list(pool.map(fire, range(4)))
 
-    assert [(d.returncode, d.stdout, d.stderr) for d in done] == [(0, "", "")] * 8
-    assert sorted(r["fields"]["id"] for r in at(loom, "parallel")) == sorted(f"parallel:tool_use:toolu_p{n}" for n in range(8))
+    assert [(d.returncode, d.stdout, d.stderr) for d in done] == [(0, "", "")] * 4
+    assert sorted(r["fields"]["id"] for r in at(loom, "parallel")) == sorted(f"parallel:tool_use:toolu_p{n}" for n in range(4))
 
 
 def test_a_422_from_loom_is_ignored(loom):

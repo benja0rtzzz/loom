@@ -3,21 +3,23 @@
 The `Supervisor` is the engine's one door to a child, whoever asks (a capability's handler, a
 host): it spawns only what `agents:` declares, within `max_children` live children and the depth
 the lineage leaves (`min(parent_remaining - 1, own max_depth)`), from a registry composed once
-at that spawn (`core.compose`), as a process of its own over its own store (`core.runner`).
+at that spawn (`core.compose`), as an agent of its own over its own store (`core.runner`).
 Parent and child then speak only through each other's Agent API, in JSON: tasks go down as
 observations and cycles, results come back as observations on the parent's push adapter.
 
 Lineage is a table in the parent's store. An open row says the parent has not reaped that child,
 never that it lives: liveness is asked of the runner every time, so a restarted parent finds and
-reaps its orphans and a child that died stops counting toward `max_children`. Reaping happens at
-cycle boundaries and spawn attempts, never on a timer: `ttl` and `on_parent_exit` apply there. A
-reap stops the child and what it spawned, archives their audit records (`storage.archive_audit`)
-and closes its row; only an `ephemeral` child's working store is removed, after the record is kept.
+reaps its orphans (or starts again the detached children that ended with its process) and a child
+that died stops counting toward `max_children`. Reaping happens at cycle boundaries and spawn
+attempts, never on a timer: `ttl` and `on_parent_exit` apply there. A reap stops the child and what
+it spawned, archives their audit records and closes its row; an `ephemeral` child's store goes after.
 """
 
 from __future__ import annotations
 
 import asyncio
+import functools
+import inspect
 import logging
 import re
 import shutil
@@ -33,8 +35,9 @@ from typing import Any
 import httpx
 
 from ..contracts.adapter import TriggerMode
-from ..contracts.bundle import Bundle, ChildPersistence, OnParentExit
+from ..contracts.bundle import Bundle, ChildPersistence, ChildRef, OnParentExit
 from ..contracts.duration import parse_duration
+from ..inference.params import declares_param
 from ..safety.registry import Registry
 from ..storage.archive import archive_audit
 from ..storage.backend import StorageBackend
@@ -42,16 +45,16 @@ from ..storage.records import ChildExit, LineageRecord
 from ..storage.sqlite_backend import read_lineage
 from ..storage.workspace import children_dir
 from ..tools.children import (
-    ChildError, ChildrenUnwired, ParentRefused, ParentUnreachable, hand_to_child, spawn_child,
+    ChildError, ChildrenUnwired, Parent, ParentRefused, ParentUnreachable, hand_to_child, spawn_child,
 )
 from ..util.time import now_utc
 from .compose import compose_child, dry_spawn, place_store
-from .runner import Launch, ParentLink, ProcessRunner, Runner
+from .runner import ForeignChild, InProcessRunner, Launch, ParentLink, Runner
 
 __all__ = [
     "Boundary", "ChildBusy", "ChildCapReached", "ChildError", "ChildNotDeclared", "ChildNotLive", "ChildRefused",
     "ChildTagBusy", "ChildUnreachable", "ChildrenUnwired", "DepthExceeded", "ParentRefused",
-    "ParentUnreachable", "Spawned", "Supervision", "Supervisor", "SupervisedRegistry",
+    "ParentUnreachable", "ParentedRegistry", "Spawned", "Supervision", "Supervisor", "SupervisedRegistry",
 ]
 
 _log = logging.getLogger(__name__)
@@ -105,7 +108,7 @@ class Supervision:
     """Where an agent stands as a supervisor. `base_dir` is the folder of its own bundle file,
     where its children's refs resolve. `handed_depth` is the generations its parent allows it
     below itself (`None` for a root). `self_api` is the address its own Agent API is served
-    at, which its children reply to. `runner` defaults to one OS process per child.
+    at, which its children reply to. `runner` defaults to the children running inside this process.
     `data_dir` places the children's stores (the parent's own store folder when `None`).
     `cycle_wait` bounds how long a spawn waits for the child's first cycle."""
 
@@ -130,13 +133,57 @@ class Spawned:
     push: tuple[str, ...]
 
 
-class SupervisedRegistry(Registry):
+class ParentedRegistry(Registry):
+    """A child's `Registry`: a handler that takes a `parent` keyword is passed the `Parent` this child
+    reports to, as one that declares `workspace: true` is passed its folder (ADR 0008 §1: Loom-owned things
+    reach a handler as keywords Loom passes). It is the child's own, so two children in one process each
+    report to their own parent. A proposal never names it (`capability_params_errors`), and were one to reach
+    the call, Loom's value would still replace it; a handler that declares `parent` among the model's params
+    gets the model's."""
+
+    def __init__(self, bundle: Bundle, parent: Parent | None) -> None:
+        super().__init__(bundle)
+        self._parent = parent
+
+    def handler(self, method: str) -> Callable[..., Any] | None:
+        resolved = super().handler(method)
+        if resolved is None or not _takes_parent(resolved, self.capability(method)):
+            return resolved
+        return _with_parent(resolved, self._parent)
+
+
+def _with_parent(handler: Callable[..., Any], parent: Parent | None) -> Callable[..., Any]:
+    """`handler` called with `parent=`, set last: `functools.partial` would let a call's own `parent` replace it."""
+    if inspect.iscoroutinefunction(handler):
+        @functools.wraps(handler)
+        async def bound(*args: Any, **kwargs: Any) -> Any:
+            return await handler(*args, **{**kwargs, "parent": parent})
+    else:
+        @functools.wraps(handler)
+        def bound(*args: Any, **kwargs: Any) -> Any:
+            return handler(*args, **{**kwargs, "parent": parent})
+    return bound
+
+
+def _takes_parent(handler: Callable[..., Any], capability: Any) -> bool:
+    try:
+        named = inspect.signature(handler).parameters.get("parent")
+    except (TypeError, ValueError):
+        return False
+    return (
+        named is not None
+        and named.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        and not (capability is not None and declares_param(capability.params_schema, "parent"))
+    )
+
+
+class SupervisedRegistry(ParentedRegistry):
     """A `Registry` whose `spawn_child` and `hand_to_child` capabilities are bound to the parent's
     supervisor, so a request to spawn or to hand a task passes validate, approve and execute like
     any action and then meets the same restrictions as any other asker."""
 
-    def __init__(self, bundle: Bundle, supervisor: Supervisor) -> None:
-        super().__init__(bundle)
+    def __init__(self, bundle: Bundle, supervisor: Supervisor, parent: Parent | None = None) -> None:
+        super().__init__(bundle, parent)
         self._supervisor = supervisor
 
     def handler(self, method: str) -> Callable[..., Any] | None:
@@ -160,7 +207,12 @@ class Supervisor:
     ) -> None:
         self._bundle = bundle
         self._store = store
-        self._runner = supervision.runner if supervision.runner is not None else ProcessRunner()
+        # Children run inside this Loom unless a runner is named. A child mostly supervises one Claude Code
+        # session, which is already its own program, so a Loom copy per child bought isolation for a thin
+        # supervisor at the cost of loading Loom every time. The costs of this default: a bug in a child's code can
+        # affect the parent; children stop with the parent and are started again from its lineage records; and
+        # running them on other machines needs `ProcessRunner` (pass it in `Supervision`).
+        self._runner = supervision.runner if supervision.runner is not None else InProcessRunner()
         self._base_dir = supervision.base_dir
         self._self_api = supervision.self_api
         self._cycle_wait = supervision.cycle_wait
@@ -390,15 +442,54 @@ class Supervisor:
         for row in self._store.query_lineage(open_only=True):
             ref = self._bundle.agents.children.get(row.alias)
             if not await self._runner.alive(row.handle):
-                await self._reap(row, ChildExit.exited, now)
+                if await self._restart(row, ref, now):
+                    continue
+                why = ChildExit.exited
             elif ref is not None and ref.ttl is not None and row.spawned_at + parse_duration(ref.ttl) <= now:
-                await self._reap(row, ChildExit.ttl, now)
+                why = ChildExit.ttl
             elif parent_exit is not None and (ref is None or ref.on_parent_exit is OnParentExit.reap):
-                await self._reap(row, parent_exit, now)  # a child the bundle no longer declares is not kept either
+                why = parent_exit  # a child the bundle no longer declares is not kept either
             else:
+                continue
+            try:
+                await self._reap(row, why, now)
+            except ForeignChild as exc:
+                # Two processes on one store: the child the other one runs is its to stop, so it stays open here and the
+                # cycle goes on. The process that runs it reaps it at its own boundary.
+                _log.warning("child %s (%s) runs elsewhere and is left to the process that runs it: %s", row.instance, row.alias, exc)
                 continue
             reaped.append(row.instance)
         return reaped
+
+    async def _restart(self, row: LineageRecord, ref: ChildRef | None, now: datetime) -> bool:
+        """Start the child `row` names again, under the same instance and in the same folder, when it ended
+        with the process that ran it (`Runner.survives_parent`) and its declaration still keeps it: detached and
+        within its `ttl`. Its state is its own store, which the folder still holds, so a `persistent` child
+        resumes under its tag. False when it is not to be restarted or cannot be, and the caller closes its row."""
+        if self._runner.survives_parent or ref is None or ref.on_parent_exit is not OnParentExit.detach or row.store is None:
+            return False
+        if ref.ttl is not None and row.spawned_at + parse_duration(ref.ttl) <= now:
+            return False
+        started = None
+        try:
+            composed = compose_child(row.alias, ref, self._base_dir)
+            folder = Path(row.store)
+            placed = place_store(composed, folder / f"{composed.bundle.name}.sqlite3")
+            launch = Launch(
+                alias=row.alias, instance=row.instance, bundle=placed.model_dump(mode="json"),
+                source_dir=str(composed.path.parent), depth_remaining=row.depth_remaining, parent=self._reply_link(None),
+            )
+            started = await self._runner.start(launch, workdir=folder)
+            self._store.update_lineage_endpoint(row.instance, handle=started.handle, api=started.api)
+        except Exception:
+            _log.exception("child %s (%s) ended with its parent's process and could not be started again", row.instance, row.alias)
+            if started is not None:
+                try:
+                    await self._runner.stop(started.handle)
+                except Exception:
+                    _log.exception("child %s was started again and could not be stopped after its row was not updated", row.instance)
+            return False
+        return True
 
     async def _reap(self, row: LineageRecord, exit_state: ChildExit, now: datetime) -> None:
         await self._runner.stop(row.handle)

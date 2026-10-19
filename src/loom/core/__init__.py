@@ -3,7 +3,7 @@
 Thin orchestration: move data, the model thinks. Holds the reasoning loop
 (`loop.run_cycle`), the command entry point a host or the API calls to run it
 now or to hand it records (`commands.Commands`), the terminal-objective lifecycle
-(`lifecycle`), a parent's children as processes of their own (`children.Supervisor`,
+(`lifecycle`), a parent's children, each an agent of its own (`children.Supervisor`,
 `runner.Runner`, `compose`), and the context assembler. See DESIGN.md §5, §10.
 """
 

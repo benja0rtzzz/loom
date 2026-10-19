@@ -11,14 +11,13 @@ those outside the lane's scope, the final message and the usage. A session that 
 
 from __future__ import annotations
 
-import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from loom.harness import ClaudeCodeHarness, HarnessRun, HarnessRunFailed, HarnessUnavailable
-from loom.tools.children import PARENT_ADAPTER_ENV, PARENT_API_ENV, report_to_parent
+from loom.tools.children import Parent, report_to_parent
 
 from . import log, proc, records
 from .proc import DevloopError
@@ -99,13 +98,13 @@ async def ensure_worktree(root: Path, unit: str, name: str, goal: int) -> Path:
     return path
 
 
-async def restack(root: Path, path: Path, unit: str, goal: int, keep: Path) -> None:
+async def restack(root: Path, path: Path, unit: str, goal: int, keep: Path, parent: Parent) -> None:
     """Put a unit the door refused for not applying onto the goal branch's tip again, its change on top (the door's own word for it:
     the worker restages against the goal branch). Such a unit was never pushed; a pushed one is amended by the door, which folds a fix
     into the unit's commit wherever it sits on the branch, so it is left alone. The change is carried as a patch in `keep` (a file in
     the worker's own folder, not git's stash, which every worktree and session shares); a conflict stays in the files as markers, for
     the worker to resolve, and a patch that cannot be applied at all stays in `keep` and is named."""
-    if any(r["kind"] == records.VERDICT and r.get("pushed") for r in await log.history(log.parent_api(), unit)):
+    if any(r["kind"] == records.VERDICT and r.get("pushed") for r in await log.history(parent, unit)):
         return
     await proc.git("fetch", "--quiet", "origin", cwd=root)
     tips = (await proc.git("for-each-ref", "--format=%(refname:short)", f"refs/remotes/origin/goal/{goal}-*", cwd=root)).split()
@@ -142,11 +141,12 @@ def resets_at(reason: str) -> datetime | None:
 
 async def work(
     unit: str, lane: str, goal: int, lines: list[str], worktree: str | None = None, findings: list[str] | None = None,
-    *, workspace: Path,
+    *, workspace: Path, parent: Parent | None = None,
 ) -> dict[str, Any]:
     """Run `unit` in its worktree and report. `findings` makes the call a bounce; with a session kept and none given it
     continues it. The report is a `report` record (`records`): `reported` with a change inside the lane's scope and a final
-    message that is the JSON report; `outside`, `failed` or `limit` otherwise, each with its reason."""
+    message that is the JSON report; `outside`, `failed` or `limit` otherwise, each with its reason. `parent` is whom this worker
+    reports to, which the engine passes (`loom.tools.children`); a worker with none reports nothing and fails at its first claim."""
     lane_of, number, _ = records.parse_unit(unit)
     name = records.worktree_of(unit)
     if (lane_of, number) != (lane, goal) or worktree not in (None, name):
@@ -155,15 +155,16 @@ async def work(
     workspace = workspace.resolve()  # (the folder arrives relative to the checkout, and git runs in the worktree)
     memory = workspace / f"{name}.session"
     session = memory.read_text().strip() if memory.is_file() else None
-    await report_to_parent([records.record(records.CLAIM, unit, records.WORKING, lane=lane, goal=goal, worktree=name, lines=lines,
-                                           bounce=bool(findings) or session is not None, session=session)])
     try:
-        return await _work(unit, lane, goal, lines, name, findings, session, memory, workspace)
-    except BaseException as exc:  # a unit is never left `working` by this handler
+        await report_to_parent([records.record(records.CLAIM, unit, records.WORKING, lane=lane, goal=goal, worktree=name, lines=lines,
+                                               bounce=bool(findings) or session is not None, session=session)], parent=parent)
+        assert parent is not None  # (the claim above refused without one)
+        return await _work(unit, lane, goal, lines, name, findings, session, memory, workspace, parent)
+    except BaseException as exc:  # a unit is never left `working` by this handler, a stop (cancel) while the claim is sent included
         failed = records.record(records.REPORT, unit, records.FAILED, lane=lane, goal=goal, worktree=name, lines=lines, session=session,
                                 paths=[], reason=f"the worker stopped unexpectedly: {type(exc).__name__}: {exc}"[:600])
         try:
-            await report_to_parent([failed])
+            await report_to_parent([failed], parent=parent)
         except Exception:  # the parent cannot be told; the first error is the one raised
             pass
         raise
@@ -171,6 +172,7 @@ async def work(
 
 async def _work(
     unit: str, lane: str, goal: int, lines: list[str], name: str, findings: list[str], session: str | None, memory: Path, workspace: Path,
+    parent: Parent,
 ) -> dict[str, Any]:
     paths: list[str] = []
     session_now = session
@@ -179,9 +181,8 @@ async def _work(
         path = await ensure_worktree(root, unit, name, goal)
         scope = lane_scope(path, lane)
         if session is not None or findings:
-            await restack(root, path, unit, goal, workspace / f"{name}.restack.patch")
-        events = (os.environ[PARENT_API_ENV], os.environ[PARENT_ADAPTER_ENV]) if {PARENT_API_ENV, PARENT_ADAPTER_ENV} <= set(os.environ) else None
-        harness = ClaudeCodeHarness(model=MODEL, env=proc.session_env(), plugin_dir=root / proc.PLUGIN, events=events)
+            await restack(root, path, unit, goal, workspace / f"{name}.restack.patch", parent)
+        harness = ClaudeCodeHarness(model=MODEL, plugin_dir=root / proc.PLUGIN, events=(parent.api, parent.adapter))
         await harness.probe()
         result = await harness.run(HarnessRun(task=prompt_for(unit, lane, goal, lines, findings, resumed=session is not None), workspace=path, session=session))
         session_now = result.session
@@ -196,14 +197,14 @@ async def _work(
         more = {"state": records.LIMIT if limited else records.FAILED, "reason": str(exc)[:600]}
         if limited and (until := resets_at(str(exc))):
             more["resets_at"] = until.isoformat()
-            await report_to_parent([records.wait(unit, until)])
+            await report_to_parent([records.wait(unit, until)], parent=parent)
     except (HarnessUnavailable, DevloopError) as exc:
         more = {"state": records.FAILED, "reason": str(exc)[:600]}
     if session_now:
         memory.write_text(session_now)  # a failed session is kept too: the next call resumes it
     state = more.pop("state")
     report = records.record(records.REPORT, unit, state, lane=lane, goal=goal, worktree=name, lines=lines, session=session_now, paths=paths, **more)
-    await report_to_parent([report])
+    await report_to_parent([report], parent=parent)
     return {"unit": unit, "state": state, "session": session_now, "paths": len(paths)}
 
 

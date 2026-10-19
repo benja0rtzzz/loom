@@ -2,16 +2,21 @@
 
 The real SQLite store, the real bundle files read from disk, the real executor and `run_cycle`;
 only the runner is a double that starts nothing and answers liveness from a set the test holds,
-so these tests are about policy (caps, depth, composition, dry-spawn, ttl, parent exit, archive).
-What only processes prove (a child that is a process, a crash, an orphan after a restart) is in
-`tests/test_core_children_e2e.py`.
+so these tests are about policy (caps, depth, composition, dry-spawn, ttl, parent exit, archive),
+and about the in-process runner and the restart of the children it ran. The children as they run by
+default are `tests/test_core_children_e2e.py`'s; what only processes prove (a crash, an orphan after
+a restart) is in `tests/test_core_runner_e2e.py`.
 """
 
 from __future__ import annotations
 
 import asyncio
+import fcntl
+import inspect
 import json
+import os
 import re
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
@@ -19,25 +24,30 @@ from pathlib import Path
 import pytest
 
 from loom.config import load_bundle
-from loom.contracts import ApprovalMode, Bundle, Principal, PrincipalKind
+from loom.contracts import ApprovalMode, Bundle, OutputSchema, Principal, PrincipalKind
+from loom.contracts.action import ActionProposal
+from loom.inference import parse_emission
 from loom.core import Supervision, Supervisor, run_cycle
 from loom.core.__main__ import _run, build_wiring
 from loom.core.children import (
-    Boundary, ChildCapReached, ChildNotDeclared, ChildRefused, ChildTagBusy, DepthExceeded, SupervisedRegistry,
+    Boundary, ChildCapReached, ChildNotDeclared, ChildRefused, ChildTagBusy, DepthExceeded, ParentedRegistry, SupervisedRegistry,
 )
 from loom.core import compose
 from loom.core.compose import ChildBundleInvalid, compose_child, dry_spawn
+from loom.core import child as child_module
 from loom.core.runner import (
-    PARENT_ADAPTER_ENV, PARENT_API_ENV, InProcessRunner, Launch, ParentLink, Runner, RunnerError, Started, child_env,
+    IN_PROCESS, LOCK_NAME, ForeignChild, InProcessRunner, Launch, ParentLink, ProcessRunner, Runner, RunnerError, Started,
 )
 from loom.safety.executor import Executor
 from loom.safety.registry import Registry
 from loom.storage import ChildExit, LineageRecord, SqliteStorageBackend, workspace_dir
 from loom.audit import AuditEntry, CheckpointStage, LedgerOutcome
+from loom.tools.children import Parent, ParentUnreachable
 
-from .children_support import child_bundle, model_app, parent_bundle, push_adapter, serving, write_json, QUIET
+from .children_support import QUIET, child_bundle, children_settled, left_running, model_app, parent_bundle, push_adapter, serving, write_json  # noqa: F401  (a fixture)
 from .test_core_loop import _ScriptedTransport
 
+pytestmark = pytest.mark.usefixtures("children_settled")  # every child these tests start is gone, with its work, when each ends
 ACTOR = Principal(id="test", kind=PrincipalKind.service)
 T0 = datetime(2026, 3, 1, 9, 0, tzinfo=timezone.utc)
 HOUR = timedelta(hours=1)
@@ -624,14 +634,6 @@ def test_compose_leaves_the_file_alone(rig):
     assert r.runner.launches == []
 
 
-def test_a_child_gets_only_its_own_link(monkeypatch):
-    monkeypatch.setenv(PARENT_API_ENV, "http://grandparent")
-    monkeypatch.setenv(PARENT_ADAPTER_ENV, "theirs")
-    assert PARENT_API_ENV not in child_env(None)  # a link inherited from above is nobody's here
-    link = child_env(ParentLink(api="http://boss", adapter="results"))
-    assert (link[PARENT_API_ENV], link[PARENT_ADAPTER_ENV]) == ("http://boss", "results")
-
-
 # --- the lineage row comes before the child ---------------------------------------------------------------
 
 
@@ -949,3 +951,424 @@ async def test_ephemeral_state_follows_its_record(rig):
     await r.supervisor.reap("i-eph")
 
     assert Path(r.storage.get_lineage("i-eph").archive).exists() and not folder.exists()
+
+
+# --- the default runner, and what a child is passed ------------------------------------------------------------------------------------
+
+
+def test_the_default_runner_is_in_process(rig):
+    r = rig()
+    named = Supervisor(r.bundle, r.storage, Supervision(base_dir=r.conf))  # no runner named
+    assert isinstance(named._runner, InProcessRunner) and named._runner.survives_parent is False
+    assert ProcessRunner.survives_parent is True  # a child process outlives the parent that started it, and is found again by its lock
+
+
+def _bundle_with(*capabilities: dict) -> Bundle:
+    return Bundle.model_validate(child_bundle(None, capabilities=list(capabilities)))
+
+
+def _handler(method: str, name: str, **schema) -> dict:
+    properties = schema or {"records": {"type": "array"}}
+    return {"method": method, "risk": "mutating", "approval": "auto", "handler": f"tests.children_support:{name}",
+            "params_schema": {"type": "object", "properties": properties}}
+
+
+def test_a_handler_is_passed_its_parent():
+    bundle = _bundle_with(_handler("mine", "with_parent"), _handler("theirs", "model_parent", parent={"type": "string"}))
+    first, second = Parent("http://one", "results"), Parent("http://two", "alerts")
+
+    assert ParentedRegistry(bundle, first).handler("mine")(records=[]) is first
+    assert ParentedRegistry(bundle, second).handler("mine")(records=[]) is second  # one registry, one child: nothing is shared between them
+    assert ParentedRegistry(bundle, None).handler("mine")(records=[]) is None  # a child with no parent is passed none
+    assert Registry(bundle).handler("mine")(records=[]) is None  # and a plain registry passes nothing
+    assert ParentedRegistry(bundle, first).handler("theirs")(parent="from the model") == "from the model"  # the model's own `parent` is its own
+    assert ParentedRegistry(bundle, first).handler("absent") is None
+
+
+def test_a_proposed_parent_is_refused():
+    """`parent` is Loom's keyword, as `workspace` is (ADR 0008 §1): an open schema does not let a model name it, the gate and the
+    re-ask say so alike, and a call that still carried one is passed Loom's."""
+    bundle = _bundle_with(_handler("mine", "with_parent"), _handler("theirs", "model_parent", parent={"type": "string"}))
+    first = Parent("http://one", "results")
+    registry = ParentedRegistry(bundle, first)
+    proposal = {"method": "mine", "params": {"records": [], "parent": "http://elsewhere"}, "rationale": "r"}
+
+    gate = registry.validate(ActionProposal(**proposal))
+    reply = json.dumps({"proposals": [proposal], "output": {"recommendation": "r", "rationale": "r"}})
+    with pytest.raises(ValueError) as reask:
+        parse_emission(reply, OutputSchema(), bundle.capabilities)
+
+    assert gate.ok is False and gate.errors == ["params.parent: the parent this agent reports to is supplied by Loom, never proposed"]
+    assert gate.errors[0] in str(reask.value)  # the model is told exactly what the gate refuses
+    assert registry.handler("mine")(records=[], parent="http://elsewhere") is first  # and were one to reach the call, Loom's value wins
+    assert registry.validate(ActionProposal(method="theirs", params={"parent": "its own"}, rationale="r")).ok  # a declared `parent` is the model's
+    assert inspect.iscoroutinefunction(ParentedRegistry(Bundle.model_validate(worker()), first).handler("wipe"))  # the executor awaits what it must
+
+
+async def test_no_parent_nothing_to_report_to():
+    registry = ParentedRegistry(Bundle.model_validate(worker()), None)  # a child spawned where its parent had no address to give
+    with pytest.raises(ParentUnreachable, match="no parent to report to"):
+        await registry.handler("wipe")(records=[{"a": 1}])
+
+
+def _launch_of(tmp_path: Path, name: str = "w", **more) -> Launch:
+    bundle = Bundle.model_validate(child_bundle(None, storage={"options": {"path": str(tmp_path / name / "w.sqlite3")}}))
+    return Launch(alias="worker", instance=name, bundle=bundle.model_dump(mode="json"), source_dir=str(tmp_path), depth_remaining=0, **more)
+
+
+async def test_a_child_is_found_by_its_lock(tmp_path):
+    runner = InProcessRunner()
+    workdir = tmp_path / "w"
+    started = await runner.start(_launch_of(tmp_path), workdir=workdir)
+    try:
+        assert await runner.alive(started.handle) and json.loads(runner.locate(workdir)) == {"lock": str(workdir / LOCK_NAME)}
+        assert (workdir / LOCK_NAME).read_text() == IN_PROCESS  # never this process's pid: no runner may signal what a lock names
+        with pytest.raises(RunnerError, match="already runs"):  # one folder, one child
+            await runner.start(_launch_of(tmp_path, "w2"), workdir=workdir)
+        assert await runner.alive(started.handle)  # and the refusal touched nothing of the first
+
+        assert await InProcessRunner().alive(started.handle)  # another runner in this process sees the lock: the child is not its own
+        with pytest.raises(RunnerError, match="another process"):
+            await InProcessRunner().stop(started.handle)
+        with pytest.raises(RunnerError, match="not running here"):
+            InProcessRunner().client(started.handle, started.api)
+    finally:
+        assert await runner.stop(started.handle) == 0
+    assert not await runner.alive(started.handle) and await runner.stop(started.handle) is None  # stopped once, and as often as asked
+    assert not await InProcessRunner().alive(runner.locate(workdir))  # and no child holds the folder: another can start there
+
+
+async def test_a_leftover_child_is_named(tmp_path):
+    """The teardown of these files fails a test that leaves a child (`children_settled`): this is how it sees one."""
+    runner = InProcessRunner()
+    started = await runner.start(_launch_of(tmp_path), workdir=tmp_path / "w")
+    entry = runner._running[started.handle]
+    entry.calls.add(asyncio.ensure_future(asyncio.sleep(60)))  # a request the child is serving
+
+    assert await left_running(runner) == [f"child {started.handle}", f"request of {started.handle}"]
+
+    assert not await runner.alive(started.handle) and runner._running == {} and all(c.done() for c in entry.calls)  # and all of it ended
+    assert await left_running(runner) == []
+
+
+async def test_a_failed_start_leaves_nothing(tmp_path):
+    runner = InProcessRunner()
+    workdir = tmp_path / "w"
+    launch = Launch(alias="worker", instance="i1", bundle={"name": "not a bundle"}, source_dir=str(tmp_path), depth_remaining=0)
+    with pytest.raises(RunnerError, match="did not come up.*ValidationError"):
+        await runner.start(launch, workdir=workdir)
+    fd = os.open(workdir / LOCK_NAME, os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # nothing holds the folder's lock
+    finally:
+        os.close(fd)
+    started = await runner.start(_launch_of(tmp_path), workdir=workdir)  # and a good child can take the place
+    await runner.stop(started.handle)
+
+
+async def test_a_parent_is_reached_by_runner(tmp_path):
+    """A parent that is itself one of the runner's children is reached in this process; any other over the network."""
+    runner = InProcessRunner()
+    started = await runner.start(_launch_of(tmp_path), workdir=tmp_path / "w")
+    try:
+        async with runner.parent_client(started.api) as client:
+            assert (await client.get("/health")).status_code == 200  # the child's own Agent API, with no socket
+        async with runner.parent_client("http://127.0.0.1:9") as client:
+            assert client.base_url.host == "127.0.0.1" and client.base_url.port == 9  # an address no child holds is just an address
+    finally:
+        await runner.stop(started.handle)
+
+
+# --- a parent that starts again starts its children again ----------------------------------------------------------------------------------
+
+
+def _kept(**over) -> dict:
+    return {"bundle": "worker.json", "persistence": "persistent", "on_parent_exit": "detach", **over}
+
+
+async def _restarted(r: Rig, *, clock=None) -> Supervisor:
+    """The process ends: whatever its runner ran is gone, the store and the rows are not. A parent that starts again has a runner of its own."""
+    for row in r.open_rows():
+        await r.runner.stop(row.handle)
+    return Supervisor(r.bundle, r.storage, Supervision(base_dir=r.conf, runner=InProcessRunner(), self_api="http://127.0.0.1:9"),
+                      clock=clock or r.clock)
+
+
+async def test_a_detached_child_starts_again(rig):
+    r = rig({"keeper": _kept()}, runner=InProcessRunner(), child_files={"worker.json": child_bundle(None)})
+    kept = await r.supervisor.spawn("keeper", tag="desk")
+    before = r.storage.get_lineage(kept.instance)
+
+    again = await _restarted(r)
+    assert await again.reap_boundary(Boundary.start, T0) == []  # started again, so reaped by no one
+
+    row = r.storage.get_lineage(kept.instance)
+    assert row.reaped_at is None and (row.instance, row.store, row.spawned_at) == (before.instance, before.store, before.spawned_at)
+    assert (row.handle, row.api) != (before.handle, before.api) and await again._runner.alive(row.handle)
+    await again.reap(kept.instance)
+
+
+@pytest.mark.parametrize("ref", [
+    {"bundle": "worker.json", "persistence": "persistent"},  # it was to go with its parent's cycle
+    {"bundle": "worker.json", "persistence": "persistent", "on_parent_exit": "detach", "ttl": "2h"},  # its time was up
+], ids=["goes-with-its-cycle", "ttl"])
+async def test_a_child_not_to_outlive_is_closed(rig, ref):
+    r = rig({"keeper": ref}, runner=InProcessRunner(), child_files={"worker.json": child_bundle(None)})
+    left = await r.supervisor.spawn("keeper", tag="desk")
+    again = await _restarted(r, clock=lambda: T0 + 3 * HOUR)
+
+    assert await again.reap_boundary(Boundary.start, T0 + 3 * HOUR) == [left.instance]
+
+    assert r.storage.get_lineage(left.instance).exit_state in (ChildExit.exited, ChildExit.ttl) and r.open_rows() == []
+    assert again._runner._running == {}
+
+
+async def test_an_undeclared_child_is_closed(rig):
+    r = rig({"keeper": _kept()}, runner=InProcessRunner(), child_files={"worker.json": child_bundle(None)})
+    left = await r.supervisor.spawn("keeper", tag="desk")
+    for row in r.open_rows():
+        await r.runner.stop(row.handle)
+    fewer = Bundle.model_validate(parent_bundle(r.conf.parent / "store", {}))
+    again = Supervisor(fewer, r.storage, Supervision(base_dir=r.conf, runner=InProcessRunner()), clock=r.clock)
+
+    assert await again.reap_boundary(Boundary.start, T0) == [left.instance]  # its declaration is gone, and so is the reason to keep it
+
+    assert r.storage.get_lineage(left.instance).exit_state is ChildExit.exited
+
+
+async def test_a_stale_child_is_closed(rig, caplog):
+    keeper = child_bundle(None)
+    r = rig({"keeper": _kept(revision=Bundle.model_validate(keeper).revision)}, runner=InProcessRunner(), child_files={"worker.json": keeper})
+    left = await r.supervisor.spawn("keeper", tag="desk")
+    again = await _restarted(r)  # (a parent that loads with the pin broken is refused: the file changes after it loaded)
+    write_json(r.conf / "worker.json", child_bundle(None, behavior={"directive": "edited since it was spawned"}))  # the pin no longer holds
+
+    assert await again.reap_boundary(Boundary.start, T0) == [left.instance]
+
+    assert r.storage.get_lineage(left.instance).exit_state is ChildExit.exited and r.open_rows() == []
+    assert "could not be started again" in caplog.text and "pinned to revision" in caplog.text  # and says why, once
+
+
+async def test_an_ambiguous_parent_is_closed(rig, tmp_path):
+    two = [push_adapter("results", "result"), push_adapter("alerts", "alert")]
+    runner = InProcessRunner()
+    r = rig({"keeper": _kept()}, runner=runner, child_files={"worker.json": child_bundle(None)}, parent_over={"adapters": two},
+            supervision=Supervision(base_dir=tmp_path / "conf", runner=runner, self_api="http://127.0.0.1:9"))
+    left = await r.supervisor.spawn("keeper", tag="desk", report_adapter="alerts")  # the row does not keep which adapter it was told
+    again = await _restarted(r)
+
+    assert await again.reap_boundary(Boundary.start, T0) == [left.instance]  # it would report to the wrong one, or none: it is not started
+
+    assert r.storage.get_lineage(left.instance).exit_state is ChildExit.exited
+
+
+async def test_another_process_child_is_left(rig):
+    """Two processes serving one store: the child the other runs holds its lock, so this one finds it alive and starts no second."""
+    r = rig({"keeper": _kept()}, runner=InProcessRunner(), child_files={"worker.json": child_bundle(None)})
+    kept = await r.supervisor.spawn("keeper", tag="desk")
+    again = Supervisor(r.bundle, r.storage, Supervision(base_dir=r.conf, runner=InProcessRunner()), clock=r.clock)  # (this runner has none)
+
+    assert await again.reap_boundary(Boundary.start, T0) == []  # the lock is held, not by it: the child runs, elsewhere
+
+    assert r.storage.get_lineage(kept.instance).handle == kept.handle and r.runner._running  # nothing moved
+    await r.supervisor.reap(kept.instance)
+
+
+# --- a lock and a handle say whose child it is ---------------------------------------------------------------------------------------
+
+
+def _held(path: Path, text: str) -> int:
+    """The lock a child of that folder would hold, saying `text`: flocked, and written as a runner writes it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    os.pwrite(fd, text.encode(), 0)
+    return fd
+
+
+async def test_the_lock_replaces_a_longer_pid(tmp_path):
+    """A persistent child's folder still holds its predecessor's pid, longer than what is written over it: the file is cut first, so no
+    digit of it is left to be read as a pid, and what it says is not a pid at all."""
+    workdir = tmp_path / "w"
+    workdir.mkdir()
+    (workdir / LOCK_NAME).write_text("987654321987")
+    runner = InProcessRunner()
+    started = await runner.start(_launch_of(tmp_path), workdir=workdir)
+    try:
+        assert (workdir / LOCK_NAME).read_text() == IN_PROCESS
+    finally:
+        await runner.stop(started.handle)
+
+
+async def test_process_runner_spares_a_loom(tmp_path, monkeypatch):
+    """A restarted parent that names a process runner meets an in-process child's lock (held by the Loom that runs it, here the same
+    process): refused at once, whichever handle it holds, and nothing is signalled, the host's own group least of all."""
+    sent: list[tuple[int, int]] = []
+    monkeypatch.setattr(os, "killpg", lambda pid, sig: sent.append((pid, sig)))
+    runner = InProcessRunner()
+    workdir = tmp_path / "w"
+    started = await runner.start(_launch_of(tmp_path), workdir=workdir)
+    mine = ProcessRunner(grace=0.1)
+    try:
+        for handle in (started.handle, runner.locate(workdir)):  # the handle the child gave, and the lock alone
+            with pytest.raises(ForeignChild, match="another Loom process"):
+                await asyncio.wait_for(mine.stop(handle), 2)  # (not after waiting for a pid that will never be written)
+        assert await mine.alive(started.handle) and await runner.alive(started.handle)  # asking is fine
+        assert sent == []
+
+        lock = _held(tmp_path / "other" / LOCK_NAME, str(os.getpgrp()))  # a lock that names this very process group
+        try:
+            with pytest.raises(ForeignChild, match="own group"):
+                await mine.stop(json.dumps({"lock": str(tmp_path / "other" / LOCK_NAME)}))
+        finally:
+            os.close(lock)
+        assert sent == []
+    finally:
+        await runner.stop(started.handle)
+
+
+async def test_a_loom_spares_a_child_process(tmp_path):
+    lock = _held(tmp_path / "w" / LOCK_NAME, "4242")  # what a child process holds, pid and all
+    handle = json.dumps({"pid": 4242, "lock": str(tmp_path / "w" / LOCK_NAME)})
+    try:
+        runner = InProcessRunner()
+        with pytest.raises(ForeignChild, match="another process"):
+            await runner.stop(handle)
+        assert await runner.alive(handle) and (tmp_path / "w" / LOCK_NAME).read_text() == "4242"  # and the lock is still its holder's
+    finally:
+        os.close(lock)
+    assert await runner.stop(handle) is None  # with the holder gone there is nothing to refuse
+
+
+async def test_a_failed_start_closes_its_store(tmp_path, monkeypatch):
+    """A bundle that validates but whose registry cannot be built fails after its store is open: the store is closed, the lock freed."""
+    closed: list[object] = []
+
+    class Watched(child_module.SqliteStorageBackend):
+        def close(self) -> None:
+            closed.append(self)
+            super().close()
+
+    monkeypatch.setattr(child_module, "SqliteStorageBackend", Watched)
+    bad = child_bundle(None, capabilities=[{"method": "x", "risk": "mutating", "approval": "auto", "handler": "no.such.module:nothing"}],
+                       storage={"options": {"path": str(tmp_path / "w" / "w.sqlite3")}})
+    launch = Launch(alias="worker", instance="i1", bundle=bad, source_dir=str(tmp_path), depth_remaining=0)
+    runner = InProcessRunner()
+
+    with pytest.raises(RunnerError, match="did not come up.*CapabilityRegistrationError"):
+        await runner.start(launch, workdir=tmp_path / "w")
+
+    assert len(closed) == 1 and runner._running == {}
+    fd = os.open(tmp_path / "w" / LOCK_NAME, os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # nothing holds the folder
+    finally:
+        os.close(fd)
+
+
+# --- two processes on one store ------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("ref, at, boundary", [
+    ({"bundle": "worker.json"}, T0, Boundary.start),  # left by a cycle that ended without reaping it: this one finds it at its start
+    ({"bundle": "worker.json"}, T0, Boundary.end),  # its policy is to go with the cycle
+    ({"bundle": "worker.json", "on_parent_exit": "detach", "ttl": "2h"}, T0 + 3 * HOUR, Boundary.start),  # its time is up
+], ids=["default-at-start", "default-at-end", "ttl"])
+async def test_a_child_held_elsewhere_is_left(rig, caplog, ref, at, boundary):
+    """The rule: a child whose lock another process holds is that process's to stop. This one leaves its row open, says so in its log,
+    and goes on; the process that runs the child reaps it at its own boundary. Nothing it asks of the child raises."""
+    r = rig({"keeper": ref}, runner=InProcessRunner(), child_files={"worker.json": child_bundle(None)})
+    kept = await r.supervisor.spawn("keeper")
+    other = Supervisor(r.bundle, r.storage, Supervision(base_dir=r.conf, runner=InProcessRunner()), clock=lambda: at)  # (its runner has none)
+
+    assert await other.reap_boundary(boundary, at) == []
+
+    row = r.storage.get_lineage(kept.instance)
+    assert row.reaped_at is None and await r.runner.alive(row.handle) and kept.instance in caplog.text
+    assert "runs elsewhere" in caplog.text
+    registry = SupervisedRegistry(r.bundle, other)  # and a whole cycle of the other process, whose boundaries these are, completes
+    executor = Executor(registry, r.storage, audit=r.bundle.audit, workspace_for=partial(workspace_dir, r.bundle))
+    result = await run_cycle(r.bundle, r.storage, registry, executor, actor=ACTOR, transport=_ScriptedTransport([json.dumps(QUIET)]),
+                             now=at, supervisor=other)
+    assert result.reaped == () and [o.instance for o in r.open_rows()] == [kept.instance]
+    await r.supervisor.reap(kept.instance)  # the process that runs it still can
+
+
+# --- a child that starts again -----------------------------------------------------------------------------------------------------------
+
+
+class _Launches(InProcessRunner):
+    """An in-process runner that keeps each `Launch` it was handed."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.launches: list[Launch] = []
+
+    async def start(self, launch, *, workdir):
+        self.launches.append(launch)
+        return await super().start(launch, workdir=workdir)
+
+
+def _keeper_parent(tmp_path: Path, rig, runner: Runner, api: str):
+    children = {"keeper": _kept()}
+    return rig(children, runner=runner, child_files={"worker.json": child_bundle(None)},
+               parent_over={"agents": {"max_depth": 3, "children": children}},
+               supervision=Supervision(base_dir=tmp_path / "conf", runner=runner, self_api=api))
+
+
+async def test_a_restart_keeps_parent_and_depth(rig, tmp_path):
+    first = _Launches()
+    r = _keeper_parent(tmp_path, rig, first, "http://127.0.0.1:9")
+    kept = await r.supervisor.spawn("keeper", tag="desk")
+    [original] = first.launches
+    assert original.depth_remaining == 2 and original.parent == ParentLink(api="http://127.0.0.1:9", adapter="results")
+    for row in r.open_rows():
+        await first.stop(row.handle)  # the process ends
+    second = _Launches()
+    again = Supervisor(r.bundle, r.storage, Supervision(base_dir=r.conf, runner=second, self_api="http://127.0.0.1:19"), clock=r.clock)
+
+    assert await again.reap_boundary(Boundary.start, T0) == []
+
+    [restarted] = second.launches
+    assert (restarted.instance, restarted.alias) == (kept.instance, "keeper")
+    assert restarted.depth_remaining == 2  # the generations it may still spawn are not reset
+    assert restarted.parent == ParentLink(api="http://127.0.0.1:19", adapter="results")  # and it reports to the parent that runs now
+    await again.reap(kept.instance)
+
+
+@pytest.mark.parametrize("stopping_fails", [False, True], ids=["stopped", "stop-fails-too"])
+async def test_a_restart_not_recorded_is_stopped(rig, tmp_path, monkeypatch, caplog, stopping_fails):
+    """The child came up again but its row could not be told: it is stopped (or, if that fails too, that is logged), the row is closed
+    as ended, and the boundary goes on."""
+    first = _Launches()
+    r = _keeper_parent(tmp_path, rig, first, "http://127.0.0.1:9")
+    kept = await r.supervisor.spawn("keeper", tag="desk")
+    for row in r.open_rows():
+        await first.stop(row.handle)
+    second = _Launches()
+    old, real = r.storage.get_lineage(kept.instance).handle, second.stop
+    if stopping_fails:
+        async def refuse(handle):  # (the child that came up again will not stop; the row's old handle is stopped as ever)
+            if handle == old:
+                return await real(handle)
+            raise RunnerError("it will not stop")
+
+        monkeypatch.setattr(second, "stop", refuse)
+    again = Supervisor(r.bundle, r.storage, Supervision(base_dir=r.conf, runner=second, self_api="http://127.0.0.1:19"), clock=r.clock)
+
+    def refused(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(r.storage, "update_lineage_endpoint", refused)
+    reaped = await again.reap_boundary(Boundary.start, T0)
+
+    assert "could not be started again" in caplog.text
+    if stopping_fails:
+        # Still running, and holding the folder's lock: the row stays open to find it, and the boundary goes on rather than raise.
+        assert "could not be stopped after its row was not updated" in caplog.text and reaped == []
+        assert r.storage.get_lineage(kept.instance).reaped_at is None
+        [handle] = second._running
+        await real(handle)  # (the test ends it)
+    else:
+        assert reaped == [kept.instance] and r.storage.get_lineage(kept.instance).exit_state is ChildExit.exited
+        assert second._running == {}  # the child that came up again was stopped

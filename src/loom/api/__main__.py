@@ -58,7 +58,7 @@ def _supervision(bundle, bundle_path: str, host: str, port: int) -> Supervision 
         return None
     if port == 0:
         raise ValueError("a bundle that declares agents.children needs a fixed --port: its children report back to it there")
-    reply_host = "127.0.0.1" if host == "0.0.0.0" else host  # children are local processes
+    reply_host = "127.0.0.1" if host == "0.0.0.0" else host  # children reach this server from the machine it runs on
     return Supervision(base_dir=Path(bundle_path).resolve().parent, self_api=f"http://{reply_host}:{port}")
 
 

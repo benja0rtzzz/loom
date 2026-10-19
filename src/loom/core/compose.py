@@ -1,6 +1,6 @@
 """Composing a child's bundle from its own file and its parent's restrictions (DESIGN.md §5).
 
-`compose_child` is the whole of a spawn but the process: it loads the child's bundle from
+`compose_child` is the whole of a spawn but the start: it loads the child's bundle from
 beside the parent's file, holds it to the `revision` pin, proves every `deny` and `approval`
 key names a capability the child has, and applies the parent's `ChildRef` to its registry
 once: `deny` removes methods, `approval` raises a floor, `extra_condition` is AND-composed

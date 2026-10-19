@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Mapping, Sequence
 
 from ..errors import LoomError
+from ..util.procgroup import end_group
 
 #: Env keys stripped from the child process unconditionally -- pinned from a
 #: probe of this worker's own (nested) session environment. See the
@@ -91,6 +92,7 @@ async def run_claude(
             stderr=asyncio.subprocess.PIPE,
             cwd=cwd,
             env=dict(env) if env is not None else None,
+            start_new_session=True,  # its own process group: `end_group` ends it and what it started
         )
     except FileNotFoundError as exc:
         raise ClaudeCliNotFound(
@@ -103,11 +105,14 @@ async def run_claude(
             timeout=timeout,
         )
     except TimeoutError:
-        proc.kill()
-        await proc.wait()
+        await end_group(proc)
         raise ClaudeCliTimeout(
             f"claude call exceeded {timeout}s and was killed", returncode=None
         ) from None
+    except asyncio.CancelledError:
+        # The caller was stopped (a child reaped mid-harness): nothing it started outlives it.
+        await end_group(proc)
+        raise
 
     result = ClaudeResult(
         stdout=out.decode(errors="replace"),

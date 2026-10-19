@@ -1,11 +1,12 @@
-"""A child agent, as the process a parent starts: the module `loom.core.child` run with `--fd N --lock-fd M`.
+"""A child agent's app, and the process that serves one: the module `loom.core.child` run with `--fd N --lock-fd M`.
 
-The runner (`core.runner.ProcessRunner`) starts this with a listening loopback socket on
-descriptor N and the child's `Launch` JSON on stdin, and the child serves its own Agent API
-(`create_app`, DESIGN.md §12) there over its own store until it is stopped. Descriptor M is its
-lock file, already flocked by the runner before the child existed: the child only keeps it open
-for as long as it lives, and that lock is how a parent, even a restarted one, asks whether it
-still runs. Nothing but that API and the environment the runner set reaches it afterwards.
+`build_child_app` is the child: its own bundle, store, registry and cycles behind its own Agent API
+(`create_app`, DESIGN.md §12), whichever runner serves it. `core.runner.InProcessRunner` serves the app
+inside the parent's process; `core.runner.ProcessRunner` starts this module in a process of its own, with
+a listening loopback socket on descriptor N and the child's `Launch` JSON on stdin, and it serves the same
+app there until it is stopped. Descriptor M is its lock file, already flocked by the runner before the child
+existed: the child only keeps it open for as long as it lives, and that lock is how a parent, even a restarted
+one, asks whether it still runs. Nothing but that API reaches it afterwards.
 Nothing here is an operator's entry point; the API module serves a bundle someone runs by hand.
 """
 
@@ -16,11 +17,14 @@ import asyncio
 import os
 import socket
 import sys
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 from ..contracts.bundle import Bundle
 from ..storage import SqliteStorageBackend, StorageBackend
+from ..tools.children import Parent
 from .children import Supervision
 from .runner import Launch, Runner
 
@@ -34,19 +38,27 @@ def build_child_app(launch: Launch, *, runner: Runner, self_api: str) -> tuple[F
     """A child's Agent API app over its own store (created here, in the folder `launch`
     placed it in) and the store, whose lifetime is the caller's. `runner` is the one the child's
     own children would start under and `self_api` the address this app is served at, which
-    they reply to."""
+    they reply to. The child reports to the parent `launch` names through `runner`."""
     # Lazy: the server libraries are absent on an iOS host (ADR 0012 §1), which never serves a child.
-    from ..api.app import create_app
+    from ..api.app import LOOPBACK_HOSTS, create_app
     from .__main__ import build_commands
 
     bundle = Bundle.model_validate(launch.bundle)
     Path(bundle.storage.options["path"]).parent.mkdir(parents=True, exist_ok=True)
     storage = SqliteStorageBackend(bundle, shared_across_threads=True)
-    supervision = Supervision(
-        base_dir=Path(launch.source_dir), handed_depth=launch.depth_remaining, self_api=self_api, runner=runner,
-    )
-    commands = build_commands(bundle, storage, supervision=supervision)
-    return create_app(bundle, storage, commands=commands), storage
+    try:
+        supervision = Supervision(
+            base_dir=Path(launch.source_dir), handed_depth=launch.depth_remaining, self_api=self_api, runner=runner,
+        )
+        link = launch.parent
+        parent = Parent(link.api, link.adapter, partial(runner.parent_client, link.api)) if link is not None else None
+        commands = build_commands(bundle, storage, supervision=supervision, parent=parent)
+        # (the app admits the name it is served at, as `--host` does for the API server: ADR 0008)
+        allowed = list(dict.fromkeys([*LOOPBACK_HOSTS, urlsplit(self_api).hostname]))
+        return create_app(bundle, storage, commands=commands, allowed_hosts=allowed), storage
+    except BaseException:
+        storage.close()
+        raise
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -60,7 +72,7 @@ def main(argv: list[str] | None = None) -> int:
     lock = args.lock_fd
     os.ftruncate(lock, 0)
     os.pwrite(lock, str(os.getpid()).encode(), 0)  # so a parent that knows only the lock can stop this child
-    # Lazy as above; `ProcessRunner` is what this child's own children would start under.
+    # Lazy as above. A child of a process child is a process too: a reap of the child finds each by its row and its lock.
     import uvicorn
 
     from .runner import ProcessRunner

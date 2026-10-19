@@ -213,7 +213,8 @@ async def test_zero_open_lines_park_the_agent(tmp_path, monkeypatch, github):
     monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}:{os.environ['PATH']}")
     FileSecretBackend().put("vault://devloop/github-read", '{"token": "t0k3n"}')
     loop = Loop(tmp_path / "store")
-    wiring = dict(adapters=_build_adapters(loop.bundle), secrets=FileSecretBackend())
+    tap = [a for a in _build_adapters(loop.bundle) if a.config.name == "github"]  # (the git and suite taps are the e2e's: each is a process)
+    wiring = dict(adapters=tap, secrets=FileSecretBackend())
 
     async def turn(minutes: int, *, reply=QUIET):
         result = await loop.cycle(reply, at=T0 + minutes * MINUTE, **wiring)

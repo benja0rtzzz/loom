@@ -1,4 +1,4 @@
-"""Several real child processes of one parent at a time, and a persistent child that comes back
+"""Several children of one parent at a time, and a persistent child that comes back
 (DESIGN.md §5; the dev loop's wave of two workers). What the policy tests prove at path level,
 proven here in the children's own state: each child answers on its own Agent API over its own
 store, the cap holds at the next one, and a `persistent` child resumed under its tag finds what
@@ -8,14 +8,14 @@ fails the test if one is left running.
 
 from __future__ import annotations
 
-import json
-
 import pytest
 
 from loom.core.children import ChildCapReached
 
-from .children_support import QUIET
-from .test_core_children_e2e import DETACHED, gone, rig_factory  # noqa: F401  (a fixture is used by import)
+from .children_support import QUIET, children_settled  # noqa: F401  (a fixture)
+from .test_core_children_e2e import DETACHED, host, rig_factory  # noqa: F401  (a fixture is used by import)
+
+pytestmark = pytest.mark.usefixtures("children_settled")  # every child these tests start is gone, with its work, when each ends
 
 
 async def _tasks(rig, row) -> list[dict]:
@@ -30,7 +30,7 @@ async def test_a_tagged_child_resumes_its_state(rig_factory):
     first = await rig.supervisor.spawn("keeper", tag="desk")
     await rig.supervisor.hand_task(first.instance, "inbox", [{"job": "remember me"}])
     await rig.supervisor.reap(first.instance)
-    assert gone(json.loads(rig.storage.get_lineage(first.instance).handle)["pid"])  # the first process is over
+    assert not await rig.supervisor._runner.alive(rig.storage.get_lineage(first.instance).handle)  # the first child is over
 
     second = await rig.supervisor.spawn("keeper", tag="desk")
 
@@ -46,8 +46,7 @@ async def test_two_children_and_a_cap_of_two(rig_factory):
     second = await rig.supervisor.spawn("worker")
     rows = [rig.storage.get_lineage(c.instance) for c in (first, second)]
 
-    pids = [json.loads(r.handle)["pid"] for r in rows]
-    assert len(set(pids)) == 2 and not any(gone(p) for p in pids)  # two processes, both up
+    assert len({r.handle for r in rows}) == 2 and all([await rig.supervisor._runner.alive(r.handle) for r in rows])  # two children, both up
     assert len({r.api for r in rows}) == 2 and len({r.store for r in rows}) == 2  # each its own API and its own store
 
     await rig.supervisor.hand_task(first.instance, "inbox", [{"job": "for the first"}])
