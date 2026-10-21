@@ -1,6 +1,7 @@
-"""The plugin's MCP server (`clients/claude-code/mcp/loom_mcp.py`), started as a process the way `.mcp.json`
-declares it (under the `python3` Claude Code would find, not this venv's) and spoken to in JSON-RPC over its
-pipes, against a real `python -m loom.api` on a loopback port (`tests/claude_code_support.py`). Every read is
+"""The plugin's MCP server (`clients/claude-code/mcp/loom_mcp.py`) against a real `python -m loom.api` on a loopback port
+(`tests/claude_code_support.py`). What only a process shows (the handshake over pipes, a message that is no JSON, a long call and
+a ping, an unreachable Loom) is spoken to in JSON-RPC as `.mcp.json` starts it, under the `python3` Claude Code
+would find, not this venv's; what a tool answers is asked of the server's own `handle`, called in this process. Every read is
 compared with what Loom itself serves over HTTP, so a tool that answered from anywhere else would fail;
 Loom's refusals must come back as Loom gave them. The tool table against Loom's own routes is
 `test_claude_code_api.py`.
@@ -18,7 +19,7 @@ import pytest
 
 from .children_support import free_port
 from .claude_code_support import (  # noqa: F401  (the fixtures)
-    ADAPTER, PLUGIN, bare, dead_proxy_env, loom, mcp_session, needs_system_python, sink,
+    ADAPTER, PLUGIN, bare, dead_proxy_env, loom, mcp_here, mcp_session, needs_system_python, sink,
 )
 
 pytestmark = needs_system_python
@@ -49,6 +50,12 @@ ODD = "a+b&c#d/e f=g%h?i"  # every character a URL gives a meaning to
 
 @pytest.fixture
 def mcp(loom):
+    with mcp_here(LOOM_URL=loom.base) as client:
+        yield client
+
+
+@pytest.fixture
+def launched(loom):
     with mcp_session(LOOM_URL=loom.base) as client:
         yield client
 
@@ -76,7 +83,7 @@ def test_handshake_and_one_tool_per_call():
 
 
 def test_schemas_and_hints_are_pinned():
-    with mcp_session() as client:
+    with mcp_here() as client:
         tools = {t["name"]: t for t in client.ask("tools/list")["result"]["tools"]}
 
     for name, (required, properties) in SCHEMAS.items():
@@ -86,16 +93,16 @@ def test_schemas_and_hints_are_pinned():
         assert tools[name]["annotations"] == {"readOnlyHint": name not in WRITES}, name
 
 
-def test_reads_are_what_loom_serves(loom, mcp):
+def test_reads_are_what_loom_serves(loom, launched):
     pairs = [("loom_health", "/health"), ("loom_info", "/info"), ("loom_status", "/status"),
              ("loom_definition", "/definition"), ("loom_reports", "/reports"), ("loom_proposals", "/proposals"),
              ("loom_cycles", "/cycles")]
 
     for tool, path in pairs:
-        error, text = mcp.call(tool)
+        error, text = launched.call(tool)
         assert not error and steady(path, json.loads(text)) == steady(path, httpx.get(f"{loom.base}{path}").json()), tool
-    assert json.loads(mcp.call("loom_definition")[1])["name"] == "plugin-test-agent"
-    error, text = mcp.call("loom_report", name="events")
+    assert json.loads(launched.call("loom_definition")[1])["name"] == "plugin-test-agent"
+    error, text = launched.call("loom_report", name="events")
     assert not error and no_clock(json.loads(text)) == no_clock(httpx.get(f"{loom.base}/reports/events").json())
 
 
@@ -210,7 +217,7 @@ def test_odd_characters_reach_loom(loom, mcp):
 
 
 def test_odd_characters_are_encoded():
-    with sink() as wire, mcp_session(LOOM_URL=wire.url) as client:
+    with sink() as wire, mcp_here(LOOM_URL=wire.url) as client:
         client.call("loom_cycle", cycle_id=ODD)
         client.call("loom_observations", select=["id", ODD], filter=f"fields.s == '{ODD}'", start="2026-03-01T00:00:02+00:00")
 
@@ -234,7 +241,7 @@ def test_non_ascii_arguments_reach_loom(loom, mcp):
 
 def test_a_503_names_the_fix(bare):
     # No store yet: reads answer empty, and a command is Loom's 503 saying what to run (ADR 0005 §10).
-    with mcp_session(LOOM_URL=bare.base) as client:
+    with mcp_here(LOOM_URL=bare.base) as client:
         error, text = client.call("loom_run_cycle", key="k1")
         assert error and text.startswith("HTTP 503: ") and "python -m loom.core" in text
         error, text = client.call("loom_add_observations", adapter=ADAPTER, records=[RECORD])
@@ -248,7 +255,7 @@ def test_a_503_names_the_fix(bare):
 )
 def test_a_release_tool_is_refused(name):
     # Nothing listens at this address: a tool that went to Loom would answer "cannot reach", not refuse the name.
-    with mcp_session(LOOM_URL=f"http://127.0.0.1:{free_port()}") as client:
+    with mcp_here(LOOM_URL=f"http://127.0.0.1:{free_port()}") as client:
         reply = client.ask("tools/call", {"name": name, "arguments": {"proposal_id": "p1", "actor": {"id": "x"}}})
 
     assert reply["error"]["code"] == -32602 and reply["error"]["message"] == f"unknown tool: {name}"
@@ -264,7 +271,7 @@ def test_only_two_things_are_written():
 @pytest.mark.parametrize("url", [None, ""], ids=["unset", "empty"])
 def test_no_loom_url_says_so(url):
     # `${LOOM_URL:-}` in `.mcp.json` hands an unset address over as an empty one.
-    with mcp_session(**({} if url is None else {"LOOM_URL": url})) as client:
+    with mcp_here(**({} if url is None else {"LOOM_URL": url})) as client:
         error, text = client.call("loom_status")
         tools = client.ask("tools/list")["result"]["tools"]
 
@@ -279,7 +286,7 @@ def test_loom_down_is_an_error_not_a_crash():
 
 
 def test_a_proxy_is_not_asked(loom):
-    with mcp_session(LOOM_URL=loom.base, **dead_proxy_env()) as client:  # Loom's address is explicit
+    with mcp_here(LOOM_URL=loom.base, **dead_proxy_env()) as client:  # Loom's address is explicit
         error, text = client.call("loom_health")
 
     assert not error and json.loads(text)["status"] == "ok"

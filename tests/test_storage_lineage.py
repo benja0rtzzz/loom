@@ -144,6 +144,8 @@ def test_a_v8_store_gains_the_tables(tmp_path, monkeypatch):
     conn.close()
 
     def _boom(self, table, column, sql_type):
+        if column in ("gen_ai.conversation.id", "changed_at", "changed_cycle"):
+            return  # v10's and v11's own steps: a store made from today's schema already has the column
         raise AssertionError(f"ALTER TABLE {table}.{column}: the new tables need none")
 
     monkeypatch.setattr(SqliteStorageBackend, "_add_column_if_absent", _boom)

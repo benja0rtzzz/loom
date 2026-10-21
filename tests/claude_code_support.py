@@ -1,26 +1,33 @@
 """Rigs for the Claude Code plugin tests (`clients/claude-code/`): the API server over a bundle with a push adapter (the one
 its README documents), served in this process, the plugin's MCP server as a process spoken to line by line, its hook run
 the way Claude Code runs it (the command `hooks.json` declares, through a shell, the event JSON on stdin), both under the
-`python3` Claude Code would find outside this venv, and a loopback server standing in for Loom. Not a test module: pytest
-collects nothing here.
+`python3` Claude Code would find outside this venv, and a loopback server standing in for Loom. A test of what a tool answers or
+what the hook records, not of the process, calls the script's own function in this process instead (`McpHere`, `run_hook_here`):
+a launch costs ten times a call. Not a test module: pytest collects nothing here.
 """
 
 from __future__ import annotations
 
+import contextlib
+import functools
+import io
 import json
 import os
 import queue
 import re
+import runpy
 import shutil
 import socket
 import subprocess
 import sys
 import threading
 import time
+import types
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import httpx
 import pytest
@@ -268,6 +275,52 @@ def mcp_session(**env: str) -> Iterator[Mcp]:
     assert wrote == ""
 
 
+@functools.cache
+def _script(*path: str) -> dict[str, Any]:
+    """A plugin script's names, read once (its `main()` does not run): what a test of its functions calls in this process."""
+    return runpy.run_path(str(PLUGIN.joinpath(*path)))
+
+
+@contextmanager
+def _session_env(env: dict[str, str]) -> Iterator[None]:
+    """This process's environment as a Claude Code session has it for a plugin script: the two names it reads are those given or
+    absent (the rest, the suite's own LOOM_ names included, are left where they are), then `env`."""
+    held = {name: os.environ.pop(name) for name in ("LOOM_URL", "LOOM_ADAPTER") if name in os.environ}
+    kept = {name: os.environ.get(name) for name in env}
+    os.environ.update(env)
+    try:
+        yield
+    finally:
+        for name, value in kept.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        os.environ.update(held)
+
+
+class McpHere:
+    """The MCP server's `handle` (one message in, its reply out) called in this process under `env`: `Mcp`'s `ask` and `call`, for a test of
+    what a tool answers. The pipes, the exit and what the server writes to stderr are `Mcp`'s."""
+
+    def __init__(self, **env: str) -> None:
+        self.env, self.sent = env, 0
+
+    def ask(self, method: str, params: Any = None) -> dict[str, Any]:
+        self.sent += 1
+        with _session_env(self.env):
+            reply = _script("mcp", "loom_mcp.py")["handle"]({"jsonrpc": "2.0", "id": self.sent, "method": method, "params": {} if params is None else params})
+        assert reply["id"] == self.sent
+        return reply
+
+    call = Mcp.call
+
+
+@contextmanager
+def mcp_here(**env: str) -> Iterator[McpHere]:
+    yield McpHere(**env)
+
+
 def event(name: str, session: str, **more: Any) -> dict[str, Any]:
     """Claude Code's event JSON for `name`: the fields every event carries, then the event's own."""
     return {
@@ -290,3 +343,25 @@ def run_hook(item: dict[str, Any] | str, *, command_of: str | None = None, timeo
         command, shell=True, input=item if isinstance(item, str) else json.dumps(item),
         capture_output=True, text=True, env=plugin_env(**env), timeout=timeout,
     )
+
+
+class _Mine(io.StringIO):
+    """A stream that keeps what the thread that made it writes; another thread's writes (a server's, in this process) go where they were going."""
+
+    def __init__(self, elsewhere: Any) -> None:
+        super().__init__()
+        self.elsewhere, self.owner = elsewhere, threading.get_ident()
+
+    def write(self, text: str) -> int:
+        return super().write(text) if threading.get_ident() == self.owner else self.elsewhere.write(text)
+
+
+def run_hook_here(item: dict[str, Any] | str, **env: str) -> subprocess.CompletedProcess:
+    """What `run_hook` returns, from the hook's `main()` called in this process: the event JSON on its stdin, `env` in its environment, what
+    it prints caught. Its wall-clock bound (a timer that exits the process) is the launched hook's to prove, so here it exits nothing."""
+    stdin = types.SimpleNamespace(buffer=io.BytesIO((item if isinstance(item, str) else json.dumps(item)).encode()))
+    out, err = _Mine(sys.stdout), _Mine(sys.stderr)
+    with _session_env(env), mock.patch.object(sys, "stdin", stdin), mock.patch.object(os, "_exit", lambda code: None), \
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        _script("hooks", "loom_hook.py")["main"]()
+    return subprocess.CompletedProcess([], 0, out.getvalue(), err.getvalue())

@@ -14,6 +14,7 @@ for a private-but-worth-pinning unit.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import sqlite3
 import warnings
@@ -121,15 +122,23 @@ _FLAG_EMISSION = {
 
 
 class _ScriptedTransport(ChatTransport):
-    """Replays canned replies in order; records every conversation handed to it."""
+    """Replays canned replies in order; records every conversation handed to it and the session each call was
+    made in. It stands in for a coding-agent CLI too (`inference.session: keep`): a session it begins is named
+    (`scripted-N`, N counting every one begun by any instance, so no two are alike) and one it resumes keeps its id."""
+
+    keeps_sessions = True
+    _begun = itertools.count(1)
 
     def __init__(self, replies: list[str]) -> None:
         self.replies = list(replies)
         self.calls: list[list] = []
+        self.sessions: list = []
 
-    async def complete(self, messages, *, temperature=None, max_tokens=None) -> Completion:
+    async def complete(self, messages, *, temperature=None, max_tokens=None, session=None) -> Completion:
         self.calls.append(list(messages))
-        return Completion(text=self.replies[len(self.calls) - 1])
+        self.sessions.append(session)
+        named = None if session is None else session.id or f"scripted-{next(_ScriptedTransport._begun)}"
+        return Completion(text=self.replies[len(self.calls) - 1], session=named)
 
 
 class _FakeEmbedder(Embedder):

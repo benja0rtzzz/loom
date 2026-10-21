@@ -174,7 +174,7 @@ capabilities:
       additionalProperties: false
     handler: loom_devloop.hold:hold
 
-inference: {provider: claude-cli, model: sonnet, structured_output: prompt_fallback}
+inference: {provider: claude-cli, model: sonnet, structured_output: prompt_fallback, session: keep}
 limits: {max_calls: 300, window: 1d}
 
 agents:

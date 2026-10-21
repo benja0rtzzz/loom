@@ -45,11 +45,13 @@ from .backend import (
     AuditWindowUsage,
     CycleCursor,
     CyclePage,
+    KeptSession,
     ObservationCursor,
     ObservationPage,
     ObservationQueryError,
     StorageBackend,
     StorageFull,
+    session_after,
 )
 from . import add_lock, cycle_lock
 from .margin import compute_margin
@@ -110,7 +112,10 @@ _TOMBSTONE_MIN_FLOOR = timedelta(days=1)
 # table -- one more brand-new table, same reason as 4 and 5: no step of
 # its own, this just records the version bump. 8 = the `cycle_commands` table,
 # the same again. 9 = the `objective_state` and `child_lineage` tables, the same again.
-_STORE_VERSION = 9
+# 10 = the audit ledger gains `gen_ai.conversation.id`, the session a kept-session call used.
+# 11 = observations gain `changed_at`/`changed_cycle` (when and in which cycle a record's content
+# last changed), and the `kept_session` table: the session a bundle's model calls keep.
+_STORE_VERSION = 11
 
 # The closed `select` vocabulary: the envelope's own
 # columns (including the raw `fields` JSON blob, selectable whole) plus any
@@ -156,6 +161,8 @@ CREATE TABLE IF NOT EXISTS observations (
     tags TEXT NOT NULL DEFAULT '[]',
     raw_ref TEXT,
     cycle_id TEXT,
+    changed_at TEXT,
+    changed_cycle TEXT,
     PRIMARY KEY (source, id)
 );
 CREATE INDEX IF NOT EXISTS idx_observations_type_ts ON observations(type, timestamp);
@@ -164,8 +171,8 @@ CREATE INDEX IF NOT EXISTS idx_observations_type_ts ON observations(type, timest
 _INSERT_OBSERVATION_SQL = """
 INSERT INTO observations
     (source, id, type, timestamp, ingested_at, timestamp_imputed, fields, extracted, unextracted,
-     tags, raw_ref, cycle_id)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     tags, raw_ref, cycle_id, changed_at, changed_cycle)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 _STATUS_DDL = """
@@ -349,6 +356,21 @@ CREATE TABLE IF NOT EXISTS objective_state (
 );
 """
 
+# The session a bundle's model calls keep (`inference.session: keep`): one row, kept up to date in
+# the transaction of each `inferred` ledger row that names a session (`session_after`); a NULL `id`
+# says the last one was found gone. It is a row of its own, not read off the ledger, because
+# archiving settled ledger rows (ADR 0013 §9) must not end a session that is still resumed.
+_KEPT_SESSION_DDL = """
+CREATE TABLE IF NOT EXISTS kept_session (
+    slot INTEGER PRIMARY KEY CHECK (slot = 1),
+    id TEXT,
+    replied_at TEXT,
+    replied_cycle TEXT,
+    cycle TEXT,
+    failures INTEGER NOT NULL DEFAULT 0 CHECK (failures >= 0)
+);
+"""
+
 # The children a parent spawned (`core.children`), one row per spawn, in the parent's own
 # store. `instance` is the per-spawn identity and `alias` the one restrictions attach to.
 # A row is open until `reaped_at` and `exit_state` are set together (the CHECK), once;
@@ -518,6 +540,18 @@ def _decode_selected(ref: str, value: Any) -> Any:
     return value
 
 
+def _same_content(stored: sqlite3.Row, new: Envelope, timestamp: str, fields: str) -> bool:
+    """Whether `new` says what the stored row says to a reader of the log: the type, the fields and the
+    event time (an imputed time is the arrival time, so two imputed ones are the same), as the context
+    layer shows them. Not `core.loop._same_record`: that one decides a resend is dropped, this one
+    only whether the row's `changed_at` moves."""
+    return (
+        stored["type"] == new.type
+        and stored["fields"] == fields
+        and (stored["timestamp"] == timestamp or (bool(stored["timestamp_imputed"]) and new.timestamp_imputed))
+    )
+
+
 class SqliteStorageBackend(StorageBackend):
     """stdlib-``sqlite3`` reference implementation — one file per bundle."""
 
@@ -632,6 +666,7 @@ class SqliteStorageBackend(StorageBackend):
         self._conn.executescript(_CYCLE_SKIPS_DDL)
         self._conn.executescript(_CYCLE_COMMANDS_DDL)
         self._conn.executescript(_OBJECTIVE_STATE_DDL)
+        self._conn.executescript(_KEPT_SESSION_DDL)
         self._conn.executescript(_CHILD_LINEAGE_DDL)
         self._conn.executescript(_GENERATED_COLUMNS_META_DDL)
         self._conn.executescript(_ROLLUP_STATE_DDL)
@@ -728,6 +763,18 @@ class SqliteStorageBackend(StorageBackend):
                 # Nothing to do here but let the version bump below record that
                 # every store at `_STORE_VERSION` has it.
                 pass
+            if version < 10:
+                # gen_ai.conversation.id: the same idempotent helper as the other
+                # ledger columns -- a rebuilt store already has it.
+                self._add_column_if_absent("audit_ledger", audit_ledger.GEN_AI_CONVERSATION_ID, "TEXT")
+            if version < 11:
+                # changed_at/changed_cycle: a record read before the columns existed last changed
+                # when it was last written. (`kept_session` is a brand-new table: bootstrap made it.)
+                self._add_column_if_absent("observations", "changed_at", "TEXT")
+                self._add_column_if_absent("observations", "changed_cycle", "TEXT")
+                self._conn.execute(
+                    "UPDATE observations SET changed_at = ingested_at, changed_cycle = cycle_id WHERE changed_at IS NULL"
+                )
             if version < _STORE_VERSION:
                 self._conn.execute(f"PRAGMA user_version = {_STORE_VERSION}")
             self._conn.commit()
@@ -930,19 +977,34 @@ class SqliteStorageBackend(StorageBackend):
         # After both sweeps, not before: either may have just rolled up this key.
         if self._suppress_rolled_up(envelope.source, envelope.id):
             return
+        timestamp, ingested_at = to_utc_iso(envelope.timestamp), to_utc_iso(envelope.ingested_at)
+        fields = json.dumps(envelope.fields, sort_keys=True)
+        # When and in which cycle this content last changed: this write's, unless the record is
+        # re-read unchanged (a polled source yields every record each cycle) -- then the stored
+        # pair stands, which is how a reader that saw it before tells it from news.
+        changed_at, changed_cycle = ingested_at, cycle_id
+        stored = self._conn.execute(
+            "SELECT type, timestamp, timestamp_imputed, fields, changed_at, changed_cycle "
+            "FROM observations WHERE source = ? AND id = ?",
+            (envelope.source, envelope.id),
+        ).fetchone()
+        if stored is not None and stored["changed_at"] is not None and _same_content(stored, envelope, timestamp, fields):
+            changed_at, changed_cycle = stored["changed_at"], stored["changed_cycle"]
         row = (
             envelope.source,
             envelope.id,
             envelope.type,
-            to_utc_iso(envelope.timestamp),
-            to_utc_iso(envelope.ingested_at),
+            timestamp,
+            ingested_at,
             int(envelope.timestamp_imputed),
-            json.dumps(envelope.fields, sort_keys=True),
+            fields,
             json.dumps(envelope.extracted, sort_keys=True),
             json.dumps(envelope.unextracted, sort_keys=True),
             json.dumps(envelope.tags),
             envelope.raw_ref,
             cycle_id,
+            changed_at,
+            changed_cycle,
         )
         if on_conflict is OnConflict.ignore:
             sql = _INSERT_OBSERVATION_SQL + " ON CONFLICT(source, id) DO NOTHING"
@@ -951,7 +1013,8 @@ class SqliteStorageBackend(StorageBackend):
                 type=excluded.type, timestamp=excluded.timestamp, ingested_at=excluded.ingested_at,
                 timestamp_imputed=excluded.timestamp_imputed, fields=excluded.fields,
                 extracted=excluded.extracted, unextracted=excluded.unextracted,
-                tags=excluded.tags, raw_ref=excluded.raw_ref, cycle_id=excluded.cycle_id"""
+                tags=excluded.tags, raw_ref=excluded.raw_ref, cycle_id=excluded.cycle_id,
+                changed_at=excluded.changed_at, changed_cycle=excluded.changed_cycle"""
         self._conn.execute(sql, row)
         self._conn.commit()
 
@@ -1110,6 +1173,25 @@ class SqliteStorageBackend(StorageBackend):
             if after is not None and rows_out:
                 next_cursor = last_cursor
         return ObservationPage(rows=rows_out, next_cursor=next_cursor, last_cursor=last_cursor)
+
+    def query_changes(self, *, limit: int) -> list[dict[str, Any]]:
+        if limit <= 0:
+            raise ObservationQueryError(f"limit must be positive, got {limit}")
+        # (a row written before the columns existed, by hand, reads as last changed when last written)
+        rows = self._conn.execute(
+            "SELECT timestamp, source, type, fields, COALESCE(changed_at, ingested_at) AS changed_at, "
+            "CASE WHEN changed_at IS NULL THEN cycle_id ELSE changed_cycle END AS changed_cycle "
+            "FROM observations ORDER BY timestamp DESC, rowid DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [
+            {
+                "timestamp": from_utc_iso(r["timestamp"]), "source": r["source"], "type": r["type"],
+                "fields": json.loads(r["fields"]), "changed_at": from_utc_iso(r["changed_at"]),
+                "changed_cycle": r["changed_cycle"],
+            }
+            for r in rows
+        ]
 
     def describe_rollup(self, measures: dict[str, MeasureSpec]) -> RollupPlan:
         return describe_rollup(measures)
@@ -1352,7 +1434,36 @@ class SqliteStorageBackend(StorageBackend):
         once, together with its transcript insert, ADR 0013 §8)."""
         cur = self._conn.execute(audit_ledger.INSERT_SQL, audit_ledger.entry_params(entry))
         assert cur.lastrowid is not None
+        if entry.gen_ai_conversation_id is not None:
+            self._keep_session(entry)
         return cur.lastrowid
+
+    def kept_session(self) -> KeptSession | None:
+        row = self._conn.execute(
+            "SELECT id, replied_at, replied_cycle, cycle, failures FROM kept_session"
+        ).fetchone()
+        if row is None or row["id"] is None:
+            return None
+        replied_at = from_utc_iso(row["replied_at"]) if row["replied_at"] is not None else None
+        return KeptSession(row["id"], replied_at, row["replied_cycle"], row["cycle"], row["failures"])
+
+    def _keep_session(self, entry: audit_ledger.AuditEntry) -> None:
+        """Fold `entry` into the `kept_session` row, uncommitted: it commits or rolls back with the
+        ledger row that carries it (`write_audit`, `write_model_call`). A session found gone leaves
+        the row without an id, never deletes it."""
+        before = self.kept_session()
+        after = session_after(before, entry)
+        if after == before:
+            return
+        values = (None, None, None, None, 0) if after is None else (
+            after.id, to_utc_iso(after.replied_at) if after.replied_at else None, after.replied_cycle, after.cycle, after.failures,
+        )
+        self._conn.execute(
+            "INSERT INTO kept_session (slot, id, replied_at, replied_cycle, cycle, failures) VALUES (1, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(slot) DO UPDATE SET id=excluded.id, replied_at=excluded.replied_at, "
+            "replied_cycle=excluded.replied_cycle, cycle=excluded.cycle, failures=excluded.failures",
+            values,
+        )
 
     def write_audit(self, entry: audit_ledger.AuditEntry) -> int:
         # `entry.cycle_id` is written verbatim (ADR 0013 §6), exactly like

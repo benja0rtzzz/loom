@@ -34,6 +34,7 @@ from loom.harness import (
 )
 from loom.harness import HarnessUsage
 from loom.harness.claude_code import bound_settings
+from loom.harness.codex import MIN_CODEX_VERSION
 from loom.inference.types import TokenUsage
 from loom.tools import NESTED_SESSION_ENV_KEYS, CodexCliTimeout, NotAWorktree, run_codex
 
@@ -76,7 +77,7 @@ import json, os, sys, time
 
 args = sys.argv[1:]
 if "--version" in args:
-    print("codex-cli " + os.environ.get("FAKE_VERSION", "0.144.1"))
+    print("codex-cli " + os.environ.get("FAKE_VERSION", "0.163.0"))
     sys.exit(0)
 if args[:1] == ["sandbox"]:
     code = int(os.environ.get("FAKE_SANDBOX_EXIT", "0"))
@@ -203,9 +204,27 @@ def test_result_has_exactly_its_entries():
 
 
 @BOTH
-async def test_run_returns_the_type(make, repo, kind):
-    result = await make(kind).run(HarnessRun(task="t", workspace=repo))
+async def test_a_plain_run(make, repo, tmp_path, kind):
+    """One run that changes nothing and reports usage, read for everything a plain run is: the type it returns, an empty change and the
+    CLI's last message, the usage as the CLI gave it (tokens, and its own report whole), and the child's environment without the markers
+    of a session it runs inside."""
+    markers = {key: "x" for key in NESTED_SESSION_ENV_KEYS}
+    result = await make(kind, CLAUDE_UNRELATED="keep", **markers).run(HarnessRun(task="t", workspace=repo))
+
     assert set(result.model_dump()) == {"session", "change", "message", "usage"}
+    assert result.change == "" and result.message == "done"
+    assert result.usage.tokens == TokenUsage(prompt_tokens=11, completion_tokens=7, total_tokens=None)
+    assert set(HarnessUsage.model_fields) == {"tokens", "report"}
+    if kind == "claude":
+        assert result.usage.report["usage"]["cache_read_input_tokens"] == 500
+        assert result.usage.report["total_cost_usd"] == 0.0123
+    else:
+        assert result.usage.report == {
+            "input_tokens": 11, "cached_input_tokens": 500, "output_tokens": 7, "reasoning_output_tokens": 3,
+        }
+    env = calls(tmp_path)[-1]["env"]
+    assert not NESTED_SESSION_ENV_KEYS & set(env)
+    assert env["CLAUDE_UNRELATED"] == "keep"
 
 
 def test_errors_are_loom_errors():
@@ -263,12 +282,6 @@ async def test_change_has_new_and_deleted_files(make, repo):
     result = await make("claude", FAKE_EDITS=ops).run(HarnessRun(task="t", workspace=repo))
     assert "new file mode" in result.change and "deleted file mode" in result.change
     assert sorted(git(repo, "diff", "--cached", "--name-only").split()) == ["a.txt", "b.txt", "new.txt"]
-
-
-@BOTH
-async def test_unchanged_run_has_empty_change(make, repo, kind):
-    result = await make(kind).run(HarnessRun(task="t", workspace=repo))
-    assert result.change == "" and result.message == "done"
 
 
 async def test_change_in_a_linked_worktree(make, repo, tmp_path):
@@ -349,6 +362,13 @@ async def test_probe_refuses_missing_or_old_cli(make, kind):
         await make(kind, FAKE_VERSION="0.0.1").probe()
     with pytest.raises(HarnessUnavailable, match="not understood"):
         await make(kind, FAKE_VERSION="garbage").probe()
+
+
+async def test_codex_probe_min_version(make):
+    assert MIN_CODEX_VERSION == (0, 163, 0)
+    with pytest.raises(HarnessUnavailable, match="required"):
+        await make("codex", FAKE_VERSION="0.150.0").probe()
+    await make("codex", FAKE_VERSION="0.163.0").probe()
 
 
 #: Loom's Claude Code plugin, and the hooks' environment (clients/claude-code/README.md).
@@ -489,33 +509,9 @@ async def test_codex_timeout_keeps_stdout(tmp_path):
 
 
 @BOTH
-async def test_usage_is_what_cli_reports(make, repo, kind):
-    reported = await make(kind).run(HarnessRun(task="t", workspace=repo))
-    assert reported.usage.tokens == TokenUsage(prompt_tokens=11, completion_tokens=7, total_tokens=None)
+async def test_a_run_without_usage(make, repo, kind):
     silent = await make(kind, FAKE_NO_USAGE="1").run(HarnessRun(task="t", workspace=repo))
     assert silent.usage is None
-
-
-@BOTH
-async def test_usage_keeps_cache_and_cost(make, repo, kind):
-    usage = (await make(kind).run(HarnessRun(task="t", workspace=repo))).usage
-    assert set(HarnessUsage.model_fields) == {"tokens", "report"}
-    if kind == "claude":
-        assert usage.report["usage"]["cache_read_input_tokens"] == 500
-        assert usage.report["total_cost_usd"] == 0.0123
-    else:
-        assert usage.report == {
-            "input_tokens": 11, "cached_input_tokens": 500, "output_tokens": 7, "reasoning_output_tokens": 3,
-        }
-
-
-@BOTH
-async def test_child_env_has_no_session_markers(make, repo, tmp_path, kind):
-    markers = {key: "x" for key in NESTED_SESSION_ENV_KEYS}
-    await make(kind, CLAUDE_UNRELATED="keep", **markers).run(HarnessRun(task="t", workspace=repo))
-    env = calls(tmp_path)[-1]["env"]
-    assert not NESTED_SESSION_ENV_KEYS & set(env)
-    assert env["CLAUDE_UNRELATED"] == "keep"
 
 
 async def test_codex_failures_say_why(make, repo):

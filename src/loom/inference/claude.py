@@ -17,12 +17,13 @@ from __future__ import annotations
 import json
 import os
 import re
+import uuid
 from typing import Any, Mapping, Sequence
 
 from ..tools.claude_cli import NESTED_SESSION_ENV_KEYS as _NESTED_SESSION_ENV_KEYS
-from ..tools.claude_cli import ClaudeCliError, ClaudeCliNotFound, run_claude
+from ..tools.claude_cli import ClaudeCliError, ClaudeCliNotFound, ClaudeCliTimeout, run_claude
 from .transport import ChatTransport
-from .types import Completion, Message, TokenUsage, TransportError
+from .types import Completion, Message, SessionLost, SessionRef, TokenUsage, TransportError
 
 #: Lowest ``claude`` (Claude Code) version this transport is verified against
 #: -- the version installed and probed on this host (2026-08-12: `claude
@@ -33,6 +34,9 @@ MIN_CLAUDE_VERSION = (2, 1, 229)
 
 #: Matches this host's observed `claude --version` output: "X.Y.Z (Claude Code)".
 _VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)")
+
+#: What `claude -p --resume <unknown id>` says on stderr (probed on 2.1.283: stdout empty, exit 1).
+_SESSION_GONE_RE = re.compile(r"no conversation found", re.IGNORECASE)
 
 
 def flatten_messages(messages: Sequence[Message]) -> tuple[str, str]:
@@ -76,7 +80,15 @@ class ClaudeCliTransport(ChatTransport):
     (bare ``PATH``/``HOME``) was probed too and broke keychain-backed auth
     ("Not logged in"), so this is a narrow, pinned strip, not a blanket one
     — see :data:`_NESTED_SESSION_ENV_KEYS`.
+
+    A call made in a session (``complete(..., session=...)``, `inference.session: keep`) drops
+    ``--no-session-persistence`` and begins the session under an id of its own (``--session-id``)
+    or resumes the one it is given (``--resume``): the id is known before the call, so a call that
+    times out keeps it. The CLI keeps sessions per working directory (``cwd``), so a resume from
+    another one finds none (:class:`SessionLost`, and the caller begins a new session).
     """
+
+    keeps_sessions = True
 
     def __init__(
         self,
@@ -143,6 +155,7 @@ class ClaudeCliTransport(ChatTransport):
         *,
         temperature: float | None = None,  # noqa: ARG002 — not CLI-settable, ignored
         max_tokens: int | None = None,  # noqa: ARG002 — not CLI-settable, ignored
+        session: SessionRef | None = None,
     ) -> Completion:
         """Divergence from codex, probed not assumed: ``claude -p`` reports
         request-level failures (bad model, no auth, refused prompt) as
@@ -158,6 +171,12 @@ class ClaudeCliTransport(ChatTransport):
         reports no combined total, so ``total_tokens`` stays ``None`` rather
         than being computed (scope: report what the CLI reports)."""
         system_prompt, prompt_body = flatten_messages(messages)
+        resuming = session is not None and session.id is not None
+        asked = session.id if resuming else (str(uuid.uuid4()) if session is not None else None)
+        if session is None:
+            session_args = ["--no-session-persistence"]  # leave no resumable session behind
+        else:
+            session_args = ["--resume" if resuming else "--session-id", asked]
         args = [
             "-p",
             "--output-format",
@@ -167,7 +186,7 @@ class ClaudeCliTransport(ChatTransport):
             "--setting-sources",
             "",  # no project/user CLAUDE.md, skills, or settings.json
             "--strict-mcp-config",  # no MCP servers (belt-and-braces alongside --tools "")
-            "--no-session-persistence",  # leave no resumable session behind
+            *session_args,
             "--system-prompt",
             system_prompt,
             "--model",
@@ -186,7 +205,11 @@ class ClaudeCliTransport(ChatTransport):
                 check=False,  # this CLI signals failure via the JSON body -- see docstring above
             )
         except ClaudeCliError as exc:  # covers ClaudeCliNotFound/ClaudeCliTimeout too
-            raise TransportError(f"claude-cli transport failed: {exc}") from exc
+            # A call that timed out may have begun its session: the id stays the next call's to try.
+            raise TransportError(
+                f"claude-cli transport failed: {exc}",
+                session=asked if isinstance(exc, ClaudeCliTimeout) else None,
+            ) from exc
 
         body: Any
         try:
@@ -194,21 +217,28 @@ class ClaudeCliTransport(ChatTransport):
         except ValueError:
             body = None
 
+        # Only a session this call resumed is known to exist; a new one's id is named by the CLI's own reply.
+        known = asked if resuming else None
         if not isinstance(body, dict):
             tail = result.stderr.strip().splitlines()[-8:]
+            if resuming and _SESSION_GONE_RE.search(result.stderr):
+                raise SessionLost(f"claude-cli session {asked} is gone: {' | '.join(tail)}", session=asked)
             raise TransportError(
                 f"claude-cli exited {result.returncode} with no parseable "
-                f"--output-format json body: {' | '.join(tail) or '<no stderr>'}"
+                f"--output-format json body: {' | '.join(tail) or '<no stderr>'}",
+                session=known,
             )
 
+        named = body.get("session_id") if session is not None and isinstance(body.get("session_id"), str) else None
         if body.get("is_error"):
-            raise TransportError(
-                f"claude-cli transport failed: {body.get('result') or '<no result message>'}"
-            )
+            reason = body.get("result") or "<no result message>"
+            if resuming and isinstance(reason, str) and _SESSION_GONE_RE.search(reason):
+                raise SessionLost(f"claude-cli session {asked} is gone: {reason}", session=asked)
+            raise TransportError(f"claude-cli transport failed: {reason}", session=named or known)
 
         text = body.get("result")
         if not isinstance(text, str):
-            raise TransportError(f"claude-cli reply had no text 'result' field: {body!r}")
+            raise TransportError(f"claude-cli reply had no text 'result' field: {body!r}", session=named or known)
 
         usage = body.get("usage")
         return Completion(
@@ -222,4 +252,6 @@ class ClaudeCliTransport(ChatTransport):
             if isinstance(usage, dict)
             else None,
             raw=body,
+            # The CLI's own word for the session wins: a compacted or continued session may carry a new id.
+            session=named or asked,
         )

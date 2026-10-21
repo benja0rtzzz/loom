@@ -115,12 +115,12 @@ INSERT INTO audit_ledger (
 
 
 def _pre_106_params(entry: AuditEntry) -> tuple:
-    """`entry_params(entry)` minus `cycle_id` (index 4) and the two
-    trailing columns, `gen_ai_provider_name` and
-    `gen_ai_client_operation_duration` -- the version-0 shape predates
-    all three."""
+    """`entry_params(entry)` minus `cycle_id` (index 4) and the three
+    trailing columns, `gen_ai_provider_name`,
+    `gen_ai_client_operation_duration` and `gen_ai_conversation_id` -- the
+    version-0 shape predates all four."""
     full = audit_ledger.entry_params(entry)
-    return full[:4] + full[5:-2]
+    return full[:4] + full[5:-3]
 
 
 def _pre_106_store(tmp_path) -> sqlite3.Connection:
@@ -181,9 +181,9 @@ def test_old_store_rebuilt_once(tmp_path):
     storage = SqliteStorageBackend(_bundle(), base_dir=tmp_path)
 
     # A 0 -> current jump lands on today's full DDL in one rebuild: every old row gains `cycle_id` spliced in at its live-DDL
-    # position, plus two trailing NULLs for the new gen_ai.provider.name and
-    # gen_ai.client.operation.duration columns it never had.
-    migrated_rows = [row + (None, None) for row in _with_cycle_id(rows)]
+    # position, plus three trailing NULLs for the new gen_ai.provider.name,
+    # gen_ai.client.operation.duration and gen_ai.conversation.id columns it never had.
+    migrated_rows = [row + (None, None, None) for row in _with_cycle_id(rows)]
     assert _snapshot(storage._conn) == (migrated_rows, seq, sqlite_backend._STORE_VERSION)
     assert storage.recoverable_proposals() == recoverable
     assert storage.pending_release() == ["p-pending"]
@@ -247,7 +247,7 @@ def test_failed_rebuild_keeps_old_store(tmp_path, monkeypatch):
 
     monkeypatch.undo()
     storage = SqliteStorageBackend(_bundle(), base_dir=tmp_path)
-    migrated_rows = [row + (None, None) for row in _with_cycle_id(before[0])]
+    migrated_rows = [row + (None, None, None) for row in _with_cycle_id(before[0])]
     assert _snapshot(storage._conn) == (migrated_rows, before[1], sqlite_backend._STORE_VERSION)
     storage.close()
 
@@ -443,11 +443,11 @@ INSERT INTO audit_ledger (
 
 
 def _v2_params(entry: AuditEntry) -> tuple:
-    """`entry_params(entry)` minus the two trailing columns,
-    `gen_ai_provider_name` and `gen_ai_client_operation_duration`
-    -- a v2 store already has `cycle_id`, just not
-    either of those."""
-    return audit_ledger.entry_params(entry)[:-2]
+    """`entry_params(entry)` minus the three trailing columns,
+    `gen_ai_provider_name`, `gen_ai_client_operation_duration` and
+    `gen_ai_conversation_id` -- a v2 store already has `cycle_id`, just
+    not any of those."""
+    return audit_ledger.entry_params(entry)[:-3]
 
 
 def _v2_store(tmp_path) -> sqlite3.Connection:
@@ -533,10 +533,11 @@ INSERT INTO audit_ledger (
 
 
 def _v3_params(entry: AuditEntry) -> tuple:
-    """`entry_params(entry)` minus the trailing `gen_ai_client_operation_duration`
+    """`entry_params(entry)` minus the two trailing columns,
+    `gen_ai_client_operation_duration` and `gen_ai_conversation_id`
     -- a v3 store already has `gen_ai.provider.name`, just
-    not this column."""
-    return audit_ledger.entry_params(entry)[:-1]
+    not those."""
+    return audit_ledger.entry_params(entry)[:-2]
 
 
 def _v3_store(tmp_path) -> sqlite3.Connection:
@@ -795,6 +796,8 @@ def test_v6_cycle_skips_no_rebuild_alter(tmp_path, monkeypatch):
         raise AssertionError("rebuild_table ran for a brand-new table")
 
     def _boom_alter(self, table, column, sql_type):
+        if column in (audit_ledger.GEN_AI_CONVERSATION_ID, "changed_at", "changed_cycle"):
+            return  # v10's and v11's own steps: a store made from today's schema already has the column
         raise AssertionError(
             f"_add_column_if_absent ran for {table}.{column} -- cycle_skips is a new table "
             "(bootstrap's own CREATE TABLE IF NOT EXISTS), never an ALTER TABLE"

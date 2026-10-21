@@ -39,6 +39,7 @@ from ..storage import (
     CyclePage,
     CycleRecord,
     DeliveryRecord,
+    KeptSession,
     LimitTripRecord,
     LineageRecord,
     MeasureSample,
@@ -261,6 +262,9 @@ class PendingStorage(StorageBackend):
             ),
         )
 
+    def query_changes(self, *, limit: int) -> list[dict[str, Any]]:
+        return self._read([], lambda real: real.query_changes(limit=limit))
+
     def describe_rollup(self, measures: dict[str, MeasureSpec]) -> RollupPlan:
         # Pure derivation -- `rollup.describe_rollup`'s own docstring: "no DB
         # access required" -- so this answers identically whether or not the
@@ -327,6 +331,9 @@ class PendingStorage(StorageBackend):
 
     def latest_audit_id(self) -> int | None:
         return self._read(None, lambda real: real.latest_audit_id())
+
+    def kept_session(self) -> KeptSession | None:
+        return self._read(None, lambda real: real.kept_session())
 
     def recoverable_proposals(self) -> dict[str, CheckpointStage]:
         return self._read({}, lambda real: real.recoverable_proposals())

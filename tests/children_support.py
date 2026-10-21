@@ -8,9 +8,11 @@ that leaves one or its work going. Not a test module: pytest collects nothing he
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import os
 import socket
+import tempfile
 import threading
 import time
 from collections.abc import Iterator
@@ -22,7 +24,10 @@ import pytest
 import uvicorn
 from fastapi import FastAPI, Request
 
+from loom.contracts import Bundle
 from loom.core.runner import InProcessRunner
+from loom.storage import SqliteStorageBackend
+from loom.storage.sqlite_backend import _resolve_db_path
 from loom.tools.claude_cli import run_claude
 
 REPORT = {
@@ -214,6 +219,24 @@ def parent_bundle(store: Path, children: dict[str, Any], model_url: str | None =
     }
     data.update(over)
     return data
+
+
+@functools.cache
+def _blank_store() -> bytes:
+    """An empty store file as `SqliteStorageBackend` leaves one it just made."""
+    with tempfile.TemporaryDirectory() as folder:
+        bundle = Bundle.model_validate(parent_bundle(Path(folder), {}))
+        SqliteStorageBackend(bundle).close()
+        return Path(bundle.storage.options["path"]).read_bytes()
+
+
+def open_store(bundle: Bundle, base_dir: Path | None = None, **options: Any) -> SqliteStorageBackend:
+    """`SqliteStorageBackend(bundle, base_dir)` over a store file that is already made, empty: a test that is not about making a store
+    opens it this way, since the schema's twenty statements on a new file are most of what opening one costs."""
+    path = _resolve_db_path(bundle, base_dir)
+    if not path.exists():
+        path.write_bytes(_blank_store())
+    return SqliteStorageBackend(bundle, base_dir, **options)
 
 
 def write_json(path: Path, data: dict[str, Any]) -> Path:

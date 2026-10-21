@@ -23,6 +23,7 @@ from .devloop_support import (
     verdict_of, work,
 )
 from .doors import CHECKLIST, GOOD_VIEW, lane_template_for, outcome_text
+from .parse_cache import parsed_once  # noqa: F401  (a fixture)
 
 
 @pytest.fixture(scope="module")
@@ -63,76 +64,31 @@ pytestmark = pytest.mark.filterwarnings("ignore::loom.contracts.UnusedMeasureWar
 FINDING = "the refusal of a stale session has no test"
 
 
-def test_a_line_review_and_bounce(world):
-    """A cycle starts a worker for an open line; its report arrives; a second publishes it through the real door, and the verdict (`review:
-    needed`) is stored with the commit found by its `Unit:` trailer. The stored verdict, and only it, lets a reviewer in; its finding goes to
-    the SAME live worker, whose harness resumes its session; the fix is amended into the unit's one commit and the next verdict is clean.
-    Proposals the log does not support are refused by their conditions in the cycles that follow."""
-    world.stub.outcome.write_text(outcome_text(flags=["a referee file changed"], holds=[("b", "changes how we work")]))
-    publish = proposal("publish", goal=2)
-    world.queue("model-parent", start_worker(), together(review_request(), publish), together(publish, review_request()), bounce([FINDING]), publish,
-                review_request())
-    world.queue("model-worker", work(), work(findings=[FINDING]))
-    world.queue("harness-work", {"edits": DEMO_EDITS, "reply": the_report()},
-                {"edits": [["write", "src/demo.py", "VALUE = 2\n"]], "reply": the_report()})
-    world.queue("model-reviewer", proposal("judge"))
-    world.queue("harness-review", {"reply": verdict_of([FINDING]), "peek": ["unit.diff"]})
+def test_each_agent_keeps_its_own_session(world):
+    """The parent's second cycle resumes the session its first began, and the worker it started, which hears a task and then a bounce,
+    resumes its own: one conversation each in its own store, told only what is new, and the two never the same."""
+    world.queue("model-parent", start_worker(), bounce(["the worker stopped"]))
+    world.queue("model-worker", work(), work(findings=["the worker stopped"]))
+    world.queue("harness-work", {"mode": "crash"}, {"edits": DEMO_EDITS, "reply": the_report()})
 
     world.cycle("one", polls=("github",))
-    assert CHECKLIST[0] in world.calls("model")[0]["prompt"]  # the issue's open lines are in what the parent's model reads
+    assert world.states() == {UNIT: "failed"}  # the first run died: the parent bounces it to its live worker
+    world.cycle("two")
     assert world.states() == {UNIT: "reported"}
-    [report] = [row["fields"] for row in world.rows("type == 'report'")]
-    assert report["paths"] == ["src/demo.py", "tests/test_demo.py"] and report["outside"] == [] and report["worktree"] == WORKTREE
-    [call] = world.calls("harness")  # the worker's harness: Loom's plugin, its session events to the parent's adapter
-    assert call["cwd"].endswith(f".claude/worktrees/{WORKTREE}") and not call["resumed"]
-    assert {k: v for k, v in call["env"].items() if k in ("LOOM_URL", "LOOM_ADAPTER")} == {"LOOM_URL": world.url, "LOOM_ADAPTER": "events"}
-    assert call["argv"][call["argv"].index("--plugin-dir") + 1].endswith("clients/claude-code")
 
-    asked = world.proposals(world.cycle("two")["cycle_id"])  # a review nobody's verdict calls for, then the publish
-    assert [(a["method"], a["outcome"]) for a in asked] == [("review", "rejected"), ("publish", "success")]
-    [verdict] = [row["fields"] for row in world.rows("type == 'verdict'")]
-    assert (verdict["state"], verdict["review"], verdict["reasons"]) == ("needs_review", "needed", ["a referee file changed"])
-    assert verdict["questions"] == ["Hold b: it changes how we work."] and verdict["pushed"] and verdict["tied"]
-    tip = world.lane.remote(GOAL_BRANCH)
-    assert verdict["sha"] == tip and verdict["sha"].startswith(verdict["door_sha"]) and world.states() == {UNIT: "needs_review"}
-    assert world.lane.stub.boxes() == [True, False, False]  # the door ticked the line the unit covers
+    by_role = {role: [c for c in world.calls("model") if c["role"] == role] for role in ("parent", "worker")}
+    for role, calls in by_role.items():
+        assert [c["resumed"] for c in calls] == [False, True], role  # the first call began a session, the second resumed it
+        assert calls[0]["session"] == calls[1]["session"]
+        assert "New since your last reply" in calls[1]["prompt"] and "Recent context" not in calls[1]["prompt"]  # and sent only what is new
+    assert by_role["parent"][0]["session"] != by_role["worker"][0]["session"]  # two stores, two conversations
+    assert "the worker stopped" not in by_role["worker"][0]["prompt"] and "the worker stopped" in by_role["worker"][1]["prompt"]
 
-    asked = world.proposals(world.cycle("three")["cycle_id"])  # nothing stands reported now, so no publish; the verdict calls the review
-    assert [(a["method"], a["outcome"]) for a in asked] == [("publish", "rejected"), ("review", "success")]
-    [review] = [row["fields"] for row in world.rows("type == 'review'")]
-    assert (review["state"], review["findings"], review["sha"]) == ("reviewed_findings", [FINDING], verdict["sha"])
-    [judged] = world.calls("harness")[1:]  # the judge's session: a scratch worktree of the unit's tree, the diff (a file) and the reasons in hand
-    assert judged["kind"] == "review" and judged["cwd"].endswith(f"review-{WORKTREE}")
-    assert "VALUE = 1" in judged["peek"]["unit.diff"] and "a referee file changed" in judged["stdin"]
-    for worker_words in ("Why: the demo", "test_demo failed", verdict["sha"]):
-        assert worker_words not in judged["stdin"] and worker_words not in judged["peek"]["unit.diff"]  # blind: nothing the worker said about its work
-    assert not (world.work_dir / ".claude" / "worktrees" / f"review-{WORKTREE}").exists()  # and it goes with the call
-
-    world.cycle("four")
-    prompt = next(c["prompt"] for c in reversed(world.calls("model")) if c["role"] == "parent")  # what the model read to write the bounce it was given
-    assert f"m.findings = {{'{UNIT}': ['{FINDING}']}}" in prompt and f"'{UNIT}': ['{CHECKLIST[0]}']" in prompt  # the findings and the unit's lines
-    first, second = world.calls("harness")[0], world.calls("harness")[2]
-    assert second["resumed"] and second["session"] == first["session"] and FINDING in second["stdin"]  # the same session, told what came back
-    assert world.states() == {UNIT: "reported"}
-    stored = sqlite3.connect(f"file:{world.child_store('worker', WORKTREE) / 'devloop-worker.sqlite3'}?mode=ro", uri=True)
-    assert stored.execute("select type from observations order by rowid").fetchall() == [("task",), ("bounce",)]  # one child heard both
-
-    world.fake_pytest()  # (the covering tests ran for real once, in the first publish)
-    world.cycle("five")  # the door's stub still says `review: needed` on the amended commit: the unit was reviewed once, so it stands fixed
-    assert world.states() == {UNIT: "fixed"}
-    amended = [row["fields"] for row in world.rows("type == 'verdict'")][0]
-    assert amended["amended"] and amended["pushed"] and amended["tied"] and amended["sha"] != verdict["sha"]  # replaced, not added
-    assert (amended["review"], amended["reviewed"], amended["state"]) == ("needed", True, "fixed")
-    assert world.goal_commits() == ["feat(#2): a demo"] and world.lane.stub.boxes() == [True, False, False]
-
-    asked = world.proposals(world.cycle("six", polls=("git", "suite"))["cycle_id"])  # no second review is offered, and no second judge ran
-    assert [(a["method"], a["outcome"]) for a in asked] == [("review", "rejected")]
-    assert len(world.calls("harness")) == 3 and [r["fields"]["state"] for r in world.rows("type == 'review'")] == ["reviewed_findings"]
-    # (the taps now show what the door made: the amended commit, by the trailer the verdict was found with, and the suite file)
-    [commit] = [row["fields"] for row in world.rows(f"type == 'commit' && fields.sha == '{amended['sha']}'")]
-    assert commit["trailers"]["Unit"] == [UNIT]
-    [run] = [row["fields"] for row in world.rows("type == 'suite_run'")]
-    assert (run["file"], run["tests"], run["failed"], run["errors"]) == (f"{WORKTREE}.xml", 1, 0, 0)
+    for store, role in ((world.work_dir / ".loom" / "data" / "devloop-goal-2.sqlite3", "parent"),
+                        (world.child_store("worker", WORKTREE) / "devloop-worker.sqlite3", "worker")):
+        ledger = sqlite3.connect(f"file:{store}?mode=ro", uri=True)  # every exchange is in the store's own log, under its session
+        named = ledger.execute("select \"gen_ai.conversation.id\" from audit_ledger where checkpoint_stage = 'inferred' order by id").fetchall()
+        assert named == [(by_role[role][0]["session"],)] * 2, role
 
 
 def test_two_workers_one_file_bounce(world):
@@ -188,12 +144,13 @@ def test_the_loop_from_line_to_held_pr(landing_world):
     and, at the end, the real open and land doors in a temporary repository with a bare origin and the doors' `GH` stub (not real: GitHub
     itself, and the suite the land door runs, which is the doors' own runner stub that prints its CPU line).
 
-    A second parent cycle that starts while the worker is mid-task (the stand-in is slower than the parent's wait for a child's first
-    cycle) is offered nothing for that unit: no second worker, no review, no bounce. The door refuses the unit's header, and the same live
-    worker is bounced; the unit is published and a review is due. A second cycle that starts while the reviewer is mid-judgement is offered
-    no second judge. The finding goes to the same worker, a second bounce to the same child, and the amended publish, which the door still
-    reads as `review: needed`, leaves the unit fixed with no second review. The hold then opens at the land door's first refusal (the PR is
-    open and not held) and holds at the second try. Nothing is merged, pushed or edited by hand."""
+    A worker runs Loom's plugin, its session events going to the parent's adapter. A second parent cycle that starts while it is mid-task (the
+    stand-in is slower than the parent's wait for a child's first cycle) is offered nothing for that unit: no second worker, no review, no
+    bounce. The door refuses the unit's header (the covering tests having run for real), and the same live worker is bounced; the publish is
+    stored with the commit found by its `Unit:` trailer, and only that verdict lets a review in: a judge blind to the worker's words, in a
+    scratch worktree that goes with it, and none while it is mid-judgement. The finding goes to the same worker, a second bounce to the same
+    child, and the amended publish, which the door still reads as `review: needed`, leaves the unit fixed with no second review. The hold
+    then opens at the land door's first refusal (the PR is open and not held) and holds at the second try. Nothing is merged, pushed or edited by hand."""
     world = landing_world
     release_work, release_review = world.standin / "release-work", world.standin / "release-review"
     publish, hold = proposal("publish", goal=2), proposal("hold", goal=2)
@@ -201,11 +158,15 @@ def test_the_loop_from_line_to_held_pr(landing_world):
     world.queue("model-worker", work(lines=CHECKLIST))
     world.queue("harness-work", {"wait_for": str(release_work), "edits": DEMO_EDITS, "reply": the_report(covers=CHECKLIST)})
     world.stub.outcome.write_text(outcome_text(refuse="the header says feat over a diff of docs"))
-    world.fake_pytest()
 
     # --- a worker mid-task: nothing is offered for its unit
     world.cycle("one", polls=("github",))  # (it returns after its wait for the child's first cycle, with the worker still at the task)
     assert world.states() == {UNIT: "working"} and [c["kind"] for c in world.calls("harness")] == ["work"]
+    assert CHECKLIST[0] in world.calls("model")[0]["prompt"]  # the issue's open lines are in what the parent's model reads
+    [call] = world.calls("harness")  # the worker's harness: Loom's plugin, its session events to the parent's adapter
+    assert call["cwd"].endswith(f".claude/worktrees/{WORKTREE}") and not call["resumed"]
+    assert {k: v for k, v in call["env"].items() if k in ("LOOM_URL", "LOOM_ADAPTER")} == {"LOOM_URL": world.url, "LOOM_ADAPTER": "events"}
+    assert call["argv"][call["argv"].index("--plugin-dir") + 1].endswith("clients/claude-code")
     [claim] = [row["fields"] for row in world.rows("type == 'claim'")]
     assert (claim["lines"], claim["bounce"]) == (CHECKLIST, False)
     asked = world.proposals(world.cycle("two")["cycle_id"])
@@ -214,35 +175,55 @@ def test_the_loop_from_line_to_held_pr(landing_world):
     assert [c["kind"] for c in world.calls("harness")] == ["work"] and world.states() == {UNIT: "working"}  # and nothing ran twice
     release_work.write_text("")
     world.wait_for_state(UNIT, "reported")
+    [report] = [row["fields"] for row in world.rows("type == 'report'")]
+    assert report["paths"] == ["src/demo.py", "tests/test_demo.py"] and report["outside"] == [] and report["worktree"] == WORKTREE
 
     # --- the door refuses the header: bounce one, to the same live worker
-    world.cycle("three")
+    world.cycle("three")  # (the covering tests run for real here, once)
+    world.fake_pytest()
     [refusal] = [row["fields"] for row in world.rows("type == 'verdict'")]
     assert refusal["state"] == "refused" and not refusal["pushed"] and "contradicts the diff" in refusal["reason"]
-    world.stub.outcome.write_text(outcome_text(flags=["a referee file changed"]))  # the door reads the unit again, and now asks for a review
-    world.queue("model-parent", bounce([refusal["reason"]], lines=CHECKLIST), publish, review_request(), together(review_request(), publish),
-                bounce([FINDING], lines=CHECKLIST), publish)
+    world.stub.outcome.write_text(outcome_text(flags=["a referee file changed"], holds=[("b", "changes how we work")]))  # the door reads the unit again, and now asks for a review
+    world.queue("model-parent", bounce([refusal["reason"]], lines=CHECKLIST), together(review_request(), publish), together(publish, review_request()),
+                together(review_request(), publish), bounce([FINDING], lines=CHECKLIST), publish, review_request())
     world.queue("model-worker", work(lines=CHECKLIST, findings=[refusal["reason"]]), work(lines=CHECKLIST, findings=[FINDING]))
     world.queue("harness-work", {"edits": [["write", "src/demo.py", "VALUE = 2\n"]], "reply": the_report(covers=CHECKLIST)},
                 {"edits": [["write", "src/demo.py", "VALUE = 3\n"]], "reply": the_report(covers=CHECKLIST)})
     world.queue("model-reviewer", proposal("judge"))
-    world.queue("harness-review", {"wait_for": str(release_review), "reply": verdict_of([FINDING])})
+    world.queue("harness-review", {"wait_for": str(release_review), "peek": ["unit.diff"], "reply": verdict_of([FINDING])})
     world.cycle("four")
     assert world.states() == {UNIT: "reported"}
-    world.cycle("five")
+    asked = world.proposals(world.cycle("five")["cycle_id"])  # a review nobody's verdict calls for, then the publish
+    assert [(a["method"], a["outcome"]) for a in asked] == [("review", "rejected"), ("publish", "success")]
+    [verdict] = [row["fields"] for row in world.rows("type == 'verdict'") if row["fields"]["state"] == "needs_review"]
+    assert (verdict["review"], verdict["reasons"]) == ("needed", ["a referee file changed"])
+    assert verdict["questions"] == ["Hold b: it changes how we work."] and verdict["pushed"] and verdict["tied"]
+    published = world.lane.remote(GOAL_BRANCH)
+    assert verdict["sha"] == published and verdict["sha"].startswith(verdict["door_sha"])
     assert world.states() == {UNIT: "needs_review"} and world.lane.stub.boxes() == [True, True, True]
+    world.stub.outcome.write_text(outcome_text(flags=["a referee file changed"]))  # (no hold of its own: the land door reads this too)
 
     # --- a reviewer mid-judgement: no second judge
-    world.cycle("six")  # (it returns with the reviewer still judging)
+    asked = world.proposals(world.cycle("six")["cycle_id"])  # (it returns with the reviewer still judging) nothing stands reported now, so no publish; the verdict calls the review
+    assert [(a["method"], a["outcome"]) for a in asked] == [("publish", "rejected"), ("review", "success")]
     assert world.states() == {UNIT: "reviewing"} and [c["kind"] for c in world.calls("harness")] == ["work", "work", "review"]
     asked = world.proposals(world.cycle("seven")["cycle_id"])
     assert [(a["method"], a["outcome"]) for a in asked] == [("review", "rejected"), ("publish", "rejected")]
     assert len(children_of(world, "reviewer")) == 1 and [c["kind"] for c in world.calls("harness")] == ["work", "work", "review"]
     release_review.write_text("")
     world.wait_for_state(UNIT, "reviewed_findings")
+    [review] = [row["fields"] for row in world.rows("type == 'review'")]
+    assert (review["state"], review["findings"], review["sha"]) == ("reviewed_findings", [FINDING], verdict["sha"])
+    [judged] = [c for c in world.calls("harness") if c["kind"] == "review"]  # the judge's session: a scratch worktree of the unit's tree, the diff (a file) and the reasons in hand
+    assert judged["cwd"].endswith(f"review-{WORKTREE}") and "VALUE = 2" in judged["peek"]["unit.diff"] and "a referee file changed" in judged["stdin"]
+    for worker_words in ("Why: the demo", "test_demo failed", verdict["sha"]):
+        assert worker_words not in judged["stdin"] and worker_words not in judged["peek"]["unit.diff"]  # blind: nothing the worker said about its work
+    assert not (world.work_dir / ".claude" / "worktrees" / f"review-{WORKTREE}").exists()  # and it goes with the call
 
     # --- the finding goes to the same worker, a second bounce: a new cycle there, the same session
     world.cycle("eight")
+    prompt = next(c["prompt"] for c in reversed(world.calls("model")) if c["role"] == "parent")  # what the model read to write the bounce it was given
+    assert f"m.findings = {{'{UNIT}': ['{FINDING}']}}" in prompt and f"'{UNIT}': {CHECKLIST!r}" in prompt  # the findings and the unit's lines
     assert world.states() == {UNIT: "reported"}
     world.cycle("nine")
     assert world.states() == {UNIT: "fixed"}  # the door says `needed` again; the unit was reviewed once
@@ -256,6 +237,15 @@ def test_the_loop_from_line_to_held_pr(landing_world):
     assert [r["fields"]["state"] for r in world.rows("type == 'review'")] == ["reviewed_findings"]  # one review, ever
     assert world.goal_commits() == ["feat(#2): a demo"]
 
+    asked = world.proposals(world.cycle("ten", polls=("git", "suite"))["cycle_id"])  # no second review is offered, and no second judge ran
+    assert [(a["method"], a["outcome"]) for a in asked] == [("review", "rejected")]
+    assert [c["kind"] for c in world.calls("harness")] == ["work", "work", "review", "work"]
+    # (the taps now show what the door made: the amended commit, by the trailer the verdict was found with, and the suite file)
+    [commit] = [row["fields"] for row in world.rows(f"type == 'commit' && fields.sha == '{amended['sha']}'")]
+    assert commit["trailers"]["Unit"] == [UNIT]
+    [run] = [row["fields"] for row in world.rows("type == 'suite_run'")]
+    assert (run["file"], run["tests"], run["failed"], run["errors"]) == (f"{WORKTREE}.xml", 1, 0, 0)
+
     # --- the hold, with the real open and land doors
     tip = world.lane.remote(GOAL_BRANCH)
     main_before = world.lane.remote("main")
@@ -264,7 +254,7 @@ def test_the_loop_from_line_to_held_pr(landing_world):
     stub.diff.write_text("src/demo.py\ntests/test_demo.py\n")
     stub.view.write_text(json.dumps({**GOOD_VIEW, "headRefOid": tip, "headRefName": GOAL_BRANCH, "commits": [{"oid": tip}], "mergeable": "UNKNOWN"}))
     world.queue("model-parent", hold, hold)
-    asked = world.proposals(world.cycle("ten", polls=("github",))["cycle_id"])
+    asked = world.proposals(world.cycle("eleven", polls=("github",))["cycle_id"])
     assert [(a["method"], a["outcome"]) for a in asked] == [("hold", "pending")]  # the maintainer's decision waits for them
     before = len(stub.calls())
 
@@ -278,7 +268,7 @@ def test_the_loop_from_line_to_held_pr(landing_world):
     assert ("pr", "create") in verbs and ("pr", "edit") not in verbs  # the open door made the PR; the land door stopped before it wrote
 
     stub.view.write_text(json.dumps({**json.loads(stub.view.read_text()), "mergeable": "MERGEABLE"}))  # GitHub settled
-    asked = world.proposals(world.cycle("eleven", polls=("github",))["cycle_id"])
+    asked = world.proposals(world.cycle("twelve", polls=("github",))["cycle_id"])
     assert [(a["method"], a["outcome"]) for a in asked] == [("hold", "pending")]  # a PR open but not held is held, not left
     before = len(stub.calls())
     held = approve()

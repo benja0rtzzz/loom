@@ -44,7 +44,10 @@ from loom.storage import ChildExit, LineageRecord, SqliteStorageBackend, workspa
 from loom.audit import AuditEntry, CheckpointStage, LedgerOutcome
 from loom.tools.children import Parent, ParentUnreachable
 
-from .children_support import QUIET, child_bundle, children_settled, left_running, model_app, parent_bundle, push_adapter, serving, write_json  # noqa: F401  (a fixture)
+from .children_support import (  # noqa: F401  (a fixture)
+    QUIET, child_bundle, children_settled, left_running, model_app, open_store, parent_bundle, push_adapter, serving, write_json,
+)
+from .parse_cache import parsed_once  # noqa: F401  (a fixture)
 from .test_core_loop import _ScriptedTransport
 
 pytestmark = pytest.mark.usefixtures("children_settled")  # every child these tests start is gone, with its work, when each ends
@@ -106,7 +109,7 @@ class Rig:
         data = parent_bundle(tmp_path / "store", children, **(parent_over or {}))
         write_json(self.conf / "boss.json", data)
         self.bundle = Bundle.model_validate(data)
-        self.storage = SqliteStorageBackend(self.bundle)
+        self.storage = open_store(self.bundle)
         self.runner = runner if runner is not None else RecordingRunner()
         self.clock = clock if clock is not None else (lambda: T0)
         self.supervisor = Supervisor(

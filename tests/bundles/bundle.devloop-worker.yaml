@@ -42,5 +42,5 @@ capabilities:
       additionalProperties: false
     handler: loom_devloop.worker:work
 
-inference: {provider: claude-cli, model: haiku, structured_output: prompt_fallback}
+inference: {provider: claude-cli, model: haiku, structured_output: prompt_fallback, session: keep}
 limits: {max_calls: 40, window: 1d}

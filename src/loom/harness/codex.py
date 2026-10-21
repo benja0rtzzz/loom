@@ -7,7 +7,8 @@ its git dir read-only (in a worktree it lies outside the workspace altogether),
 no network and no ``/tmp``, nothing asked (``approval_policy="never"``), and
 ``--ignore-user-config`` / ``--ignore-rules`` so neither ``config.toml`` nor an
 execpolicy rule can widen it. ``probe`` runs ``codex sandbox`` to see the sandbox
-can be applied here at all. Probed on ``codex-cli`` 0.144.1.
+can be applied here at all. Probed on ``codex-cli`` 0.163.0, the real_inference
+tests' CLI.
 
 The session is the thread ``--json`` names in its first event, and
 ``--output-last-message`` carries the final message exactly; ``exec resume``
@@ -36,9 +37,9 @@ from .types import (
     TokenUsage,
 )
 
-#: Lowest ``codex-cli`` this harness is verified against: the one probed on this
-#: host (2026-10-16: ``codex --version`` -> "codex-cli 0.144.1").
-MIN_CODEX_VERSION = (0, 144, 1)
+#: Lowest ``codex-cli`` this harness is verified against: the one its real_inference
+#: tests passed on (2026-10-19: ``codex --version`` -> "codex-cli 0.163.0").
+MIN_CODEX_VERSION = (0, 163, 0)
 
 _VERSION_RE = re.compile(r"codex-cli (\d+)\.(\d+)\.(\d+)")
 

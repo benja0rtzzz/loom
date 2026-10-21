@@ -28,7 +28,7 @@ from ..contracts.bundle import Capability, OutputSchema, StructuredOutputMode
 from .params import capability_params_errors
 from .schema import emission_json_schema, output_json_schema
 from .transport import ChatTransport
-from .types import Completion, InferenceError, Message, Role
+from .types import Completion, InferenceError, Message, Role, SessionRef
 
 from pydantic import BaseModel, Field, ValidationError
 
@@ -186,6 +186,7 @@ async def request_emission(
     mode: StructuredOutputMode = StructuredOutputMode.prompt_fallback,
     temperature: float | None = None,
     max_tokens: int | None = None,
+    session: SessionRef | None = None,
 ) -> EmissionResult:
     """Ask, validate, retry-with-errors; return only a validated emission.
 
@@ -193,6 +194,11 @@ async def request_emission(
     prepended as an additional system message. On a validation failure the
     invalid reply and a correction request are appended and the model re-asked,
     up to ``output_schema.max_retries`` re-asks; then :class:`EmissionInvalid`.
+
+    With a ``session`` every attempt is a call in it (`inference.session: keep`, the
+    transport must ``keeps_sessions``): a re-ask resumes the session the failed reply came
+    from and sends only the system turns and the correction, the session holding the rest.
+    No ``session`` is the stateless loop above, byte for byte.
 
     ``capabilities`` threads to both :func:`format_instruction` (the per-capability
     method and params the model sees) and :func:`parse_emission` (the enforcement that
@@ -213,26 +219,36 @@ async def request_emission(
     completions: list[Completion] = []
     errors: list[str] = []
     for attempt in range(1 + output_schema.max_retries):
-        completion = await transport.complete(
-            conversation, temperature=temperature, max_tokens=max_tokens
-        )
+        if session is None:
+            completion = await transport.complete(
+                conversation, temperature=temperature, max_tokens=max_tokens
+            )
+        else:
+            completion = await transport.complete(
+                conversation, temperature=temperature, max_tokens=max_tokens, session=session
+            )
         completions.append(completion)
         try:
             emission = parse_emission(completion.text, output_schema, capabilities)
         except ValueError as exc:
             errors = [str(exc)]
-            conversation = [
-                *conversation,
-                Message(role=Role.assistant, content=completion.text),
-                Message(
-                    role=Role.user,
-                    content=(
-                        "That response failed validation:\n"
-                        f"{exc}\n"
-                        "Reply again with a single corrected JSON object only."
-                    ),
+            correction = Message(
+                role=Role.user,
+                content=(
+                    "That response failed validation:\n"
+                    f"{exc}\n"
+                    "Reply again with a single corrected JSON object only."
                 ),
-            ]
+            )
+            if session is not None and completion.session is not None:
+                # The session holds the exchange so far; a transport that named none cannot be resumed.
+                session = SessionRef(id=completion.session)
+                conversation = [*(m for m in conversation if m.role is Role.system), correction]
+            else:
+                session = None
+                conversation = [
+                    *conversation, Message(role=Role.assistant, content=completion.text), correction
+                ]
             continue
         return EmissionResult(emission=emission, attempts=attempt + 1, completions=completions)
 

@@ -29,5 +29,5 @@ capabilities:
     params_schema: {type: object, properties: {}, additionalProperties: false}
     handler: loom_devloop.reviewer:judge
 
-inference: {provider: claude-cli, model: haiku, structured_output: prompt_fallback}
+inference: {provider: claude-cli, model: haiku, structured_output: prompt_fallback, session: keep}
 limits: {max_calls: 20, window: 1d}

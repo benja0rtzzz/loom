@@ -15,6 +15,7 @@ import os
 import re
 import signal
 import subprocess
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -30,6 +31,7 @@ from loom.tools.children import Parent, ParentUnreachable
 from .children_support import Host
 from .devloop_support import DEMO_EDITS, UNIT, WORKTREE, Claude, Log, copy_repo, gh_stub, git, make_repo, the_report, verdict_of
 from .doors import CHECKLIST
+from .parse_cache import parsed_once  # noqa: F401  (a fixture)
 
 LANE = "harness"
 
@@ -127,6 +129,104 @@ async def test_a_lost_session_is_resumed(rig):
     done = next(r for r in rig.reports() if r["state"] == "reported")
     assert "src/half.py" in done["paths"]  # the work the lost run did is still in the worktree
     assert (rig.workspace / f"{WORKTREE}.session").read_text() == first["session"]
+
+
+# The commit rules a task states are read from their sources when it is written. These readers are the test's own (a pattern over the
+# file's text, not the worker's parse), and `unstated` is what a task leaves out of what a worker must be told.
+
+
+def number_in(text: str, name: str) -> int:
+    return int(re.search(rf"^{name}\s*=\s*(\d+)", text, re.MULTILINE).group(1))
+
+
+def sources(root: Path, *, hook: int, door: int, suite: int, mutation: int, names: int) -> None:
+    """The rules' sources with the numbers given, in the files they are read from."""
+    for file, text in {
+        ".githooks/commit-msg": f"_MAX_BODY_WORDS = {hook}\n",
+        "scripts/pr_open.py": f"MAX_COMMIT_WORDS = {door}\nMAX_SUITE = {suite}\nMAX_MUTATION = {mutation}\n",
+        "kinds.toml": f"[kind.test]\ntest_name_max = {names}\n",
+    }.items():
+        (root / file).parent.mkdir(parents=True, exist_ok=True)
+        (root / file).write_text(text)
+
+
+def stated(task: str, n: int) -> bool:
+    return re.search(rf"(?<![\d.]){n}(?![\d.])", task) is not None
+
+
+def unstated(task: str, *, goal: int, cap: int, suite: int, mutation: int, names: int, budget: int) -> list[str]:
+    """What the task leaves out: the header shape, the Why and Risk lines and what a Risk line is not, each number from its source, the
+    closing keywords."""
+    found = {
+        "the header shape": f"type(#{goal}): title" in task,
+        "a Why line": "`Why:`" in task, "a Risk line": "`Risk:`" in task, "a Risk line is no grade": "never a grade" in task,
+        "the body cap": stated(task, cap), "the suite line's limit": stated(task, suite), "the mutation line's limit": stated(task, mutation),
+        "the test name limit": stated(task, names), "the worker's budget": stated(task, budget),
+        "the closing keywords": "close" in task and f"`Refs #{goal}`" in task,
+    }
+    return [what for what, ok in found.items() if not ok]
+
+
+POINTER = (  # the pointer a task once held: where the rules live, none of them
+    "Your change must pass the commit rules, and the publish door refuses a change that breaks them. They live in `.githooks/commit-msg`\n"
+    "(the message: header shape, body word cap, the Risk line) and `kinds.toml` (test names, size budgets): read both before you stage."
+)
+
+
+@pytest.mark.parametrize("resumed, findings", [(False, []), (False, ["no test"]), (True, ["no test"]), (True, [])], ids=["first", "first-again", "bounce", "continue"])
+def test_a_task_states_the_commit_rules(tmp_path, resumed, findings):
+    """Every task states the rules, each number from its source (here a checkout whose sources hold numbers no rule has, so that none
+    can be restated): the budget is the cap less the lines the door adds, at the characters a word the worker's task names."""
+    sources(tmp_path, hook=111, door=109, suite=77, mutation=133, names=31)
+    task = worker.prompt_for(UNIT, LANE, 2, [CHECKLIST[0]], findings, resumed=resumed, root=tmp_path)
+    lines = 2 + 1 + 20 + 1 + 34  # Unit: <branch>; Suite: at most 77 characters; Mutation: at most 133, at 4 characters a word
+    assert unstated(task, goal=2, cap=109, suite=77, mutation=133, names=31, budget=109 - lines) == []  # (the lower of hook and door)
+    assert not stated(task, 111) and not stated(task, 120) and not stated(task, 40)  # none of the real numbers, nor the ones it once had
+
+
+def test_the_real_rules_are_stated():
+    root = Path(worker.__file__).resolve().parents[2]
+    door_text = (root / "scripts/pr_open.py").read_text()
+    hook, door = number_in((root / ".githooks/commit-msg").read_text(), "_MAX_BODY_WORDS"), number_in(door_text, "MAX_COMMIT_WORDS")
+    suite, mutation = number_in(door_text, "MAX_SUITE"), number_in(door_text, "MAX_MUTATION")
+    names = number_in(next(t for t in (root / "kinds.toml").read_text().split("\n[") if t.startswith("kind.test]")), "test_name_max")
+    task = worker.prompt_for(UNIT, LANE, 2, [CHECKLIST[0]], [], resumed=False, root=root)
+    cap = min(hook, door)
+    assert unstated(task, goal=2, cap=cap, suite=suite, mutation=mutation, names=names, budget=cap - (2 + 1 + -(-suite // 4) + 1 + -(-mutation // 4))) == []
+
+
+def test_a_pointer_states_no_rule():
+    left = unstated(POINTER, goal=2, cap=120, suite=120, mutation=200, names=40, budget=36)
+    assert left == ["the header shape", "a Why line", "a Risk line", "a Risk line is no grade", "the body cap", "the suite line's limit",
+                    "the mutation line's limit", "the test name limit", "the worker's budget", "the closing keywords"]  # (the check bites)
+
+
+@pytest.mark.parametrize("broken, why", [
+    ({".githooks/commit-msg": "_MAX_BODY_WORDS = 'many'\n"}, "_MAX_BODY_WORDS"),
+    ({".githooks/commit-msg": "NOT_THE_NAME = 5\n"}, "_MAX_BODY_WORDS"),
+    ({"scripts/pr_open.py": "def broken(:\n"}, "not Python"),
+    ({"kinds.toml": "[kind.test]\n"}, "test_name_max"),
+    ({"kinds.toml": "not toml ="}, "test_name_max"),
+], ids=["not a number", "absent", "not python", "no limit", "not toml"])
+def test_unreadable_rules_stop_the_task(tmp_path, broken, why):
+    sources(tmp_path, hook=120, door=120, suite=120, mutation=200, names=40)
+    for file, text in broken.items():
+        (tmp_path / file).write_text(text)
+    with pytest.raises(DevloopError, match=why):
+        worker.prompt_for(UNIT, LANE, 2, [CHECKLIST[0]], [], resumed=False, root=tmp_path)
+
+
+def test_missing_rules_stop_the_task(tmp_path):
+    with pytest.raises(DevloopError, match=r"\.githooks/commit-msg"):
+        worker.prompt_for(UNIT, LANE, 2, [CHECKLIST[0]], [], resumed=False, root=tmp_path)
+
+
+async def test_a_unit_without_the_rules_fails(rig):
+    (rig.repo / "kinds.toml").unlink()  # the checkout has lost one of the sources
+    rig.standins.queue("harness-work", {"edits": DEMO_EDITS, "reply": the_report()})
+    await run_work(rig)
+    [report] = rig.reports()
+    assert report["state"] == "failed" and "kinds.toml" in report["reason"] and rig.standins.calls("harness") == []  # never run without them
 
 
 async def test_a_usage_limit_is_reported_as_one(rig):
@@ -278,7 +378,7 @@ async def test_a_usage_limit_leaves_a_wait(rig):
 async def test_a_moved_referee_file_is_outside(rig):
     """A file moved into the lane's scope is also a deletion outside it: the staged paths are read without rename detection (as the
     door reads them), so the source of a rename counts."""
-    (rig.repo / "scripts").mkdir()
+    (rig.repo / "scripts").mkdir(exist_ok=True)
     (rig.repo / "scripts" / "referee.py").write_text("".join(f"RULE_{n} = {n}\n" for n in range(30)))
     git(rig.repo, "add", "scripts/referee.py")
     git(rig.repo, "commit", "-q", "-m", "a referee file")
@@ -368,10 +468,10 @@ def test_a_lane_scope_is_its_document_s_line(tmp_path):
         "src/loom/coreish.py", "README.md.bak", "src/loom/harness/x.py", "docs/other.md"]  # a folder is a folder and a file is that file
 
 
-def test_a_linked_worktree_is_no_checkout(tmp_path, monkeypatch):
+def test_a_linked_worktree_is_no_checkout(tmp_path, monkeypatch, repo_template):
     """The loop works in the checkout it was started in, whose `.git` is a folder; started from a linked worktree (whose `.git` is a file)
     it would make its unit worktrees under that one, so it refuses."""
-    repo = make_repo(tmp_path)
+    repo = copy_repo(repo_template, tmp_path)
     linked = tmp_path / "linked"
     git(repo, "worktree", "add", "-q", "-b", "elsewhere", str(linked))
     monkeypatch.chdir(repo)
@@ -405,15 +505,14 @@ def test_a_report_is_the_whole_final_message():
 
 
 def commit_unit(rig: Rig, unit: str = UNIT, ruling: str = "Ruling: the fixture may be broad") -> str:
-    """A unit's commit in the repository, its message as the publish door writes one: the worker's words, then the trailers."""
-    git(rig.repo, "checkout", "-q", "-b", unit.replace("/", "-"), "main")
-    (rig.repo / "src").mkdir(exist_ok=True)
-    (rig.repo / "src" / "thing.py").write_text("VALUE = 41\n")
-    git(rig.repo, "add", "src/thing.py")
-    git(rig.repo, "commit", "-q", "-m", f"feat(#2): a thing\n\nWhy: the worker's reason.\nRisk: the worker's risk.\n\nUnit: {unit}\nSuite: 3 passed\nMutation: the worker's mutation\n{ruling}")
-    sha = git(rig.repo, "rev-parse", "HEAD").strip()
-    git(rig.repo, "checkout", "-q", "main")
-    return sha
+    """A unit's commit in the repository, on a branch of its own cut from main (nothing checked out), its message as the publish door writes
+    one: the worker's words, then the trailers. One `fast-import` in place of a checkout, an add, a commit and a checkout back."""
+    branch = unit.replace("/", "-")
+    message = f"feat(#2): a thing\n\nWhy: the worker's reason.\nRisk: the worker's risk.\n\nUnit: {unit}\nSuite: 3 passed\nMutation: the worker's mutation\n{ruling}\n"
+    stream = (f"commit refs/heads/{branch}\ncommitter T <t@example.com> {int(time.time())} +0000\ndata {len(message.encode())}\n{message}"
+              "from refs/heads/main\nM 100644 inline src/thing.py\ndata 11\nVALUE = 41\n\n")
+    subprocess.run(["git", "-C", str(rig.repo), "fast-import", "--quiet"], input=stream.encode(), check=True)
+    return git(rig.repo, "rev-parse", f"refs/heads/{branch}").strip()
 
 
 async def verdict(rig: Rig, unit: str, state: str, **more):

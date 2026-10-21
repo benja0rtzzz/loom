@@ -1,9 +1,10 @@
-"""The plugin's hook (`clients/claude-code/hooks/loom_hook.py`), run the way Claude Code runs it: the command
-`hooks.json` declares for the event, through a shell, the event JSON on stdin, under the `python3` Claude Code
-would find (not this venv's). Fed events that carry secrets, prompts and paths, it must store a record of five
-fields in a real `python -m loom.api` (`tests/claude_code_support.py`); whatever Loom does (down, refusing,
-stalling, behind a proxy variable), it must print nothing and exit 0 inside its bound; without LOOM_URL and
-LOOM_ADAPTER it must not even connect; and no two events of a session may collapse into one record.
+"""The plugin's hook (`clients/claude-code/hooks/loom_hook.py`). Fed events that carry secrets, prompts and paths, it must store
+a record of five fields in a real `python -m loom.api` (`tests/claude_code_support.py`); whatever Loom does (down, refusing,
+stalling, behind a proxy variable), it must print nothing and exit 0 inside its bound; without LOOM_URL and LOOM_ADAPTER it must
+not even connect; and no two events of a session may collapse into one record. What it records and sends is asked of its `main()`
+called in this process (`run_hook_here`); what only a process shows (the same record from the command `hooks.json` declares, run
+the way Claude Code runs it: through a shell, the event JSON on stdin, under the `python3` Claude Code would find, not this venv's;
+four at once; a stall; a huge input) is launched.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ import pytest
 
 from .children_support import free_port
 from .claude_code_support import (  # noqa: F401  (the fixtures)
-    ADAPTER, bare, dead_proxy_env, event, loom, needs_system_python, run_hook, sink,
+    ADAPTER, bare, dead_proxy_env, event, loom, needs_system_python, run_hook, run_hook_here, sink,
 )
 
 pytestmark = needs_system_python
@@ -73,7 +74,7 @@ def test_a_record_holds_only_the_event(loom, case):
     build, kind, about, tool = CASES[case]
     session = f"leak-{case}"
 
-    done = run_hook(build(session), LOOM_URL=loom.base, LOOM_ADAPTER=ADAPTER, ANTHROPIC_API_KEY=ENV_KEY)
+    done = run_hook_here(build(session), LOOM_URL=loom.base, LOOM_ADAPTER=ADAPTER, ANTHROPIC_API_KEY=ENV_KEY)
 
     assert (done.returncode, done.stdout, done.stderr) == (0, "", "")  # a SessionStart hook's stdout reaches the model
     [row] = at(loom, session)
@@ -87,17 +88,28 @@ def test_a_record_holds_only_the_event(loom, case):
     assert [leak for leak in LEAKS if leak in repr(row)] == []
 
 
+def test_the_declared_command_records(loom):
+    build, kind, about, tool = CASES["bash"]
+
+    done = run_hook(build("launched"), LOOM_URL=loom.base, LOOM_ADAPTER=ADAPTER, ANTHROPIC_API_KEY=ENV_KEY)
+
+    assert (done.returncode, done.stdout, done.stderr) == (0, "", "")
+    [row] = at(loom, "launched")
+    assert row["fields"]["id"] == f"launched:{kind}:{about}" and row["fields"]["tool"] == tool
+    assert [leak for leak in LEAKS if leak in repr(row)] == []
+
+
 def test_a_resend_changes_nothing(loom):
     item = event("PostToolUse", "resend", tool_name="Bash", tool_use_id="toolu_r1", tool_input={"command": "ls"})
     env = {"LOOM_URL": loom.base, "LOOM_ADAPTER": ADAPTER}
-    run_hook(item, **env)
+    run_hook_here(item, **env)
     [first] = at(loom, "resend")
 
     time.sleep(1.1)  # the resend carries a later timestamp; the row Loom holds stays the first
-    assert run_hook(item, **env).returncode == 0
+    assert run_hook_here(item, **env).returncode == 0
 
     assert at(loom, "resend") == [first]
-    run_hook({**item, "tool_use_id": "toolu_r2"}, **env)  # another tool use is another record
+    run_hook_here({**item, "tool_use_id": "toolu_r2"}, **env)  # another tool use is another record
     assert len(at(loom, "resend")) == 2
 
 
@@ -106,7 +118,7 @@ def test_distinct_events_never_collapse(loom, case):
     session, env = f"repeat-{case}", {"LOOM_URL": loom.base, "LOOM_ADAPTER": ADAPTER}
     item = REPEATS[case](session)
 
-    assert [run_hook(item, **env).returncode for _ in range(2)] == [0, 0]  # the same payload twice is two events
+    assert [run_hook_here(item, **env).returncode for _ in range(2)] == [0, 0]  # the same payload twice is two events
 
     rows = at(loom, session)
     assert len({row["fields"]["id"] for row in rows}) == len(rows) == 2
@@ -129,14 +141,14 @@ def test_two_hooks_at_once_both_land(loom):
 def test_a_422_from_loom_is_ignored(loom):
     item = event("PostToolUse", "refused", tool_name="Bash", tool_use_id="toolu_x1")
 
-    done = run_hook(item, LOOM_URL=loom.base, LOOM_ADAPTER="no-such-adapter")  # Loom: 422, no adapter by that name
+    done = run_hook_here(item, LOOM_URL=loom.base, LOOM_ADAPTER="no-such-adapter")  # Loom: 422, no adapter by that name
 
     assert (done.returncode, done.stdout, done.stderr) == (0, "", "")
     assert at(loom, "refused") == []
 
 
 def test_a_503_from_loom_is_ignored(bare):
-    done = run_hook(event("Stop", "unready", prompt_id="p"), LOOM_URL=bare.base, LOOM_ADAPTER=ADAPTER)
+    done = run_hook_here(event("Stop", "unready", prompt_id="p"), LOOM_URL=bare.base, LOOM_ADAPTER=ADAPTER)
 
     assert (done.returncode, done.stdout, done.stderr) == (0, "", "")
 
@@ -144,7 +156,7 @@ def test_a_503_from_loom_is_ignored(bare):
 def test_loom_down_costs_the_session_nothing():
     started = time.monotonic()
 
-    done = run_hook(event("SessionEnd", "down", reason="other"), LOOM_URL=f"http://127.0.0.1:{free_port()}", LOOM_ADAPTER=ADAPTER)
+    done = run_hook_here(event("SessionEnd", "down", reason="other"), LOOM_URL=f"http://127.0.0.1:{free_port()}", LOOM_ADAPTER=ADAPTER)
 
     assert (done.returncode, done.stdout, done.stderr) == (0, "", "") and time.monotonic() - started < 3
 
@@ -163,7 +175,7 @@ def test_a_stalled_loom_is_cut_off(name):
 def test_a_proxy_is_not_asked(loom):
     item = event("PostToolUse", "proxied", tool_name="Bash", tool_use_id="toolu_y1")
 
-    done = run_hook(item, LOOM_URL=loom.base, LOOM_ADAPTER=ADAPTER, **dead_proxy_env())  # Loom's address is explicit
+    done = run_hook_here(item, LOOM_URL=loom.base, LOOM_ADAPTER=ADAPTER, **dead_proxy_env())  # Loom's address is explicit
 
     assert (done.returncode, done.stdout, done.stderr) == (0, "", "")
     assert len(at(loom, "proxied")) == 1
@@ -178,7 +190,7 @@ def test_without_loom_it_does_nothing(url, adapter, connects):
     with sink() as quiet:
         env = {**({"LOOM_URL": quiet.url} if url else {}), **({"LOOM_ADAPTER": ADAPTER} if adapter else {})}
 
-        done = run_hook(event("PostToolUse", "alone", tool_name="Bash", tool_use_id="toolu_a1"), **env)
+        done = run_hook_here(event("PostToolUse", "alone", tool_name="Bash", tool_use_id="toolu_a1"), **env)
         time.sleep(0.3)  # a connection made would be counted by now
 
     assert (done.returncode, done.stdout, done.stderr) == (0, "", "") and quiet.connections == connects
@@ -209,7 +221,7 @@ def test_a_huge_input_is_never_sent():
 )
 def test_what_it_cannot_name_is_not_sent(item):
     with sink() as loom_like:
-        done = run_hook(item, command_of="Stop", LOOM_URL=loom_like.url, LOOM_ADAPTER=ADAPTER)
+        done = run_hook_here(item, LOOM_URL=loom_like.url, LOOM_ADAPTER=ADAPTER)
         time.sleep(0.3)
 
     assert (done.returncode, done.stdout, done.stderr) == (0, "", "") and loom_like.connections == 0

@@ -39,6 +39,10 @@ GEN_AI_USAGE_INPUT_TOKENS = "gen_ai.usage.input_tokens"
 GEN_AI_USAGE_OUTPUT_TOKENS = "gen_ai.usage.output_tokens"
 GEN_AI_PROVIDER_NAME = "gen_ai.provider.name"  # every provider, not just 'host'
 GEN_AI_CLIENT_OPERATION_DURATION = "gen_ai.client.operation.duration"  # seconds, per attempt
+GEN_AI_CONVERSATION_ID = "gen_ai.conversation.id"  # the agent session a call used (`inference.session: keep`; ADR 0013 §3)
+
+# The `validation_result` key of a call whose session was gone: the session it named is dead.
+SESSION_LOST = "session_lost"
 
 
 class CheckpointStage(str, Enum):
@@ -125,6 +129,13 @@ class AuditEntry(BaseModel):
             "Wall-clock seconds of one model-call attempt, monotonic-clock "
             "measured around the call; null for every "
             "non-`inferred` row and for an `inferred` row written before the column existed."
+        ),
+    )
+    gen_ai_conversation_id: str | None = Field(
+        default=None,
+        description=(
+            "The coding-agent session an `inferred` row's call used (resumed, or begun there) "
+            "under `inference.session: keep`; null for every other row."
         ),
     )
 
@@ -244,7 +255,8 @@ _COLUMNS_DDL = f"""
     "{GEN_AI_USAGE_INPUT_TOKENS}" INTEGER,
     "{GEN_AI_USAGE_OUTPUT_TOKENS}" INTEGER,
     "{GEN_AI_PROVIDER_NAME}" TEXT,
-    "{GEN_AI_CLIENT_OPERATION_DURATION}" REAL
+    "{GEN_AI_CLIENT_OPERATION_DURATION}" REAL,
+    "{GEN_AI_CONVERSATION_ID}" TEXT
 """
 
 _INDEX_DDL = "CREATE INDEX IF NOT EXISTS idx_audit_ledger_proposal ON audit_ledger(proposal_id, id)"
@@ -292,8 +304,8 @@ INSERT INTO audit_ledger (
     validation_result, outcome, erasure_key_id, token_usage,
     "{GEN_AI_REQUEST_MODEL}", "{GEN_AI_RESPONSE_MODEL}",
     "{GEN_AI_USAGE_INPUT_TOKENS}", "{GEN_AI_USAGE_OUTPUT_TOKENS}",
-    "{GEN_AI_PROVIDER_NAME}", "{GEN_AI_CLIENT_OPERATION_DURATION}"
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    "{GEN_AI_PROVIDER_NAME}", "{GEN_AI_CLIENT_OPERATION_DURATION}", "{GEN_AI_CONVERSATION_ID}"
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 
@@ -317,6 +329,7 @@ def entry_params(entry: AuditEntry) -> tuple[Any, ...]:
         entry.gen_ai_usage_output_tokens,
         entry.gen_ai_provider_name,
         entry.gen_ai_client_operation_duration,
+        entry.gen_ai_conversation_id,
     )
 
 
@@ -342,6 +355,7 @@ def row_to_entry(row: sqlite3.Row) -> AuditEntry:
         gen_ai_usage_output_tokens=row[GEN_AI_USAGE_OUTPUT_TOKENS],
         gen_ai_provider_name=row[GEN_AI_PROVIDER_NAME],
         gen_ai_client_operation_duration=row[GEN_AI_CLIENT_OPERATION_DURATION],
+        gen_ai_conversation_id=row[GEN_AI_CONVERSATION_ID],
     )
 
 

@@ -54,7 +54,7 @@ from loom.tools.claude_cli import ClaudeResult
 from loom.util.time import now_utc
 from loom_devloop import proc, records, sandbox
 
-from .children_support import Host, left_running, serving
+from .children_support import Host, left_running, open_store, serving
 from .support import copy_tree
 from .doors import BUDGET_FILE, CHECKLIST, GOOD_VIEW, MAIN_PYPROJECT, Lane, Memory, clean_env, issue_body, pr_land, pr_open, run_door
 from .test_core_loop import _ScriptedTransport as Scripted
@@ -69,6 +69,7 @@ GOAL_TITLE = "The dev loop on Claude Code"
 GOAL_BRANCH = "goal/2-the-dev-loop-on-claude-code"
 
 QUIET = {"proposals": [], "output": {"recommendation": "nothing", "rationale": "nothing to do"}}
+RULE_SOURCES = [".githooks/commit-msg", "scripts/pr_open.py", "kinds.toml"]  # where the commit rules a worker is told are read from
 
 
 def proposal(method: str, **params: Any) -> dict[str, Any]:
@@ -166,7 +167,10 @@ class Claude:
         system = args[args.index("--system-prompt") + 1]
         role = "reviewer" if "dev-loop reviewer" in system else "worker" if "dev-loop worker" in system else "parent"
         item = self._pop("model-" + role) or QUIET
-        self._record("model", {"role": role, "model": args[args.index("--model") + 1], "system": system, "prompt": stdin})
+        resumed = "--resume" in args
+        named = "--resume" if resumed else "--session-id"  # (a model that keeps a session begins one or resumes one)
+        self._record("model", {"role": role, "model": args[args.index("--model") + 1], "system": system, "prompt": stdin,
+                               "session": args[args.index(named) + 1] if named in args else None, "resumed": resumed})
         body = {"type": "result", "is_error": False, "result": json.dumps(item), "usage": {"input_tokens": 3, "output_tokens": 2}}
         return ClaudeResult(json.dumps(body), "", 0)
 
@@ -203,29 +207,30 @@ class Claude:
         return ClaudeResult(json.dumps(body), "", 1 if mode == "limit" else 0)
 
 
-# The sandbox the processes of a world run a worker's tests under: it applies nothing, logs the profile and the environment it was handed
-# (`sandbox.jsonl` in the stand-ins' folder), and runs the command.
-STANDIN_SANDBOX = r'''#!/usr/bin/env python3
-import json, os, sys
-
-args = sys.argv[1:]
-assert args[0] == "-p", args
-with open(os.path.join(os.environ["STANDIN_DIR"], "sandbox.jsonl"), "a") as handle:
-    handle.write(json.dumps({"profile": args[1], "argv": args[2:], "cwd": os.getcwd(), "env": dict(os.environ)}) + "\n")
-os.execvp(args[2], args[2:])
-'''
+# The sandbox the processes of a world run a worker's tests under: it applies nothing, logs what it was handed (`sandbox.log` in the stand-ins'
+# folder) and runs the command. A shell script: the runs of a world's suite are many, and a program that starts Python costs ten times a shell.
+STANDIN_SANDBOX = """#!/bin/sh
+[ "$1" = "-p" ] || { echo "sandbox-standin: wanted -p <profile> <command>, got: $*" >&2; exit 64; }
+printf '%s\\n' "$*" >> "$STANDIN_DIR/sandbox.log"
+shift 2
+exec "$@"
+"""
 
 
 # Where a test has no use for pytest itself (the covering tests are the handlers' own cases), the suite's runner writes the JUnit file a green run of
 # the files it was given would have: one passing test each. A test turns it on by creating `fake-pytest` in the stand-ins' folder.
-SYNTH_PYTEST = """#!/usr/bin/env python3
-import sys
-
-files = [a for a in sys.argv[1:] if a.endswith(".py")]
-xml = next(a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--junitxml="))
-cases = "".join(f'<testcase classname="{name[:-3].replace("/", ".")}" name="test_it" time="0.001"/>' for name in files)
-open(xml, "w").write(f'<?xml version="1.0"?><testsuites><testsuite name="pytest" errors="0" failures="0" skipped="0" tests="{len(files)}" time="0.01">{cases}</testsuite></testsuites>')
-print(f"{len(files)} passed")
+SYNTH_PYTEST = """#!/bin/sh
+count=0
+cases=""
+for arg in "$@"; do
+  case "$arg" in
+    --junitxml=*) xml="${arg#--junitxml=}" ;;
+    *.py) count=$((count + 1)); class=$(printf '%s' "${arg%.py}" | tr / .)
+          cases="$cases<testcase classname=\\"$class\\" name=\\"test_it\\" time=\\"0.001\\"/>" ;;
+  esac
+done
+printf '<?xml version="1.0"?><testsuites><testsuite name="pytest" errors="0" failures="0" skipped="0" tests="%s" time="0.01">%s</testsuite></testsuites>' "$count" "$cases" > "$xml"
+echo "$count passed"
 """
 
 
@@ -245,17 +250,18 @@ def real_uv() -> str:
 def install_standins(bin_dir: Path, github_url: str) -> None:
     """In a folder to put on PATH ahead of everything: the three taps (the real ones, by the names the bundle gives, the GitHub one
     pointed at `github_url`), the sandbox stand-in and `uv`, which runs the worker's pytest itself (or `synth_pytest`) and hands
-    everything else to the real one."""
+    everything else to the real one. The pytest it runs loads none of the suite's plugins, which the demo's tests need none of and
+    which are half the cost of starting it."""
     python = sys.executable
     executable(bin_dir / "sandbox-standin", STANDIN_SANDBOX)
     taps = ROOT / "connectors" / "adapters"
     executable(bin_dir / "loom-tap-github", f'#!/bin/sh\nexec "{python}" "{taps}/github/src/loom_tap_github/tap.py" "$@" --api-url "{github_url}"\n')
     executable(bin_dir / "loom-tap-git", f'#!/bin/sh\nexec "{python}" "{taps}/git/src/loom_tap_git/tap.py" "$@"\n')
     executable(bin_dir / "loom-tap-suite-results", f'#!/bin/sh\nexec "{python}" "{taps}/suite-results/src/loom_tap_suite_results/tap.py" "$@"\n')
-    executable(bin_dir / "synth_pytest.py", SYNTH_PYTEST)
+    executable(bin_dir / "synth_pytest", SYNTH_PYTEST)
     executable(bin_dir / "uv", f'#!/bin/sh\nif [ "$1" = run ] && [ "$2" = --offline ] && [ "$3" = pytest ]; then shift 3\n'
-                               f'  if [ -e "$STANDIN_DIR/fake-pytest" ]; then exec "{python}" "{bin_dir}/synth_pytest.py" "$@"; fi\n'
-                               f'  exec "{python}" -m pytest "$@"\nfi\nexec "{real_uv()}" "$@"\n')
+                               f'  if [ -e "$STANDIN_DIR/fake-pytest" ]; then exec "{bin_dir}/synth_pytest" "$@"; fi\n'
+                               f'  PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 exec "{python}" -m pytest "$@"\nfi\nexec "{real_uv()}" "$@"\n')
 
 
 # --- GitHub's REST API, in its shapes ------------------------------------------------------------------------------------------
@@ -355,10 +361,13 @@ class World:
         (work / "docs" / "modules" / "harness.md").write_text(LANE_DOC)
         (work / "scripts").symlink_to(ROOT / "scripts")  # tracked links, so the main checkout holds nothing stray (the land door looks)
         (work / "clients").symlink_to(ROOT / "clients")
+        for name in (".githooks/commit-msg", "kinds.toml"):  # what a worker's task states the commit rules from, with the door (linked above):
+            (work / name).parent.mkdir(exist_ok=True)  # copies, not links (git keeps a link's target as the file's text), and the hook not
+            (work / name).write_text((ROOT / name).read_text())  # executable, so git never runs it: the doors commit as they did
         (work / ".claude" / "agents").parent.mkdir()
         (work / ".claude" / "agents").symlink_to(ROOT / ".claude" / "agents")
         (work / ".git" / "info" / "exclude").write_text(".claude/worktrees\n")
-        paths = ["docs", "scripts", "clients", ".claude/agents"]
+        paths = ["docs", "scripts", "clients", ".claude/agents", ".githooks", "kinds.toml"]
         if self.landing:  # what a landing reads from main
             (work / "tests").mkdir()
             (work / "tests" / "budget.py").write_text(BUDGET_FILE.read_text())
@@ -550,6 +559,9 @@ class Runner(Runner_):
         raise NotImplementedError("this runner has no Agent API")
 
 
+_GATES: dict[tuple[int, str | None], tuple[Any, NormalizeGate]] = {}  # (an adapter's config, its stream) -> the config, kept alive, and its gate
+
+
 class Loop:
     """The parent bundle over a real store, registry and executor, its children behind a runner double. `put` stores a record as the
     adapter's recipe would have (a tap's stream, or a push), `cycle` turns one with a scripted model reply, `decision` is the gate's
@@ -559,9 +571,9 @@ class Loop:
         tmp_path.mkdir(parents=True, exist_ok=True)
         self.folder = tmp_path
         self.bundle = Bundle.model_validate(data) if data is not None else _parent_bundle()
-        self.storage = SqliteStorageBackend(self.bundle, base_dir=tmp_path)
+        self.storage = open_store(self.bundle, tmp_path)
         self.runner = Runner()
-        self._gates: dict[tuple[str, str | None], NormalizeGate] = {}
+        self._measured: dict[str, Any] | None = None  # the measures as of now, until the next write
         self._wire()
         self.transport = Scripted([])
 
@@ -578,14 +590,16 @@ class Loop:
         data.pop("revision")
         data["behavior"]["principles"] = [*data["behavior"]["principles"], note]
         self.bundle = Bundle.model_validate(data)
+        self._measured = None
         self._wire()
 
     def put(self, adapter: str, record: dict[str, Any], stream: str | None = None) -> None:
         config = next(a for a in self.bundle.adapters if a.name == adapter)
-        if (adapter, stream) not in self._gates:  # (a gate compiles its expressions: once for each recipe, not for each record)
-            self._gates[adapter, stream] = (NormalizeGate(config, normalize=config.streams[stream].normalize, source=f"{adapter}.{stream}")
-                                            if stream else NormalizeGate(config))
-        gate = self._gates[adapter, stream]
+        if (id(config), stream) not in _GATES:  # (a gate compiles its expressions: once for each recipe of a bundle, not for each record or test)
+            _GATES[id(config), stream] = (config, NormalizeGate(config, normalize=config.streams[stream].normalize, source=f"{adapter}.{stream}")
+                                          if stream else NormalizeGate(config))
+        gate = _GATES[id(config), stream][1]
+        self._measured = None
         self.storage.write_envelope(gate.normalize(record), OnConflict.ignore if stream is None else OnConflict.update)
 
     def issue(self, ticked: int, lines: int = 3) -> None:
@@ -609,13 +623,19 @@ class Loop:
         return record
 
     def measures(self, now: datetime | None = None) -> dict[str, Any]:
-        return self.storage.compute_measures(self.bundle.measures, now=now or now_utc())
+        if now is None and self._measured is not None:  # (asked again with nothing written since: the gate for each capability reads one answer)
+            return self._measured
+        found = self.storage.compute_measures(self.bundle.measures, now=now or now_utc())
+        if now is None:
+            self._measured = found
+        return found
 
     def decision(self, method: str) -> ApprovalMode:
         capability = self.registry.capability(method)
         return evaluate_gate(capability, Principal(id="t", kind=PrincipalKind.service), self.measures()).mode
 
     async def cycle(self, *replies: dict[str, Any], at: datetime, adapters=(), secrets=None):
+        self._measured = None
         self.transport = Scripted([json.dumps(r) for r in replies])
         return await run_cycle(self.bundle, self.storage, self.registry, self.executor, actor=Principal(id="t", kind=PrincipalKind.service),
                                transport=self.transport, adapters=list(adapters), secrets=secrets, now=at, supervisor=self.supervisor)
@@ -624,13 +644,18 @@ class Loop:
         self.storage.close()
 
 
-def issue_record(body: str, number: int = 2) -> dict[str, Any]:
-    """The issue record the GitHub tap emits for a body (its own function, in the shape GitHub gives the issue)."""
+@functools.cache
+def _github_tap():
     taps = ROOT / "connectors" / "adapters" / "github" / "src"
     spec = importlib.util.spec_from_file_location("tap_github_under_test", taps / "loom_tap_github" / "tap.py")
     tap = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(tap)
-    return tap._issue(issue_item(number, GOAL_TITLE, body))
+    return tap
+
+
+def issue_record(body: str, number: int = 2) -> dict[str, Any]:
+    """The issue record the GitHub tap emits for a body (its own function, in the shape GitHub gives the issue)."""
+    return _github_tap()._issue(issue_item(number, GOAL_TITLE, body))
 
 
 # --- rigs for the handlers, each in this process ---------------------------------------------------------------------------------------------
@@ -701,6 +726,9 @@ def make_repo(root: Path) -> Path:
     (work / "docs" / "modules" / "harness.md").write_text(LANE_DOC)
     (work / ".claude" / "agents").mkdir(parents=True)
     (work / ".claude" / "agents" / "loom-judge.md").write_text((ROOT / ".claude" / "agents" / "loom-judge.md").read_text())
+    for name in RULE_SOURCES:  # what a worker's task states the commit rules from
+        (work / name).parent.mkdir(parents=True, exist_ok=True)
+        (work / name).write_text((ROOT / name).read_text())
     (work / ".git" / "info" / "exclude").write_text(".claude/worktrees\n")
     git(work, "add", "-A")
     git(work, "commit", "-q", "-m", "init")

@@ -16,6 +16,7 @@ from .backend import (
     CycleLockUnavailable,
     CyclePage,
     CycleRunning,
+    KeptSession,
     ObservationCursor,
     ObservationPage,
     ObservationQueryError,
@@ -57,6 +58,7 @@ from .workspace import children_dir, workspace_dir
 __all__ = [
     "AuditEntry",
     "AuditWindowUsage",
+    "KeptSession",
     "CheckpointStage",
     "ChildExit",
     "CycleCursor",

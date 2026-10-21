@@ -11,7 +11,9 @@ those outside the lane's scope, the final message and the usage. A session that 
 
 from __future__ import annotations
 
+import ast
 import re
+import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -28,6 +30,19 @@ MODEL = "sonnet"
 _LIMIT = re.compile(r"usage limit|limit reached|rate limit", re.IGNORECASE)
 _RESETS = re.compile(r"limit reached\s*\|\s*([0-9]{9,11})\b")  # Claude Code's own wording: "...usage limit reached|<epoch seconds>"
 
+#: The sources of the rules a unit's commit must pass: the hook that checks the message, the door that composes the commit and
+#: the manifest that holds the tests' limits. Each number below is read from its source when a task is written, never restated.
+HOOK, DOOR, KINDS = Path(".githooks") / "commit-msg", Path("scripts") / "pr_open.py", Path("kinds.toml")
+#: What a character of a line the door adds is worth in words: a floor, since prose runs about six characters to a word with its space.
+CHARS_PER_WORD = 4
+
+RULES = """Your change must pass the commit rules, and the publish door refuses a change that breaks them (`{hook}`, `{door}` and `{kinds}` hold them):
+- The commit message is a header `type(#{goal}): title` (a lowercase type, this goal's number in parentheses, a colon and a space, the title), a blank line, then the body.
+- The body has a `Why:` line and a `Risk:` line. A Risk line says what a wrong change breaks and what covers it, never a grade (`low`, `medium`, `high`).
+- The hook counts the body in words, at most {cap}, and the door adds three lines under it that count too: `Unit: <branch>`, `Suite: <Loom's result, at most {suite} characters>`
+  and `Mutation: <your mutation field, cut at {mutation} characters>`. At {chars} characters a word those take up to {lines} words, so write the body, the Why and Risk lines, in at most {budget} words.
+- A test function's name is at most {names} characters.
+- A closing keyword before an issue (close, fix, resolve and their forms) is refused: write `Refs #{goal}`."""
 FIRST = """You are a module worker in the Loom repository. Your worktree is the current directory, on branch {unit}: goal #{goal}, lane {lane}.
 
 Finish these checklist lines of goal #{goal}:
@@ -37,16 +52,59 @@ Read docs/protocols/module-routine.md (it binds) and docs/modules/{lane}.md firs
 plus tests. Tests land with the code and are the gate: bring the test that fails without your change and the mutation that kills it,
 and run the test files that cover it (uv run --offline pytest -q <files>), never the whole suite. Never commit or push, and touch no
 network: Loom reads your staged change from git and publishes it.
+{rules}
 {findings}
 End with ONE JSON object as your whole final message, nothing around it:
-{{"message": "<the commit message: a header `type(#{goal}): title`, a blank line, then `Why:` and `Risk:` lines, at most 40 words>",
+{{"message": "<the commit message>",
 "covers": ["<a checklist line above, verbatim>"], "mutation": "<the one change that made your main test fail, and that test>"}}"""
 FINDINGS = "\nThese findings already came back on this unit; fix each in this worktree:\n{findings}\n"
 BOUNCE = """Your unit came back. Fix each finding below in this worktree, keep the tests and the mutation honest, and end with the same
-JSON object as your whole final message (the message may stay as it was):
+JSON object as your whole final message (the message may stay as it was).
+{rules}
 {findings}"""
 CONTINUE = """Your last session on this unit ended before you reported. Continue the task where you stopped, and end with the same JSON
-object as your whole final message."""
+object as your whole final message.
+{rules}"""
+
+
+def source_text(root: Path, file: Path) -> str:
+    try:
+        return (root / file).read_text()
+    except OSError as exc:
+        raise DevloopError(f"the commit rules are read from {file} in the checkout, and {exc.strerror or exc}: {root / file}") from exc
+
+
+def constant(root: Path, file: Path, name: str) -> int:
+    """The whole number `name` is assigned in `file`'s top level: read, never imported (the doors are scripts, the hook has no suffix)."""
+    try:
+        tree = ast.parse(source_text(root, file))
+    except SyntaxError as exc:
+        raise DevloopError(f"{file} in the checkout is not Python to read {name} from: {exc}") from exc
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == name for target in node.targets):
+            try:
+                value = ast.literal_eval(node.value)
+            except ValueError:
+                break
+            if isinstance(value, int) and not isinstance(value, bool):
+                return value
+            break
+    raise DevloopError(f"{file} in the checkout does not give {name} a whole number, which the commit rules for a worker are read from")
+
+
+def commit_rules(root: Path, goal: int) -> str:
+    """The commit rules a unit's change must pass, stated for the worker from their sources in the checkout. The body's budget is the
+    hook's cap (or the door's, if lower) less the words of the lines the door adds: a `Unit:` line, a `Suite:` line and a `Mutation:`
+    line, the two capped in characters and counted at `CHARS_PER_WORD`."""
+    cap = min(constant(root, HOOK, "_MAX_BODY_WORDS"), constant(root, DOOR, "MAX_COMMIT_WORDS"))
+    suite, mutation = constant(root, DOOR, "MAX_SUITE"), constant(root, DOOR, "MAX_MUTATION")
+    try:
+        names = tomllib.loads(source_text(root, KINDS))["kind"]["test"]["test_name_max"]
+    except (tomllib.TOMLDecodeError, KeyError, TypeError) as exc:
+        raise DevloopError(f"{KINDS} in the checkout does not give the test name limit (kind.test.test_name_max): {exc!r}") from exc
+    lines = 2 + 1 + -(-suite // CHARS_PER_WORD) + 1 + -(-mutation // CHARS_PER_WORD)  # (Unit: <branch>) (Suite: ...) (Mutation: ...)
+    return RULES.format(hook=HOOK, door=DOOR, kinds=KINDS, goal=goal, cap=cap, suite=suite, mutation=mutation, chars=CHARS_PER_WORD,
+                        lines=lines, budget=cap - lines, names=names)
 
 
 def lane_scope(worktree: Path, lane: str) -> list[str]:
@@ -125,11 +183,14 @@ async def restack(root: Path, path: Path, unit: str, goal: int, keep: Path, pare
         raise DevloopError(f"the change of {unit} does not apply on the goal branch's tip and no conflict was left to settle; it is kept in {keep}: {applied.err.strip()[-300:]}")
 
 
-def prompt_for(unit: str, lane: str, goal: int, lines: list[str], findings: list[str], *, resumed: bool) -> str:
+def prompt_for(unit: str, lane: str, goal: int, lines: list[str], findings: list[str], *, resumed: bool, root: Path) -> str:
+    """The task: the unit's lines and its work for a first call, the findings for a bounce, and for a resumed call told nothing new
+    where to go on; every one states the commit rules (`commit_rules`, read from the checkout `root`)."""
     bullets = "\n".join(f"- {f}" for f in findings)
+    rules = commit_rules(root, goal)
     if resumed:
-        return BOUNCE.format(findings=bullets) if findings else CONTINUE
-    return FIRST.format(unit=unit, goal=goal, lane=lane, lines="\n".join(f"- {line}" for line in lines),
+        return BOUNCE.format(rules=rules, findings=bullets) if findings else CONTINUE.format(rules=rules)
+    return FIRST.format(unit=unit, goal=goal, lane=lane, lines="\n".join(f"- {line}" for line in lines), rules=rules,
                         findings=FINDINGS.format(findings=bullets) if findings else "")
 
 
@@ -184,7 +245,7 @@ async def _work(
             await restack(root, path, unit, goal, workspace / f"{name}.restack.patch", parent)
         harness = ClaudeCodeHarness(model=MODEL, plugin_dir=root / proc.PLUGIN, events=(parent.api, parent.adapter))
         await harness.probe()
-        result = await harness.run(HarnessRun(task=prompt_for(unit, lane, goal, lines, findings, resumed=session is not None), workspace=path, session=session))
+        result = await harness.run(HarnessRun(task=prompt_for(unit, lane, goal, lines, findings, resumed=session is not None, root=root), workspace=path, session=session))
         session_now = result.session
         memory.write_text(session_now)
         paths = [p for p in (await proc.git("diff", "--cached", "--name-only", "--no-renames", "-z", cwd=path)).split("\0") if p]

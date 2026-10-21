@@ -424,6 +424,13 @@ class StructuredOutputMode(str, Enum):
     prompt_fallback = "prompt_fallback"  # universal: prompt -> parse -> validate -> retry
 
 
+class SessionMode(str, Enum):
+    """Whether a coding-agent model keeps one conversation across a bundle's cycles."""
+
+    fresh = "fresh"  # every cycle is a stateless call
+    keep = "keep"  # a cycle after the first resumes the agent's own last session
+
+
 # Providers that keep inference on this machine — the only ones `location: local`
 # admits. An allowlist, not a remote denylist: an unknown provider must not pass as
 # local (a denylist let `claude-cli`/`codex-cli` egress silently). A
@@ -443,6 +450,11 @@ _SERVERLESS_PROVIDERS = frozenset({"codex-cli", "claude-cli", "mlx"})
 # `inference/claude.py`) -- distinct from `_SERVERLESS_PROVIDERS` (`mlx` is
 # serverless but in-process, no subprocess). Gates the process-start probe below.
 _PROCESS_PROVIDERS = frozenset({"codex-cli", "claude-cli"})
+
+# Providers whose CLI keeps a session a later call can resume -- the only ones
+# `inference.session: keep` admits. `tests/test_session.py` pins this set to the two
+# transports that declare `keeps_sessions`.
+_SESSION_PROVIDERS = frozenset({"codex-cli", "claude-cli"})
 
 # `inference.provider` value declaring that the host embedding Loom supplies the
 # model and transport itself (ADR 0012 §4 "declare what the host supplies"); not a
@@ -487,6 +499,13 @@ class InferenceConfig(BaseModel):
         default=StructuredOutputMode.prompt_fallback,
         description="Generation method; mapped per provider. Only `prompt_fallback` "
         "has a runtime reader; the others are refused at load.",
+    )
+    session: SessionMode = Field(
+        default=SessionMode.fresh,
+        description="'fresh' makes every cycle a stateless call. 'keep' resumes the "
+        "agent's own last session each cycle and sends it only what arrived since; "
+        "only the coding-agent providers ('claude-cli', 'codex-cli') keep one, any "
+        "other is refused at load, and so is one whose `audit.payloads` keeps no model text.",
     )
 
     @model_validator(mode="after")
@@ -536,6 +555,16 @@ class InferenceConfig(BaseModel):
             raise ValueError(
                 "inference.model is required unless provider is 'host' (the host "
                 "supplies the model there)"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _session_needs_a_coding_agent(self) -> InferenceConfig:
+        if self.session is SessionMode.keep and self.provider not in _SESSION_PROVIDERS:
+            raise ValueError(
+                f"inference.session 'keep' needs a coding-agent provider "
+                f"({', '.join(sorted(_SESSION_PROVIDERS))}), but provider {self.provider!r} keeps no "
+                "session -- remove session, or choose one of those providers"
             )
         return self
 
@@ -800,10 +829,9 @@ class ErasureScope(str, Enum):
 def _keeps_model_output(payloads: AuditPayloads, keep: list[AuditColumn] | None) -> bool:
     """Whether this `payloads`/`keep` pair keeps `model_output` content at all --
     `full` always does, `custom` only when `keep` names it, `lean` never. Shared by
-    `AuditConfig._transcripts_payloads_compat` and `Bundle._human_gate_needs_model_output`
-    (two call sites now the transcripts flag adds the second; CLAUDE.md "second call
-    site -> helper") so the two refusals can never drift apart on what "keeps model
-    text" means."""
+    `AuditConfig._transcripts_payloads_compat`, `Bundle._human_gate_needs_model_output`
+    and `Bundle._session_needs_model_text` (CLAUDE.md "second call site -> helper") so the
+    refusals can never drift apart on what "keeps model text" means."""
     return payloads is AuditPayloads.full or (
         payloads is AuditPayloads.custom and keep is not None and AuditColumn.model_output in keep
     )
@@ -1866,6 +1894,19 @@ class Bundle(BaseModel):
                 "could never be released (approved/rejected) once parked at "
                 "the gate; use audit.payloads: full, or 'custom' with "
                 "model_output in keep"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _session_needs_model_text(self) -> Bundle:
+        # A kept session is a conversation the coding agent's CLI stores in its own folder, outside
+        # Loom's retention and erasure, so it is refused where the payload policy says no model text
+        # is kept -- as ADR 0013 §8 refuses a transcript there, by the same predicate.
+        if self.inference.session is SessionMode.keep and not _keeps_model_output(self.audit.payloads, self.audit.keep):
+            raise ValueError(
+                f"inference.session 'keep' needs audit.payloads 'full', or 'custom' with 'model_output' in keep, "
+                f"but audit.payloads is {self.audit.payloads.value!r} and keeps no model text -- the coding agent "
+                "stores the conversation outside Loom's retention and erasure; use session: fresh or keep the model text"
             )
         return self
 

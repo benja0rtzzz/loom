@@ -22,7 +22,7 @@ import pytest
 import yaml
 
 from loom.config import load_bundle
-from loom.contracts import ApprovalMode, RiskTier
+from loom.contracts import ApprovalMode, RiskTier, SessionMode
 from loom.core.__main__ import _build_adapters
 from loom.core.compose import compose_child
 from loom.audit import CheckpointStage, LedgerOutcome
@@ -34,6 +34,7 @@ from .devloop_support import (
     BUNDLES, GOAL_BRANCH, PARENT, ROOT, UNIT, GitHub, Loop, QUIET, install_standins, lines_body, proposal, pull_item, review_request,
     start_worker,
 )
+from .parse_cache import parsed_once  # noqa: F401  (a fixture)
 from .test_handler_import_boundary import _scan
 
 # The measures that show the model what to hand back (`unit_lines`, `findings`, `reasons`) are read in its prompt, not by a condition.
@@ -78,6 +79,11 @@ def test_each_reasons_through_the_claude_cli(path):
     inference = load_bundle(path, check_children=False).inference
     assert inference.provider == "claude-cli" and inference.endpoint is None  # keyless, real inference
     assert inference.model == ("sonnet" if path == PARENT else "haiku")
+
+
+@pytest.mark.parametrize("path", [PARENT, WORKER, REVIEWER], ids=lambda p: p.stem)
+def test_each_keeps_its_session(path):
+    assert load_bundle(path, check_children=False).inference.session is SessionMode.keep  # one conversation across its cycles
 
 
 # --- the rules of goal 2 -------------------------------------------------------------------------------------------------------------------------
@@ -216,8 +222,8 @@ async def test_zero_open_lines_park_the_agent(tmp_path, monkeypatch, github):
     tap = [a for a in _build_adapters(loop.bundle) if a.config.name == "github"]  # (the git and suite taps are the e2e's: each is a process)
     wiring = dict(adapters=tap, secrets=FileSecretBackend())
 
-    async def turn(minutes: int, *, reply=QUIET):
-        result = await loop.cycle(reply, at=T0 + minutes * MINUTE, **wiring)
+    async def turn(minutes: int, *, reply=QUIET, poll: bool = True):  # (a turn after which nothing changed on GitHub need not poll it: the tap is a process)
+        result = await loop.cycle(reply, at=T0 + minutes * MINUTE, **{**wiring, "adapters": tap if poll else []})
         status = {s.objective: s.lifecycle.value for s in loop.storage.list_status()}
         return result, status
 
@@ -227,17 +233,17 @@ async def test_zero_open_lines_park_the_agent(tmp_path, monkeypatch, github):
     github.holder["ticked"] = 3
     second, status = await turn(1)  # zero open: the objective passes, but one passing cycle resolves nothing
     assert loop.measures(T0)["open_lines"] == 0 and status["lines_done"] == "active" and not second.served
-    _, status = await turn(7)  # held across the window: met. The PR is not held yet, so the agent is not served and still reasons
+    _, status = await turn(7, poll=False)  # held across the window: met. The PR is not held yet, so the agent is not served and still reasons
     assert status == {"lines_done": "met", "pr_held": "active"}
 
     github.pulls.append(pull_item(7, GOAL_BRANCH))  # a PR that is open and not held (the land door failed): not the objective
     await turn(8)
-    still, status = await turn(14)
+    still, status = await turn(14, poll=False)
     assert status == {"lines_done": "met", "pr_held": "active"} and not still.served and loop.measures(T0)["held_prs"] == 0
 
     github.pulls[:] = [pull_item(7, GOAL_BRANCH, held=True)]  # the door's label is on it now: held
     await turn(15)
-    last, status = await turn(21)
+    last, status = await turn(21, poll=False)
     assert status == {"lines_done": "met", "pr_held": "met"} and last.served and not last.reasoned
 
     github.holder["ticked"] = 2  # a box unticked again: the reading fails, the retired objective stays retired
@@ -247,7 +253,7 @@ async def test_zero_open_lines_park_the_agent(tmp_path, monkeypatch, github):
     before = loop.bundle.revision
     loop.revise("A new revision of the same bundle.")  # reopening a goal is a new revision, never a box
     assert loop.bundle.revision != before
-    reopened, status = await turn(50)
+    reopened, status = await turn(50, poll=False)
     assert reopened.reasoned and not reopened.served and status["lines_done"] == "active"  # the retired objective is live again
     loop.close()
 
@@ -260,6 +266,21 @@ def loop(tmp_path):
     made = Loop(tmp_path)
     yield made
     made.close()
+
+
+async def test_the_parent_resumes_its_session(loop):
+    """The bundle keeps a session (its model is a coding agent): the parent's second cycle resumes the one its first began, and the
+    new bundle revision after that begins another."""
+    loop.issue(ticked=1)  # lines open: the objective fails and the cycle reasons
+    asked = []
+    for minutes in (0, 1):
+        await loop.cycle(QUIET, at=T0 + minutes * MINUTE)
+        asked.append(loop.transport.sessions[0])
+    assert asked[0].id is None and asked[1].id == loop.storage.kept_session().id is not None
+
+    loop.revise("A new revision of the same bundle.")
+    await loop.cycle(QUIET, at=T0 + 2 * MINUTE)
+    assert loop.transport.sessions[0].id is None and loop.storage.kept_session().id != asked[1].id
 
 
 def standing(loop: Loop, *states: str) -> None:

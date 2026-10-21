@@ -570,6 +570,7 @@ Provider abstraction over an OpenAI-compatible interface.
 | `location` | `Locality` | `"remote"` | Enforced guardrail; 'local' admits only known-local providers ('local', 'mlx'). Under 'host' the host's own transport states this instead (`HostTransport.locality`) -- a disagreement is refused before any cycle, never trusted blind (ADR 0012). |
 | `model` | `str \| None` | `null` | Required for every provider except 'host', where the host supplies the model; when given there anyway, it is only a ledger label (the request-model name `run_cycle` records), never resolved locally. |
 | `provider` | `str` | required | 'local', 'anthropic', 'openai', 'host' (the host embedding Loom supplies the model and transport, ADR 0012), ... |
+| `session` | `SessionMode` | `"fresh"` | 'fresh' makes every cycle a stateless call. 'keep' resumes the agent's own last session each cycle and sends it only what arrived since; only the coding-agent providers ('claude-cli', 'codex-cli') keep one, any other is refused at load, and so is one whose `audit.payloads` keeps no model text. |
 | `structured_output` | `StructuredOutputMode` | `"prompt_fallback"` | Generation method; mapped per provider. Only `prompt_fallback` has a runtime reader; the others are refused at load. |
 
 ## IngestSpec
@@ -1056,6 +1057,15 @@ Last N observations verbatim, time-ordered. No summarization, no search.
 | `policy` | `Literal` | required |  |
 | `token_budget` | `int` | `8000` | Max tokens the per-cycle assembled context may occupy. Local-first conservative default, deliberately not model-maxed. |
 | `window` | `int` | `50` | How many recent observations to keep. |
+
+## SessionMode
+
+**Enum:** Whether a coding-agent model keeps one conversation across a bundle's cycles.
+
+**Values:**
+
+- `fresh` = `fresh` — every cycle is a stateless call
+- `keep` = `keep` — a cycle after the first resumes the agent's own last session
 
 ## Severity
 
