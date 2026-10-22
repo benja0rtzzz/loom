@@ -33,7 +33,7 @@ from typing import Any
 import httpx
 import jsonschema
 
-from ..audit.ledger import AuditEntry, CheckpointStage, LedgerOutcome
+from ..audit.ledger import SESSION_LOST, AuditEntry, CheckpointStage, LedgerOutcome
 from ..contracts.action import ActionProposal, ApprovalMode, Principal
 from ..contracts.adapter import (
     Adapter,
@@ -49,6 +49,7 @@ from ..contracts.bundle import (
     Bundle,
     HostTransport,
     NotificationRule,
+    SessionMode,
 )
 from ..contracts.cel import measure_refs
 from ..contracts.duration import parse_duration
@@ -59,11 +60,12 @@ from ..inference.embeddings import Embedder, EmbeddingsUnavailable, LocalEmbedde
 from ..inference.structured import (
     CycleEmission,
     EmissionInvalid,
+    EmissionResult,
     parse_emission,
     request_emission,
 )
 from ..inference.transport import ChatTransport
-from ..inference.types import Completion, Message, Role, TransportError
+from ..inference.types import Completion, Message, Role, SessionLost, SessionRef, TransportError
 from ..memory.policies import assemble as assemble_memory_context
 from ..safety.deliver import ChannelDeliveryResult, deliver_fired
 from ..safety.evaluator import evaluate_objectives
@@ -75,7 +77,7 @@ from ..safety.notify import FiredNotification, evaluate_notifications
 from ..safety.registry import Registry
 from ..safety.zone import validate_host_timezone
 from ..secrets import SecretBackend
-from ..storage.backend import StorageBackend
+from ..storage.backend import KeptSession, StorageBackend
 from ..storage.records import (
     DeliveryRecord,
     LimitTripRecord,
@@ -88,7 +90,10 @@ from ..storage.records import (
 )
 from ..util.cel_lock import CEL_COMPILE_LOCK
 from ..util.time import now_utc
+from .children import Boundary, Supervisor
 from .definition import definition_view
+from .lifecycle import is_served, resolve_objective
+from .session import arrivals, outlived
 
 __all__ = ["CycleResult", "new_cycle_id", "run_cycle"]
 
@@ -117,6 +122,8 @@ class CycleResult:
     last_notified: dict[str, datetime]
     limits: LimitsDecision
     status: AgentStatus
+    served: bool = False
+    reaped: tuple[str, ...] = ()
 
 
 def record_limit_trip(
@@ -679,30 +686,19 @@ async def _resolve_extraction(
 
 
 def _status_records(
-    storage: StorageBackend, objective_status: Mapping[str, ObjectiveStatus], now: datetime
+    storage: StorageBackend, bundle: Bundle, objective_status: Mapping[str, ObjectiveStatus], now: datetime
 ) -> list[StatusRecord]:
-    """Per-objective status rows for this cycle. Lifecycle carries forward
-    unchanged (default `active`) — the terminal met/expired/served state
-    machine (DESIGN.md §5's stable-met-over-a-window / deadline-pinning
-    logic) is not implemented by this loop yet. An invariant-only bundle
-    (e.g. the reference bundle) never needs it; `terminal: true` (and the
-    `deadline` spellable only beside it) is refused at load until the
-    lifecycle is built, so no loaded bundle reaches here with one.
-    """
-    records = []
-    for label, status in objective_status.items():
-        prior = storage.get_status(label)
-        records.append(
-            StatusRecord(
-                objective=label,
-                status=status,
-                lifecycle=prior.lifecycle if prior is not None else ObjectiveLifecycle.active,
-                evaluated_at=now,
-                activated_at=prior.activated_at if prior is not None else now,
-                updated_at=now,
-            )
+    """Per-objective status rows for this cycle: each objective's lifecycle is resolved from
+    its stored row and this cycle's evaluation (`core.lifecycle`, DESIGN.md §5)."""
+    objectives = bundle.goal.resolved()
+    window = parse_duration(bundle.goal.evaluate_every)
+    return [
+        resolve_objective(
+            label, objectives[label], status, storage.get_status(label),
+            now=now, revision=bundle.revision, window=window,
         )
-    return records
+        for label, status in objective_status.items()
+    ]
 
 
 def _capability_catalog_lines(bundle: Bundle) -> list[str]:
@@ -729,6 +725,8 @@ def _build_messages(
     measures: Mapping[str, MeasureValue],
     objective_status: Mapping[str, ObjectiveStatus],
     storage: StorageBackend | None = None,
+    *,
+    since: KeptSession | None = None,
 ) -> list[Message]:
     """The per-cycle prompt: behavior + goal status + measures + (when
     declared) the capability catalog + (`tiered`/`rolling_window` only,
@@ -739,7 +737,9 @@ def _build_messages(
     omitted means no query and no memory block, never an error. The catalog
     is static per-cycle bundle config, not memory — it belongs in the same
     system message as behavior/principles, not the per-cycle
-    goal/measures/memory block below.
+    goal/measures/memory block below. With `since` (a kept session that has
+    replied) the memory block is only what arrived after that reply
+    (`core.session.arrivals`): the session holds the rest.
     """
     lines = [bundle.behavior.directive]
     if bundle.behavior.personality:
@@ -757,7 +757,11 @@ def _build_messages(
     goal_lines.append("Measures:")
     goal_lines.extend(f"- m.{name} = {value!r}" for name, value in measures.items())
 
-    if storage is not None:
+    if storage is not None and since is not None:
+        goal_lines.append("")
+        goal_lines.append(f"New since your last reply (memory: {bundle.memory.policy}):")
+        goal_lines.extend(arrivals(bundle, storage, since) or ["- nothing new has arrived"])
+    elif storage is not None:
         memory_lines = assemble_memory_context(bundle, storage)
         if memory_lines:
             goal_lines.append("")
@@ -844,6 +848,75 @@ def _validate_host_wiring(
         )
 
 
+def _validate_session_wiring(bundle: Bundle, transport: ChatTransport | None) -> None:
+    """A bundle that keeps a session (`inference.session: keep`) is given a transport that can:
+    a model that cannot would answer every cycle statelessly while the bundle says otherwise."""
+    if bundle.inference.session is SessionMode.keep and transport is not None and not transport.keeps_sessions:
+        raise ValueError(
+            f"bundle declares inference.session 'keep' but the transport given ({type(transport).__name__}) "
+            "keeps no session -- pass the coding-agent transport its provider names"
+        )
+
+
+async def _request(
+    bundle: Bundle,
+    storage: StorageBackend,
+    transport: ChatTransport,
+    now: datetime,
+    cycle_id: str,
+    messages: Sequence[Message],
+    measures: Mapping[str, MeasureValue],
+    status: Mapping[str, ObjectiveStatus],
+) -> EmissionResult:
+    """The cycle's model call, validated: `request_emission` over the ledgered transport.
+    Under `inference.session: keep` it is made in the agent's own last session (read from the
+    store, never held), sending only what arrived since that session last replied; with none
+    yet, or one that never replied, the whole context. A session the agent finds gone, or that
+    `core.session.outlived`, is replaced by a new one given the whole context, and the
+    replacement notes the session it replaced on its rows."""
+    if bundle.inference.session is not SessionMode.keep:
+        return await request_emission(
+            _LedgeredTransport(transport, storage, bundle, now, cycle_id), messages, bundle.output_schema,
+            capabilities=bundle.capabilities, mode=bundle.inference.structured_output,
+        )
+    kept = storage.kept_session()
+    replaces = None
+    if kept is not None and outlived(bundle, storage, kept):
+        replaces, kept = kept.id, None
+    resumed = SessionRef(id=kept.id if kept is not None else None)
+    first = messages
+    if kept is not None and kept.replied_at is not None:
+        first = _build_messages(bundle, measures, status, storage, since=kept)
+    try:
+        return await request_emission(
+            _LedgeredTransport(transport, storage, bundle, now, cycle_id, replaces=replaces), first,
+            bundle.output_schema, capabilities=bundle.capabilities,
+            mode=bundle.inference.structured_output, session=resumed,
+        )
+    except SessionLost:
+        if resumed.id is None:  # a session begun just now cannot be gone: a refusal to start one is not retried
+            raise
+        return await request_emission(
+            _LedgeredTransport(transport, storage, bundle, now, cycle_id, replaces=resumed.id), messages,
+            bundle.output_schema, capabilities=bundle.capabilities,
+            mode=bundle.inference.structured_output, session=SessionRef(),
+        )
+
+
+def _validate_children_wiring(bundle: Bundle, supervisor: Supervisor | None) -> None:
+    """A bundle that declares `agents.children` runs with the supervisor that spawns and
+    reaps them, and one that declares none runs without: either mismatch is refused before the
+    first cycle, as a host mismatch is (`_validate_host_wiring`), never trusted blind."""
+    declared = bool(bundle.agents.children)
+    if declared and supervisor is None:
+        raise ValueError(
+            "bundle declares agents.children but no `supervisor` was given -- its children would "
+            "never be reaped (core.children.Supervisor, built with the bundle's wiring)"
+        )
+    if supervisor is not None and not declared:
+        raise ValueError("a `supervisor` was given but the bundle declares no agents.children")
+
+
 def _validate_stats_embedder(bundle: Bundle, embedder: Embedder | None) -> None:
     """`observability.stats: true` needs an embedder, so a host that passed
     none and has no `loom[embeddings]` extra is refused before any cycle work
@@ -900,6 +973,10 @@ class _LedgeredTransport(ChatTransport):
     the breaker/ledger mechanics (this class's whole reason to exist) are
     identical: checked before every attempt, written after every outcome
     (ADR 0013 §5: every extraction call is a model call).
+
+    A call made in a kept session (`session`, passed by `request_emission` with each call) is
+    ledgered with the session it used (`gen_ai.conversation.id`); one the agent found gone is
+    marked so, and ``replaces`` (a replacement call's lost session) is noted on its rows.
     """
 
     def __init__(
@@ -911,6 +988,7 @@ class _LedgeredTransport(ChatTransport):
         cycle_id: str | None,
         *,
         validate: Callable[[str], None] | None = None,
+        replaces: str | None = None,
     ) -> None:
         self._inner = inner
         self._storage = storage
@@ -918,6 +996,7 @@ class _LedgeredTransport(ChatTransport):
         self._now = now
         self._cycle_id = cycle_id
         self._validate = validate
+        self._replaces = replaces
 
     async def complete(
         self,
@@ -925,31 +1004,40 @@ class _LedgeredTransport(ChatTransport):
         *,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        session: SessionRef | None = None,
     ) -> Completion:
         decision = check_limits(self._storage, self._bundle.limits, now=self._now)
         if decision.tripped:
             raise _LimitsTripped(decision)  # no call made, so no row written
         started = time.monotonic()
+        asked = session.id if session is not None else None
         try:
-            completion = await self._inner.complete(
-                messages, temperature=temperature, max_tokens=max_tokens
-            )
+            if session is None:
+                completion = await self._inner.complete(
+                    messages, temperature=temperature, max_tokens=max_tokens
+                )
+            else:
+                completion = await self._inner.complete(
+                    messages, temperature=temperature, max_tokens=max_tokens, session=session
+                )
         except TransportError as exc:
             duration = time.monotonic() - started
             # A failing endpoint polled every cycle is a runaway loop too: it counts.
             self._write(
                 messages, LedgerOutcome.transport_error, None,
-                {"error": f"{type(exc).__name__}: {exc}"}, duration,
+                {"error": f"{type(exc).__name__}: {exc}", **({SESSION_LOST: True} if isinstance(exc, SessionLost) else {})},
+                duration, exc.session or asked,
             )
             raise
         duration = time.monotonic() - started
+        used = completion.session or asked
         validate = self._validate or self._validate_cycle_emission
         try:
             validate(completion.text)
         except ValueError as exc:
-            self._write(messages, LedgerOutcome.invalid, completion, {"errors": [str(exc)]}, duration)
+            self._write(messages, LedgerOutcome.invalid, completion, {"errors": [str(exc)]}, duration, used)
         else:
-            self._write(messages, LedgerOutcome.success, completion, None, duration)
+            self._write(messages, LedgerOutcome.success, completion, None, duration, used)
         return completion
 
     def _validate_cycle_emission(self, text: str) -> None:
@@ -962,6 +1050,7 @@ class _LedgeredTransport(ChatTransport):
         completion: Completion | None,
         validation_result: dict[str, Any] | None,
         duration: float,
+        conversation: str | None = None,
     ) -> None:
         """No ``model_output``/``context_ref`` — the two columns
         ``audit.payloads`` gates — so a call row is identical under every
@@ -988,6 +1077,8 @@ class _LedgeredTransport(ChatTransport):
         a `/stream` reader tails the ledger by row id and never revisits one
         it already read, so two commits left a real window where it could
         see the row with no transcript yet and never come back for it."""
+        if self._replaces is not None:
+            validation_result = {**(validation_result or {}), "replaces_session": self._replaces}
         usage = completion.usage if completion is not None else None
         raw_usage = completion.raw.get("usage") if completion is not None else None
         if isinstance(raw_usage, dict):
@@ -1013,6 +1104,7 @@ class _LedgeredTransport(ChatTransport):
             gen_ai_usage_output_tokens=usage.completion_tokens if usage is not None else None,
             gen_ai_provider_name=self._bundle.inference.provider,
             gen_ai_client_operation_duration=duration,
+            gen_ai_conversation_id=conversation,
         )
         if self._bundle.audit.transcripts:
             self._storage.write_model_call(
@@ -1131,6 +1223,7 @@ async def run_cycle(
     http_client: httpx.AsyncClient | None = None,
     timezone: str | None = None,
     cycle_id: str | None = None,
+    supervisor: Supervisor | None = None,
 ) -> CycleResult:
     """One on-demand heartbeat turn (DESIGN.md §5's "run now" overlay).
 
@@ -1176,12 +1269,23 @@ async def run_cycle(
     that channel's delivery to `ok=False`, never raises past this function).
     Only touched when a firing survives cooldown; a cycle that notifies
     nothing constructs no HTTP client (mirrors the `embedder` gating above).
+
+    `supervisor` is the agent's children (`core.children`), required exactly when the bundle
+    declares `agents.children`. A cycle reaps at its boundaries and nowhere else (DESIGN.md §5):
+    at the start, children that ended on their own, ran past their `ttl` or were left by a cycle
+    that ended without reaping them; at the end, those and every child whose policy is `reap`.
+    The ones reaped are `CycleResult.reaped`.
     """
     _validate_host_wiring(bundle, transport, adapters)
+    _validate_session_wiring(bundle, transport)
+    _validate_children_wiring(bundle, supervisor)
     host_zone = validate_host_timezone(bundle, timezone, caller="run_cycle")
     _validate_stats_embedder(bundle, embedder)
     live = now is None  # no pinned `now` -- a real "run now" turn, not a replay/test/host
     now = now if now is not None else now_utc()
+    reaped: list[str] = []
+    if supervisor is not None:
+        reaped += await supervisor.reap_boundary(Boundary.start, now)
     # Wall-clock elapsed, measured the same way
     # `_LedgeredTransport` already measures one model-call attempt's own
     # duration (`time.monotonic()`) -- never from `now`, which may be a
@@ -1219,8 +1323,13 @@ async def run_cycle(
         measures_now = measures_now.astimezone(host_zone)
     measures = storage.compute_measures(bundle.measures, now=measures_now)
     objective_status = evaluate_objectives(bundle.goal, measures)
-    for record in _status_records(storage, objective_status, now):
+    records = _status_records(storage, bundle, objective_status, now)
+    for record in records:
         storage.write_status(record, cycle_id=context_ref)
+    # A met or expired objective is retired: the model neither sees it nor is asked to fix it
+    # (DESIGN.md §5), and with nothing active left the agent is served and reasons no more.
+    active = {r.objective for r in records if r.lifecycle is ObjectiveLifecycle.active}
+    served = is_served(records)
 
     # A cycle that raises past this
     # point (measures/objective_status already final -- a `TransportError`
@@ -1232,7 +1341,7 @@ async def run_cycle(
     error_text: str | None = None
     original_exc: BaseException | None = None
     try:
-        off_target = any(s is ObjectiveStatus.failed for s in objective_status.values())
+        off_target = any(objective_status[label] is ObjectiveStatus.failed for label in active)
 
         emission: CycleEmission | None = None
         emission_errors: list[str] = []
@@ -1268,14 +1377,11 @@ async def run_cycle(
                         "cycle is off-target and needs to reason, but no `transport` was given"
                     )
                 reasoned = True
-                messages = _build_messages(bundle, measures, objective_status, storage)
+                active_status = {k: v for k, v in objective_status.items() if k in active}
+                messages = _build_messages(bundle, measures, active_status, storage)
                 try:
-                    result = await request_emission(
-                        _LedgeredTransport(transport, storage, bundle, now, context_ref),
-                        messages,
-                        bundle.output_schema,
-                        capabilities=bundle.capabilities,
-                        mode=bundle.inference.structured_output,
+                    result = await _request(
+                        bundle, storage, transport, now, context_ref, messages, measures, active_status
                     )
                 except EmissionInvalid as exc:
                     # Parked errored: last-good state untouched (DESIGN.md §5) — the
@@ -1398,7 +1504,14 @@ async def run_cycle(
         # clause above when this turn raised; `None` on an ordinary cycle --
         # either way this `finally` runs exactly once, success or failure,
         # because reaching this `try` already means measures/objective_status
-        # exist.
+        # exist. The boundary reap comes first so a failing record write cannot skip it,
+        # and its own failure is held until the record is written.
+        reap_error: Exception | None = None
+        if supervisor is not None:
+            try:
+                reaped += await supervisor.reap_boundary(Boundary.end, now)
+            except Exception as exc:
+                reap_error = exc
         measure_samples = {
             name: MeasureSample(no_data=True) if value is NO_DATA else MeasureSample(value=value)
             for name, value in measures.items()
@@ -1441,6 +1554,10 @@ async def run_cycle(
                 )
             else:
                 raise
+        if reap_error is not None:
+            if original_exc is None:
+                raise reap_error
+            original_exc.add_note(f"reaping children also failed: {type(reap_error).__name__}: {reap_error}")
 
     status = AgentStatus(
         name=bundle.name,
@@ -1473,4 +1590,6 @@ async def run_cycle(
         last_notified=updated_last_notified,
         limits=limits_decision,
         status=status,
+        served=served,
+        reaped=tuple(reaped),
     )

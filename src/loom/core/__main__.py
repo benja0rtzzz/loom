@@ -35,6 +35,8 @@ from ..safety.executor import Executor
 from ..safety.registry import Registry
 from ..secrets import FileSecretBackend, SecretBackend
 from ..storage import CycleRunning, SqliteStorageBackend, StorageBackend, workspace_dir
+from ..tools.children import Parent
+from .children import ParentedRegistry, SupervisedRegistry, Supervision, Supervisor
 from .commands import Commands
 from .loop import CycleResult, run_cycle
 
@@ -67,10 +69,28 @@ class Wiring:
     executor: Executor
     adapters: list[Adapter]
     secrets: SecretBackend
+    supervisor: Supervisor | None = None
 
 
-def build_wiring(bundle, storage: StorageBackend) -> Wiring:
-    registry = Registry(bundle)
+def build_wiring(
+    bundle, storage: StorageBackend, *, supervision: Supervision | None = None, parent: Parent | None = None
+) -> Wiring:
+    """A bundle that declares `agents.children` needs `supervision` (where its children's bundles
+    sit, and the rest of `Supervision`): its supervisor dry-spawns them here, so a parent whose
+    children could not spawn is refused (`ChildBundleInvalid`) before its first cycle. A child has
+    the `parent` it reports to, which its handlers are passed (`ParentedRegistry`)."""
+    supervisor = None
+    if bundle.agents.children:
+        if supervision is None:
+            raise ValueError(
+                f"bundle {bundle.name!r} declares agents.children but no `supervision` was given: "
+                "its children's bundles resolve beside its own file"
+            )
+        supervisor = Supervisor(bundle, storage, supervision)
+    if supervisor is not None:
+        registry: Registry = SupervisedRegistry(bundle, supervisor, parent)
+    else:
+        registry = Registry(bundle) if parent is None else ParentedRegistry(bundle, parent)
     return Wiring(
         registry=registry,
         executor=Executor(
@@ -78,6 +98,7 @@ def build_wiring(bundle, storage: StorageBackend) -> Wiring:
         ),
         adapters=_build_adapters(bundle),
         secrets=FileSecretBackend(),  # the default adapter auth resolves through (ADR 0008 §2)
+        supervisor=supervisor,
     )
 
 
@@ -91,14 +112,17 @@ def _model_transport(bundle, who: str) -> ChatTransport | None:
         return None
 
 
-def build_commands(bundle, storage: StorageBackend) -> Commands:
-    """`Commands` over `storage`, wired as this CLI wires a cycle, for `python -m loom.api`.
+def build_commands(
+    bundle, storage: StorageBackend, *, supervision: Supervision | None = None, parent: Parent | None = None
+) -> Commands:
+    """`Commands` over `storage`, wired as this CLI wires a cycle, for the API server.
     The model is not probed here: the server starts without one, as it starts without a
     store, and a cycle that needs a missing model reports it."""
-    wiring = build_wiring(bundle, storage)
+    wiring = build_wiring(bundle, storage, supervision=supervision, parent=parent)
     return Commands(
         bundle, storage, wiring.registry, wiring.executor,
         transport=_model_transport(bundle, "loom api"), adapters=wiring.adapters, secrets=wiring.secrets,
+        supervisor=wiring.supervisor,
     )
 
 
@@ -114,6 +138,10 @@ def _report(bundle_path: str, result: CycleResult) -> None:
         print(f"  skipped: {skip.count} record(s) of {which} (first record id {skip.first_record_id})")
     for label, status in result.objective_status.items():
         print(f"  objective {label}: {status.value}")
+    if result.served:
+        print("  served: nothing is active, so this agent reasons no more")
+    for instance in result.reaped:
+        print(f"  reaped child {instance}")
     print(f"  reasoned: {result.reasoned}")
     if result.emission is not None:
         print(f"  recommendation: {result.emission.output.get('recommendation')!r}")
@@ -132,8 +160,10 @@ def _report(bundle_path: str, result: CycleResult) -> None:
 
 async def _run(bundle_path: str, *, now: datetime | None = None) -> int:
     bundle = load_bundle(bundle_path)
+    # `load_bundle` has already proved any children spawnable, before the store is touched.
+    supervision = Supervision(base_dir=Path(bundle_path).resolve().parent) if bundle.agents.children else None
     storage = SqliteStorageBackend(bundle)
-    wiring = build_wiring(bundle, storage)
+    wiring = build_wiring(bundle, storage, supervision=supervision)
 
     transport = _model_transport(bundle, "loom run")
     if transport is not None:
@@ -148,7 +178,7 @@ async def _run(bundle_path: str, *, now: datetime | None = None) -> int:
         result = await run_cycle(
             bundle, storage, wiring.registry, wiring.executor,
             actor=actor, transport=transport, adapters=wiring.adapters, now=now,
-            secrets=wiring.secrets,
+            secrets=wiring.secrets, supervisor=wiring.supervisor,
         )
     except CycleRunning as exc:  # another cycle holds the store, so this scheduled tick yields
         print(f"loom run {bundle_path}: refused: {exc}", file=sys.stderr)

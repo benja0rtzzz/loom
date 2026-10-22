@@ -34,6 +34,7 @@ from ..secrets import SecretBackend
 from ..storage.backend import CycleRunning, StorageBackend
 from ..storage.records import CycleCommandRecord
 from ..util.time import now_utc
+from .children import Supervisor
 from .intake import ObservationsResult, add_observations
 from .loop import new_cycle_id, run_cycle
 
@@ -74,6 +75,7 @@ class Commands:
         embedder: Embedder | None = None,
         secrets: SecretBackend | None = None,
         http_client: httpx.AsyncClient | None = None,
+        supervisor: Supervisor | None = None,
     ) -> None:
         self._bundle = bundle
         self._storage = storage
@@ -81,12 +83,22 @@ class Commands:
         self._executor = executor
         self._wiring = {
             "transport": transport, "adapters": adapters, "embedder": embedder,
-            "secrets": secrets, "http_client": http_client,
+            "secrets": secrets, "http_client": http_client, "supervisor": supervisor,
         }
         # A push adapter is never fetched, so it is not among `adapters`: its gate is built here.
         self._gates = {
             a.name: NormalizeGate(a) for a in bundle.adapters if a.trigger.mode is TriggerMode.push
         }
+
+    @property
+    def registry(self) -> Registry:
+        """The registry this host's cycles dispatch through (the supervised one for a parent)."""
+        return self._registry
+
+    @property
+    def executor(self) -> Executor:
+        """The executor those cycles run actions with, which a release over the API must use too."""
+        return self._executor
 
     async def run_now(
         self, key: str, *, actor: Principal, timezone: str | None = None
@@ -166,6 +178,14 @@ class LazyCommands:
             except Exception as exc:
                 raise CommandsUnavailable(f"{type(exc).__name__}: {exc}") from exc
         return self._commands
+
+    @property
+    def registry(self) -> Registry:
+        return self._built().registry
+
+    @property
+    def executor(self) -> Executor:
+        return self._built().executor
 
     async def run_now(
         self, key: str, *, actor: Principal, timezone: str | None = None

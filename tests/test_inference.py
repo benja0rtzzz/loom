@@ -9,9 +9,11 @@ touches the network, except the opt-in real-CLI/real-model smoke tests
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
+import signal
 import stat
 import sys
 import types
@@ -606,6 +608,58 @@ async def test_cli_timeout(cli):
     _, spec, binary = cli
     with pytest.raises(spec.timeout):
         await spec.run(spec.argv, binary=str(binary), env=_fake_env(spec, MODE="hang"), timeout=0.3)
+
+
+def _pid_gone(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+async def _tree(spec, tmp_path: Path, end: str) -> tuple[asyncio.Future, list[int]]:
+    """A call of a program that starts a program of its own (claude to a tool, uv to pytest), which holds the call's pipes as the
+    program does; returns the call, started and ended by `end` (`cancel` or `timeout`), and both pids."""
+    binary = tmp_path / "tree"
+    binary.write_text(f'#!/bin/sh\nsleep 120 &\necho $! > "{tmp_path}/inner"\necho $$ > "{tmp_path}/outer"\nwait\n')
+    binary.chmod(binary.stat().st_mode | stat.S_IEXEC)
+    call = asyncio.ensure_future(spec.run(spec.argv, binary=str(binary), timeout=120.0 if end == "cancel" else 1.0))
+    for _ in range(400):
+        if (tmp_path / "outer").exists() and (tmp_path / "outer").read_text().strip():
+            break
+        await asyncio.sleep(0.02)
+    pids = [int((tmp_path / name).read_text()) for name in ("outer", "inner")]
+    for pid in pids:
+        os.kill(pid, 0)  # both run
+    return call, pids
+
+
+@pytest.mark.parametrize("end", ["cancel", "timeout"])
+async def test_cli_call_end_leaves_nothing_running(cli, tmp_path: Path, end: str):
+    """A call cancelled mid-flight (its child reaped while the harness runs), or timed out, ends the whole tree it started: a
+    descendant holding the pipes would otherwise keep the call from ending at all."""
+    _, spec, _ = cli
+    call, pids = await _tree(spec, tmp_path, end)
+    try:
+        if end == "cancel":
+            call.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(call, 20)  # (bounded: a stalled cancel fails here, it does not hang the suite)
+        else:
+            with pytest.raises(spec.timeout):
+                await asyncio.wait_for(call, 20)
+        for _ in range(100):
+            if all(_pid_gone(pid) for pid in pids):
+                return
+            await asyncio.sleep(0.05)
+        pytest.fail(f"processes {pids} are still running after the call ended")
+    finally:
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
 
 async def test_cli_missing_binary(cli):

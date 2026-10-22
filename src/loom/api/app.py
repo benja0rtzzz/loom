@@ -22,13 +22,13 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.staticfiles import StaticFiles
 
 from ..contracts.bundle import Bundle
 from ..contracts.runtime import AgentStatus, Liveness, ObjectiveStatusView
-from ..core.commands import Commands, LazyCommands
+from ..core.commands import Commands, CommandsUnavailable, LazyCommands
 from ..core.definition import fetch_transport
 from ..safety.executor import Executor
 from ..safety.registry import Registry
@@ -51,6 +51,24 @@ __all__ = ["LOOPBACK_HOSTS", "create_app"]
 # loopback-bound server under its own domain name, so refusing every other
 # Host closes that browser path. Not authentication -- authn is later work.
 LOOPBACK_HOSTS: tuple[str, ...] = ("127.0.0.1", "localhost")
+
+
+class _FromCommands:
+    """The registry or the executor `commands` wires, looked up when a release uses it. A held
+    request to spawn a child, approved over `/proposals/{id}/approve`, must run through the
+    supervised registry the parent's own cycles dispatch through, never a plain one that cannot
+    bind it; `LazyCommands` builds that on first use, and a build that fails is a 503."""
+
+    def __init__(self, commands: Commands | LazyCommands, which: str) -> None:
+        self._commands = commands
+        self._which = which
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            engine = getattr(self._commands, self._which)
+        except CommandsUnavailable as exc:
+            raise HTTPException(status_code=503, detail=f"cannot release here: {exc}") from exc
+        return getattr(engine, name)
 
 
 def _read_status(bundle: Bundle, storage: StorageBackend) -> AgentStatus:
@@ -148,6 +166,9 @@ def create_app(
     # `workspace_dir` resolver over the same bundle is what makes both processes
     # hand a `workspace: true` handler the same folder (ADR 0008 §1).
     executor = Executor(registry, storage, workspace_for=partial(workspace_dir, bundle))
+
+    if commands is not None and bundle.agents.children:
+        registry, executor = _FromCommands(commands, "registry"), _FromCommands(commands, "executor")  # type: ignore[assignment]
 
     app.include_router(build_definition_router(bundle))
     app.include_router(observations.build_router(storage))

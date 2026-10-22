@@ -28,7 +28,16 @@ from .structured import (
     request_emission,
 )
 from .transport import ChatTransport, build_transport
-from .types import Completion, InferenceError, Message, Role, TokenUsage, TransportError
+from .types import (
+    Completion,
+    InferenceError,
+    Message,
+    Role,
+    SessionLost,
+    SessionRef,
+    TokenUsage,
+    TransportError,
+)
 
 __all__ = [
     "ChatTransport",
@@ -47,6 +56,8 @@ __all__ = [
     "MlxChatTransport",
     "MlxTransportUnavailable",
     "Role",
+    "SessionLost",
+    "SessionRef",
     "TokenUsage",
     "TransportError",
     "UnsupportedStructuredOutputMode",

@@ -15,6 +15,7 @@ runtime half is not built (ADR 0008 Verify).
 from __future__ import annotations
 
 import ast
+import inspect
 from pathlib import Path
 
 import pytest
@@ -74,6 +75,18 @@ def test_handler_imports_no_storage(root):
         "handler code reaches Loom-owned data by import (ADR 0008 §1: the handler "
         "gets what it needs as keywords Loom passes, e.g. `workspace=`):\n" + "\n".join(hits)
     )
+
+
+def test_the_engines_handlers_are_scanned():
+    """`spawn_child` and `report_to_parent` are bundle handlers like any other (ADR 0008 §1). They
+    live in a module that imports no storage because it sits under a root this file scans: moved
+    back beside the supervisor (`core.children`, which does import storage), this fails."""
+    from loom.tools import children
+
+    for handler in (children.spawn_child, children.report_to_parent):
+        path = Path(inspect.getsourcefile(handler)).resolve()
+        assert any(path.is_relative_to(root) for root in _HANDLER_ROOTS), f"{path} is not under a scanned handler root"
+        assert path in set((_SRC / "loom" / "tools").rglob("*.py")), f"{path} would not be scanned"
 
 
 @pytest.mark.parametrize(

@@ -12,7 +12,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from ..errors import LoomError
 
@@ -39,13 +39,26 @@ class TokenUsage(BaseModel):
     total_tokens: int | None = None
 
 
+class SessionRef(BaseModel):
+    """A call made in a kept session (`inference.session: keep`), passed explicitly with each
+    call: ``id`` names the session to resume, ``None`` begins a new one. A call with no
+    ``SessionRef`` is stateless, as it always was."""
+
+    model_config = ConfigDict(frozen=True)
+
+    id: str | None = None
+
+
 class Completion(BaseModel):
-    """One model reply. ``raw`` is the transport's unreduced response payload."""
+    """One model reply. ``raw`` is the transport's unreduced response payload. ``session``
+    is the session the reply came from, to resume next, when the call was made in one
+    and the transport could name it."""
 
     text: str
     model: str | None = None
     usage: TokenUsage | None = None
     raw: dict[str, Any] = Field(default_factory=dict)
+    session: str | None = None
 
 
 class InferenceError(LoomError):
@@ -54,4 +67,15 @@ class InferenceError(LoomError):
 
 class TransportError(InferenceError):
     """The transport failed to produce a completion (HTTP error, bad payload,
-    subprocess failure). Distinct from validation failure, which is retried."""
+    subprocess failure). Distinct from validation failure, which is retried.
+    ``session`` is the kept session the failed call used when it is known (a call
+    that timed out keeps it), so the next call can resume it."""
+
+    def __init__(self, message: str, *, session: str | None = None) -> None:
+        super().__init__(message)
+        self.session = session
+
+
+class SessionLost(TransportError):
+    """The session a call asked to resume is gone (lost or expired in the agent's own
+    store): the caller begins a new one with the whole context."""

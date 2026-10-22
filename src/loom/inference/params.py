@@ -20,7 +20,7 @@ import jsonschema
 
 from ..contracts.bundle import Capability
 
-__all__ = ["capability_params_errors", "params_errors"]
+__all__ = ["capability_params_errors", "declares_param", "params_errors"]
 
 
 def params_errors(schema: Mapping[str, Any], params: Mapping[str, Any]) -> list[str]:
@@ -36,14 +36,26 @@ def params_errors(schema: Mapping[str, Any], params: Mapping[str, Any]) -> list[
     ]
 
 
+def declares_param(schema: Mapping[str, Any], name: str) -> bool:
+    """Whether ``schema`` makes ``name`` one of the model's own params (a property, or required)."""
+    properties = schema.get("properties")
+    return (isinstance(properties, Mapping) and name in properties) or name in schema.get("required", ())
+
+
 def capability_params_errors(capability: Capability, params: Mapping[str, Any]) -> list[str]:
-    """:func:`params_errors` against ``capability``'s schema, plus the one rule a schema
-    cannot state: a ``workspace: true`` capability's ``workspace`` is passed by Loom,
-    so a proposal naming one is refused even when the schema leaves its properties
-    open (ADR 0008 §1). The gate and the retry both call this, never ``params_errors`` alone."""
+    """:func:`params_errors` against ``capability``'s schema, plus the rules a schema
+    cannot state: Loom-owned keywords are passed by Loom, so a proposal naming one is refused
+    even when the schema leaves its properties open (ADR 0008 §1). They are a ``workspace: true``
+    capability's ``workspace`` and a ``parent`` the schema does not declare (a handler that takes
+    ``parent`` is passed the parent its child reports to, ``core.children.ParentedRegistry``).
+    The gate and the retry both call this, never ``params_errors`` alone."""
     errors = params_errors(capability.params_schema, params)
     if capability.workspace and "workspace" in params:
         errors.append(
             "params.workspace: this capability's workspace is supplied by Loom, never proposed"
+        )
+    if "parent" in params and not declares_param(capability.params_schema, "parent"):
+        errors.append(
+            "params.parent: the parent this agent reports to is supplied by Loom, never proposed"
         )
     return errors

@@ -16,6 +16,7 @@ from .backend import (
     CycleLockUnavailable,
     CyclePage,
     CycleRunning,
+    KeptSession,
     ObservationCursor,
     ObservationPage,
     ObservationQueryError,
@@ -24,11 +25,13 @@ from .backend import (
 )
 from .margin import compute_margin
 from .records import (
+    ChildExit,
     CycleCommandRecord,
     CycleRecord,
     DeliveryRecord,
     LimitsCap,
     LimitTripRecord,
+    LineageRecord,
     MeasureSample,
     ObjectiveLifecycle,
     ObjectiveOutcome,
@@ -38,6 +41,7 @@ from .records import (
     StatsFidelity,
     StatsRow,
     StatusRecord,
+    TerminalState,
 )
 from .rollup import (
     MeasureRollupPlan,
@@ -47,13 +51,16 @@ from .rollup import (
     compact_observations,
     describe_rollup,
 )
-from .sqlite_backend import SqliteStorageBackend
-from .workspace import workspace_dir
+from .archive import archive_audit
+from .sqlite_backend import SqliteStorageBackend, read_lineage
+from .workspace import children_dir, workspace_dir
 
 __all__ = [
     "AuditEntry",
     "AuditWindowUsage",
+    "KeptSession",
     "CheckpointStage",
+    "ChildExit",
     "CycleCursor",
     "CycleLockUnavailable",
     "CyclePage",
@@ -70,6 +77,7 @@ __all__ = [
     "DeliveryRecord",
     "LimitsCap",
     "LimitTripRecord",
+    "LineageRecord",
     "MeasureSample",
     "ObjectiveLifecycle",
     "ObjectiveOutcome",
@@ -79,7 +87,11 @@ __all__ = [
     "StatusRecord",
     "StatsFidelity",
     "StatsRow",
+    "TerminalState",
+    "archive_audit",
+    "children_dir",
     "compute_margin",
+    "read_lineage",
     "RollupPlan",
     "MeasureRollupPlan",
     "RollupState",

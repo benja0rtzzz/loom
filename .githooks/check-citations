@@ -5,7 +5,8 @@ Allowed spellings: `ADR NNNN`, `ADR NNNN §N`, a charter inside `connectors/`,
 and `owner/repo#N` for an external project. Refused, in every tracked text file:
   - `issue #N`, `loom#N`, `owner/loom-*#N`, a URL into one of this repo's issues
     or pulls, and the name of an earlier home of this repo;
-  - a bare `#N`, which would point at whichever issue now holds the number;
+  - a bare `#N`, which would point at whichever issue now holds the number (the one exception: the goals
+    of a milestone-index line, `INDEX_LINE`, in the Milestones section of `INDEX_FILE`);
   - an old commit hash (7-12 or 40 lowercase hex, with a digit and a letter).
 What is no reference is told apart below, where `_prose` and `_old_hashes` read it.
 
@@ -41,6 +42,12 @@ _FORBIDDEN = (
         "the name of an earlier home of this repo",
     ),
 )
+# The milestone index of docs/modules/README.md lists each goal as `#N (open)` or `#N (done)`, which no other text may. This is
+# the one definition of an index line (tests/test_goal_docs.py reads it): the name excludes `#`, so a goal is the only number on it.
+INDEX_FILE = "docs/modules/README.md"
+INDEX_SECTION = "## Milestones"
+INDEX_GOAL = r"#\d+ \((?:open|done)\)"
+INDEX_LINE = re.compile(r"^- \*\*[^*#]{1,60}\*\* — (open|done) — (none filed yet|%s(?:, %s)*)$" % (INDEX_GOAL, INDEX_GOAL))
 # Not a reference: `owner/repo#N`, a URL fragment, an entity (`&#39;`), a colour (`#1b1f23`), shell's `${#name}`.
 _BARE = re.compile(r"(?<![\w&])(?<!\$\{)#\d+(?!\w)")
 _COLOUR = re.compile(r"(?<![\w&])#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})(?!\w)")
@@ -113,16 +120,29 @@ def _old_hashes(path: str, line: str) -> list[str]:
     return [t for t in _HASH.findall(line) if re.search(r"\d", t) and re.search(r"[a-f]", t) and t not in EXTERNAL_PINS]
 
 
+def _index_rows(path: str, lines: list[str], seen: list[str]) -> set[int]:
+    """The lines whose goals are no pointer: an `INDEX_LINE` under the `INDEX_SECTION` heading of `INDEX_FILE`, up to the
+    next `## ` heading (`seen` is blank inside a fence, so a heading there is an example)."""
+    rows, inside = set(), False
+    for number, (line, prose) in enumerate(zip(lines, seen), 1):
+        if prose.startswith("## "):
+            inside = path == INDEX_FILE and prose == INDEX_SECTION
+        elif inside and INDEX_LINE.match(line):
+            rows.add(number)
+    return rows
+
+
 def scan(path: str, text: str) -> list[tuple[int, list[str]]]:
     """(line number, what is wrong) for every line of `text`, the file at `path`, that is not clean."""
     if path in EXEMPT_FILES:
         return []
     lines = text.split("\n")
     seen = _prose(path, text, lines)
+    index = _index_rows(path, lines, seen)
     out = []
     for number, (line, prose) in enumerate(zip(lines, seen), 1):
         found = [what for rx, what in _FORBIDDEN if rx.search(line)]
-        if _BARE.search(line if path.startswith(BARE_PREFIXES) else prose):
+        if number not in index and _BARE.search(line if path.startswith(BARE_PREFIXES) else prose):
             found.append("a bare `#N`")
         if _old_hashes(path, line):
             found.append("an old commit hash")

@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 
 from . import budget
+from .test_citation_check import check, with_goals  # `.githooks/check-citations`, which holds the one definition of an index line
 
 _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT / "scripts"))
@@ -208,17 +209,17 @@ def test_judge_reads_the_units_commit():
 
 
 # The milestone index: an intro paragraph, then one bullet per milestone, `- **Name** — open|done — goals`,
-# the goals `none filed yet` or each goal issue as `#N (open)` or `#N (done)`. Nothing else is index.
-_GOAL = r"#\d+ \((?:open|done)\)"
-_INDEX_LINE = re.compile(rf"^- \*\*[^*]{{1,60}}\*\* — (open|done) — (none filed yet|{_GOAL}(?:, {_GOAL})*)$")
+# the goals `none filed yet` or each goal issue as `#N (open)` or `#N (done)`. Nothing else is index. The form is the
+# citation hook's (`INDEX_LINE`): it refuses a bare number everywhere else, so it holds the one definition of what may carry one.
+_INDEX_LINE = check.INDEX_LINE
 _INTRO_WORDS = 100  # an index's intro says what the index is; a definition does not fit
 
 
 def _milestones(readme: str) -> tuple[str, list[str]]:
     """The Milestones section's intro paragraph and its index bullets; the section holds those two
     blocks and nothing else (no heading, no second paragraph, no prose in a bullet)."""
-    found = re.search(r"^## Milestones\n(.*?)(?=^## |\Z)", readme, re.MULTILINE | re.DOTALL)
-    assert found, "no '## Milestones' section"
+    found = re.search(rf"^{re.escape(check.INDEX_SECTION)}\n(.*?)(?=^## |\Z)", readme, re.MULTILINE | re.DOTALL)
+    assert found, f"no '{check.INDEX_SECTION}' section"
     blocks = found.group(1).strip().split("\n\n")
     assert len(blocks) == 2, f"the Milestones section holds {len(blocks)} blocks: an intro and the index"
     intro, bullets = blocks[0], blocks[1].splitlines()
@@ -235,7 +236,7 @@ def _open_goals(readme: str) -> int:
     total = 0
     for line in _milestones(readme)[1]:
         state, goals = _INDEX_LINE.match(line).groups()
-        opened = len(re.findall(r"#\d+ \(open\)", goals))
+        opened = len([g for g in re.findall(check.INDEX_GOAL, goals) if g.endswith("(open)")])
         assert state == "open" or opened == 0, f"a done milestone lists an open goal: {line!r}"
         total += opened
     return total
@@ -257,6 +258,45 @@ def test_the_open_caps_match_the_door():
         "docs/modules/README.md lists more open goals than the door allows: close one or mark it done")
     states = [_INDEX_LINE.match(line).group(1) for line in _milestones(readme)[1]]
     assert states.count("open") <= int(milestones), "docs/modules/README.md lists more open milestones than the door allows"
+
+
+def test_the_index_form_is_the_hooks():
+    """The README's index is checked here and by `.githooks/check-citations`, which reads the same `INDEX_LINE`: the real
+    README, with goals listed on its index lines, passes both, and the form this file matches is the hook's own object
+    (`re` shares an equal pattern, so a copy that differs by a character is a different object: the two forms disagreed
+    once, and the hook refused the `#N (open)` the index must hold)."""
+    readme = with_goals(_README.read_text(encoding="utf-8"))
+    assert _ROOT / check.INDEX_FILE == _README
+    assert _INDEX_LINE is check.INDEX_LINE
+    assert _milestones(readme)[1] and check.scan(check.INDEX_FILE, readme) == []
+
+
+def test_the_index_section_is_the_hooks(monkeypatch):
+    """`_milestones` finds the section by the heading the hook names, as it matches the line by the hook's form: patch the
+    hook's heading and the finder moves with it."""
+    renamed = _readme("- **A** — open — none filed yet").replace("## Milestones", "## Index", 1)
+    with pytest.raises(AssertionError, match="no '## Milestones' section"):
+        _milestones(renamed)
+    monkeypatch.setattr(check, "INDEX_SECTION", "## Index")
+    assert _milestones(renamed)[1] == ["- **A** — open — none filed yet"]
+
+
+@pytest.mark.parametrize("line, ok", [
+    ("- **A** — open — #2 (open)", True),
+    ("- **A** — done — #2 (done)", True),
+    ("- **A** — open — #1 (done), #2 (open)", True),
+    ("- **A** — open — none filed yet", True),
+    ("- **A** — open — #2 open", False),
+    ("- **A** — open — #2 (open) and a sentence", False),
+    ("- **A** — open — #1 (open), #2", False),
+    ("- **A #2** — open — #1 (open)", False),
+], ids=["open", "done", "two", "none", "malformed", "sentence", "bare second", "number in the name"])
+def test_the_index_test_and_the_hook_agree(line, ok):
+    """A line is an index line here exactly when the hook lets the README's Milestones section carry its number; any other
+    file refuses the number whatever the line is."""
+    assert bool(_INDEX_LINE.match(line)) is ok
+    assert (check.scan(check.INDEX_FILE, _readme(line)) == []) is ok
+    assert (check.scan("docs/modules/api.md", _readme(line)) == []) is ("#" not in line)
 
 
 def test_the_index_names_the_milestones():

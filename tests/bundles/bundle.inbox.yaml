@@ -4,8 +4,7 @@
 # (`retrieval` semantic recall is refused at load). A
 # `declarative` Singer tap projecting native Gmail fields by path, using
 # `api_token` auth passing the tap its OAuth material (extract provenance — ADR
-# 0001's full "Gmail case" — is refused at load). A mutating capability. Populates the fields the shape exercises; a
-# non-default `agents:` is refused at load.
+# 0001's full "Gmail case" — is refused at load). A mutating capability. Populates the fields the shape exercises.
 
 name: inbox-triage
 schema_version: v1

@@ -19,9 +19,10 @@ from pathlib import Path
 from ..contracts.bundle import Bundle
 from .sqlite_backend import _resolve_db_path
 
-__all__ = ["WORKSPACES_DIRNAME", "workspace_dir"]
+__all__ = ["CHILDREN_DIRNAME", "WORKSPACES_DIRNAME", "children_dir", "workspace_dir"]
 
 WORKSPACES_DIRNAME = "workspaces"
+CHILDREN_DIRNAME = "children"
 
 
 def workspace_dir(bundle: Bundle, method: str, base_dir: str | Path | None = None) -> Path:
@@ -31,3 +32,11 @@ def workspace_dir(bundle: Bundle, method: str, base_dir: str | Path | None = Non
     store's own (tests only, as for ``SqliteStorageBackend``)."""
     store_folder = _resolve_db_path(bundle, base_dir, create=False).parent
     return store_folder / WORKSPACES_DIRNAME / bundle.name / method
+
+
+def children_dir(bundle: Bundle, base_dir: str | Path | None = None) -> Path:
+    """Where a parent's children keep their stores and where their audit records are
+    archived on reap: ``<the store's data folder>/children/<bundle name>/``, beside the
+    parent's own store and named for the parent, as workspaces are. Creates nothing."""
+    store_folder = _resolve_db_path(bundle, base_dir, create=False).parent
+    return store_folder / CHILDREN_DIRNAME / bundle.name

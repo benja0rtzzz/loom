@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib.machinery
 import importlib.util
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -161,6 +162,153 @@ def test_tracked_tree_is_clean():
     assert done.returncode == 0, done.stderr
 
 
+README = check.INDEX_FILE
+GOOD = "- **Loom builds Loom** — open — #2 (open)"
+
+
+def _readme(*index: str, intro: str = "The index.", before: str = "", after: str = "") -> str:
+    """A README: a Milestones section (intro, then the index lines) and a Lanes section; `before` and `after` add text
+    above the first and below the second."""
+    return (before + "## Milestones\n\n" + intro + "\n\n" + "\n".join(index)
+            + "\n\n## Lanes\n\n| Lane | Scope |\n|---|---|\n| [harness](harness.md) | `src/loom/core/` |\n" + after)
+
+
+def _flagged(path: str, text: str) -> list[str]:
+    """The lines of `text` the hook refuses at `path`."""
+    lines = text.split("\n")
+    return [lines[n - 1] for n, _ in check.scan(path, text)]
+
+
+def with_goals(text: str) -> str:
+    """The README `text` with a goal on each of its two index lines (`#2 (open)`, then `#1 (open)`), whatever they list now."""
+    goals = iter(["#2 (open)", "#1 (open)"])
+    return "\n".join(line.rsplit(" — ", 1)[0] + " — " + next(goals) if check.INDEX_LINE.match(line) else line
+                     for line in text.split("\n"))
+
+
+def test_the_real_index_passes_the_hook():
+    """The real README with goals listed passes the hook and is refused in any other file, so the allowance is at work."""
+    text = (_ROOT / README).read_text(encoding="utf-8")
+    assert sum(1 for line in text.split("\n") if check.INDEX_LINE.match(line)) == 2
+    text = with_goals(text)
+    goals = [line for line in text.split("\n") if check.INDEX_LINE.match(line) and "#" in line]
+    assert len(goals) == 2
+    assert _flagged(README, text) == []
+    assert _flagged("docs/x.md", text) == goals
+
+
+@pytest.mark.parametrize("line", [
+    GOOD,
+    "- **Release, Loom for a few people** — open — #1 (open)",
+    "- **Finished theme** — done — #3 (done)",
+    "- **Both** — open — #3 (done), #4 (open)",
+    "- **Three** — open — #3 (open), #4 (open), #5 (open)",
+    "- **Nothing yet** — open — none filed yet",
+], ids=["open", "release", "done", "two", "three", "none"])
+def test_an_index_line_may_name_its_goals(line):
+    assert _flagged(README, _readme(line)) == []
+    assert _flagged("docs/x.md", _readme(line)) == ([line] if "#" in line else [])
+
+
+@pytest.mark.parametrize("line", [
+    "- **A** — open — #2 open",
+    "- **A** — open — #2(open)",
+    "- **A** — open — #2 (closed)",
+    "- **A** — open — #2 (open) and a sentence",
+    "- **A** — open — #2 (open),#3 (open)",
+    "- **A** — open — #2 (open)  ",
+    "- **A** — open — none filed yet, #2 (open)",
+    "- **A** — open — see #2 (open)",
+    "- **A** — open #2 (open)",
+    "- **A** — maybe — #2 (open)",
+    "- **Fix #3** — open — #2 (open)",
+    "- **Fix #3** — open — none filed yet",
+    "* **A** — open — #2 (open)",
+    "- A — open — #2 (open)",
+    "- **" + "x" * 61 + "** — open — #2 (open)",
+], ids=["no parentheses", "no space", "closed", "sentence", "no space after comma", "trailing space", "none and a goal",
+        "prefix", "no dash", "state", "number in the name", "number in a name alone", "star bullet", "no bold",
+        "long name"])
+def test_a_malformed_index_line_is_refused(line):
+    """The allowance is the form and nothing near it: a line that is almost an index line keeps its number refused."""
+    assert _flagged(README, _readme(line)) == [line]
+
+
+def test_the_readme_refuses_other_numbers():
+    intro = "The goal " + "#2" + " is listed."
+    assert _flagged(README, _readme(GOOD, intro=intro)) == [intro]
+    row = "| [x](x.md) | `a/` " + "#2" + " |"
+    assert _flagged(README, _readme(GOOD, after=row + "\n")) == [row]
+    title = "A title " + "#2"
+    assert _flagged(README, _readme(GOOD, before=title + "\n\n")) == [title]
+    assert _flagged(README, _readme(GOOD, intro=ISSUE)) == [ISSUE]
+
+
+def test_an_index_line_elsewhere_is_refused():
+    other = "- **Other theme** — open — #5 (open)"
+    assert _flagged(README, _readme(GOOD, after="\n" + other + "\n")) == [other]  # under Lanes
+    assert _flagged(README, _readme(GOOD, before=other + "\n\n")) == [other]  # above the Milestones heading
+    assert _flagged(README, "## Notes\n\n" + other + "\n\n## Milestones\n\n" + GOOD + "\n") == [other]
+
+
+@pytest.mark.parametrize("path", [
+    "README.md", "docs/modules/harness.md", "docs/modules/api.md", "docs/protocols/module-routine.md",
+    "docs/modules/sub/README.md", "docs/Modules/README.md", "CLAUDE.md",
+])
+def test_the_allowance_is_one_file(path):
+    assert _flagged(path, _readme(GOOD)) == [GOOD]
+
+
+def test_a_fenced_example_is_no_section():
+    """In the README a fence is an example: its text is no pointer, and a heading inside it opens or ends no section."""
+    example = "```\n- **A** — open — #2 (open)\n## Lanes\nsee #7\n```"
+    text = _readme(example, GOOD, intro="An example:")
+    assert _flagged(README, text) == []  # the fenced `## Lanes` did not end the section the real index line sits in
+    other = "- **C** — open — #5 (open)"
+    assert _flagged(README, "## Lanes\n\n```\n## Milestones\n```\n\n" + other + "\n") == [other]
+
+
+def test_the_index_hides_no_other_refusal():
+    """Only a bare number is allowed on an index line: an old commit hash still is one, and the other forms are refused."""
+    line = "- **Fixed in 09f414a** — open — none filed yet"
+    assert check.scan(README, _readme(line)) == [(5, ["an old commit hash"])]
+    assert check.violations(README, OWNER)
+    assert _flagged(README, _readme(GOOD, intro="Upstream cloud-custodian/cel-python" + "#114 is external.")) == []
+
+
+@pytest.mark.parametrize("name, what", [
+    (OLD_HOME, "the name of an earlier home of this repo"), (URL, "a URL into this repo's tracker"),
+], ids=["earlier-home", "url"])
+def test_an_index_keeps_the_forbidden_forms(name, what):
+    """The allowance is for the bare number alone: a milestone name that spells an earlier home of this repo, or a URL
+    into its tracker, is refused on a real index line under the Milestones heading, with or without a goal."""
+    for goals in ("#2 (open)", "none filed yet"):
+        line = f"- **{name}** — open — {goals}"
+        assert check.INDEX_LINE.match(line)
+        assert check.scan(README, _readme(line)) == [(5, [what])]
+
+
+@pytest.mark.parametrize("heading", [
+    "## Milestones-old", "## Milestones ", "## Milestones\t", "## Milestones and more", "## milestones", "##  Milestones",
+    "### Milestones", "# Milestones",
+], ids=["suffix", "space", "tab", "words", "case", "two spaces", "h3", "h1"])
+def test_only_the_exact_heading_opens(heading):
+    """The Milestones heading is matched whole, as the goal-docs test finds it: a near miss opens no section, and a near
+    miss at the second level (`## ` and more) ends the one that is open."""
+    assert _flagged(README, heading + "\n\n" + GOOD + "\n") == [GOOD]
+    if heading.startswith("## "):
+        other = "- **Other** — open — #5 (open)"
+        assert _flagged(README, "## Milestones\n\n" + GOOD + "\n\n" + heading + "\n\n" + other + "\n") == [other]
+
+
+def test_the_allowance_reads_the_one_form(monkeypatch):
+    """`scan` reads `INDEX_LINE` by name, so a second copy of the form cannot hide in it: patch the one, the allowance moves."""
+    other = "- goal #4"
+    assert _flagged(README, _readme(GOOD, other)) == [other]
+    monkeypatch.setattr(check, "INDEX_LINE", re.compile(r"^- goal #\d+$"))
+    assert _flagged(README, _readme(GOOD, other)) == [GOOD]
+
+
 @pytest.fixture(scope="module")
 def _template(tmp_path_factory):
     """One empty repo, built once per module; tests get copies."""
@@ -267,3 +415,24 @@ def test_a_staged_old_hash_is_refused(repo):
     _stage(repo, "docs/protocols/x.md", "since 09f414a\n")
     result = _hook(repo)
     assert result.returncode == 1 and "docs/protocols/x.md:1: an old commit hash" in result.stderr
+
+
+def test_a_staged_index_is_read_in_its_file(repo):
+    """A staged index line is judged in the staged README, so one added line under the Milestones heading passes; the
+    same line in another file, and a number added under Lanes, are refused. (The citation check alone: the kinds check
+    of pre-commit would want a kind for the path.)"""
+    def staged():
+        return subprocess.run([str(_CHECK), "--staged"], cwd=repo, capture_output=True, text=True)
+
+    _stage(repo, README, _readme(GOOD))
+    assert staged().returncode == 0
+    subprocess.run(["git", "commit", "-q", "--no-verify", "-m", "legacy"], cwd=repo, check=True)
+    _stage(repo, README, _readme(GOOD, "- **Release** — open — #1 (open)"))
+    assert staged().returncode == 0
+    _stage(repo, README, _readme(GOOD, after="| x | " + "#7" + " |\n"))
+    result = staged()
+    assert result.returncode == 1 and "docs/modules/README.md:12: a bare `#N`" in result.stderr
+    _stage(repo, README, _readme(GOOD))
+    _stage(repo, "docs/modules/other.md", _readme(GOOD))
+    result = staged()
+    assert result.returncode == 1 and "docs/modules/other.md:5: a bare `#N`" in result.stderr

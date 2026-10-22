@@ -33,12 +33,15 @@ from ..contracts.runtime import Notification
 from ..safety.measures import NO_DATA, MeasureValue
 from ..storage import (
     AuditWindowUsage,
+    ChildExit,
     CycleCommandRecord,
     CycleCursor,
     CyclePage,
     CycleRecord,
     DeliveryRecord,
+    KeptSession,
     LimitTripRecord,
+    LineageRecord,
     MeasureSample,
     ObjectiveStatus,
     ObservationCursor,
@@ -259,6 +262,9 @@ class PendingStorage(StorageBackend):
             ),
         )
 
+    def query_changes(self, *, limit: int) -> list[dict[str, Any]]:
+        return self._read([], lambda real: real.query_changes(limit=limit))
+
     def describe_rollup(self, measures: dict[str, MeasureSpec]) -> RollupPlan:
         # Pure derivation -- `rollup.describe_rollup`'s own docstring: "no DB
         # access required" -- so this answers identically whether or not the
@@ -325,6 +331,9 @@ class PendingStorage(StorageBackend):
 
     def latest_audit_id(self) -> int | None:
         return self._read(None, lambda real: real.latest_audit_id())
+
+    def kept_session(self) -> KeptSession | None:
+        return self._read(None, lambda real: real.kept_session())
 
     def recoverable_proposals(self) -> dict[str, CheckpointStage]:
         return self._read({}, lambda real: real.recoverable_proposals())
@@ -469,6 +478,25 @@ class PendingStorage(StorageBackend):
 
     def get_cycle_command(self, key: str) -> CycleCommandRecord | None:
         return self._read(None, lambda real: real.get_cycle_command(key))
+
+    # --- child lineage (a parent served from here keeps its lineage in this store) ---
+
+    def record_spawn(self, record: LineageRecord) -> LineageRecord:
+        return self._require().record_spawn(record)
+
+    def update_lineage_endpoint(self, instance: str, *, handle: str, api: str | None) -> None:
+        self._require().update_lineage_endpoint(instance, handle=handle, api=api)
+
+    def get_lineage(self, instance: str) -> LineageRecord | None:
+        return self._read(None, lambda real: real.get_lineage(instance))
+
+    def query_lineage(self, *, open_only: bool = False) -> list[LineageRecord]:
+        return self._read([], lambda real: real.query_lineage(open_only=open_only))
+
+    def close_lineage(
+        self, instance: str, *, reaped_at: datetime, exit_state: ChildExit, archive: str | None = None
+    ) -> None:
+        self._require().close_lineage(instance, reaped_at=reaped_at, exit_state=exit_state, archive=archive)
 
     def get_revision(self, revision: str) -> RevisionRecord | None:
         return self._read(None, lambda real: real.get_revision(revision))

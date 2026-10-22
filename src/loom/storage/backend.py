@@ -21,17 +21,19 @@ from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
-from ..audit.ledger import AuditEntry, CheckpointStage, ModelCallTranscript
+from ..audit.ledger import SESSION_LOST, AuditEntry, CheckpointStage, LedgerOutcome, ModelCallTranscript
 from ..contracts.adapter import OnConflict
 from ..contracts.bundle import Bundle, MeasureSpec
 from ..contracts.envelope import Envelope
 from ..contracts.runtime import Notification
 from ..errors import LoomError
 from .records import (
+    ChildExit,
     CycleCommandRecord,
     CycleRecord,
     DeliveryRecord,
     LimitTripRecord,
+    LineageRecord,
     MeasureSample,
     ObjectiveStatus,
     RevisionRecord,
@@ -167,6 +169,47 @@ class AuditWindowUsage:
     tokens: int
 
 
+@dataclass(frozen=True)
+class KeptSession:
+    """The coding-agent session a bundle keeps (`inference.session: keep`), as its audit rows
+    left it: ``id`` as the agent's CLI names it; ``replied_at`` and ``replied_cycle`` are the
+    cycle clock and cycle id of the call that last got a reply in it (``None`` while none
+    has); ``cycle`` is the cycle of the newest call in it, whatever came of the call; and
+    ``failures`` is how many calls in a row, at its end, got no good reply."""
+
+    id: str
+    replied_at: datetime | None
+    replied_cycle: str | None
+    cycle: str | None
+    failures: int
+
+
+def session_after(current: KeptSession | None, entry: AuditEntry) -> KeptSession | None:
+    """The kept session once `entry` joins the ledger: what `StorageBackend.kept_session`
+    answers is this fold over every `inferred` row that named a session, kept as a row of its
+    own so that archiving the ledger (ADR 0013 §9) cannot lose it. A call the agent found
+    gone ends its session; a row naming another session begins that one, and the session it
+    replaced is not kept."""
+    named = entry.gen_ai_conversation_id
+    if entry.checkpoint_stage is not CheckpointStage.inferred or named is None:
+        return current
+    if (entry.validation_result or {}).get(SESSION_LOST):
+        return None if current is not None and current.id == named else current
+    if current is None or current.id != named:
+        current = KeptSession(named, None, None, None, 0)
+    answered = entry.outcome in (LedgerOutcome.success, LedgerOutcome.invalid)
+    return KeptSession(
+        named,
+        replied_at=entry.timestamp if answered else current.replied_at,
+        replied_cycle=entry.cycle_id if answered else current.replied_cycle,
+        cycle=entry.cycle_id,
+        failures=0 if entry.outcome is LedgerOutcome.success else current.failures + 1,
+    )
+
+
+_NO_LINEAGE = "this store handle keeps no child lineage: spawn children over a SqliteStorageBackend"
+
+
 class StorageBackend(ABC):
     """Per-bundle persistence: observation log, status (+ its append-only
     history), audit ledger, stats, notifications (+ their per-channel
@@ -272,6 +315,15 @@ class StorageBackend(ABC):
         Compacted history (ADR 0004 §12, ADR 0005 §2) is gone from the raw log — this
         serves only what the log currently holds, never resurrected from
         rollup statistics."""
+
+    @abstractmethod
+    def query_changes(self, *, limit: int) -> list[dict[str, Any]]:
+        """The newest ``limit`` observations by event time (the scan `query_observations`
+        makes with no filter), each as ``timestamp``, ``source``, ``type`` and ``fields``
+        plus ``changed_at`` and ``changed_cycle``: when, and in which cycle, its content last
+        changed. A re-read of a record that says nothing new (a polled source yields every
+        record each cycle) rewrites its ``ingested_at`` and ``cycle_id`` and keeps both of
+        these, so they say whether a record is new to a reader that saw it earlier."""
 
     @abstractmethod
     def query_cycles(self, *, before: CycleCursor | None = None, limit: int) -> CyclePage:
@@ -401,6 +453,13 @@ class StorageBackend(ABC):
         """Inference-call count (``inferred`` rows) + token sum over ``[start,
         end]`` (inclusive) — the rolling-window aggregate
         ``safety.limits.check_limits`` reads; see `AuditWindowUsage`."""
+
+    @abstractmethod
+    def kept_session(self) -> KeptSession | None:
+        """The session the bundle's model calls keep, or ``None`` when it has none (or its last
+        was found gone). Read from the store on every call, never held: a restarted Loom, or a
+        reused handle, finds the same answer. One row of its own (`session_after` writes it with
+        each ledger row), so it is not found by reading the ledger, and survives its archival."""
 
     # --- limit trips (append-only) -----------------------------------------------
     @abstractmethod
@@ -633,6 +692,36 @@ class StorageBackend(ABC):
     @abstractmethod
     def get_cycle_command(self, key: str) -> CycleCommandRecord | None:
         """The command recorded under ``key``, or ``None``."""
+
+    # --- child lineage (the parent's own store, `core.children`) ----------------------
+    # Concrete, not abstract: only a backend that keeps a parent's lineage overrides them,
+    # and a handle that answers reads alone (`api.lazy_storage.PendingStorage`) is not one.
+    def record_spawn(self, record: LineageRecord) -> LineageRecord:
+        """Append the lineage row of a child just spawned, open, and return it with its id.
+        One row per `instance` (``ValueError`` when it already has one)."""
+        raise NotImplementedError(_NO_LINEAGE)
+
+    def update_lineage_endpoint(self, instance: str, *, handle: str, api: str | None) -> None:
+        """Replace the `handle` and `api` of `instance`'s open row: a parent writes the row before
+        it starts the child (so a parent killed meanwhile leaves a row that names the child) and
+        fills in what the start returned. ``ValueError`` for an unknown or closed row."""
+        raise NotImplementedError(_NO_LINEAGE)
+
+    def get_lineage(self, instance: str) -> LineageRecord | None:
+        """The row of `instance`, open or closed, or ``None``."""
+        raise NotImplementedError(_NO_LINEAGE)
+
+    def query_lineage(self, *, open_only: bool = False) -> list[LineageRecord]:
+        """Every child ever spawned, oldest first; ``open_only`` keeps the rows not yet closed.
+        An open row is a child its parent has not reaped, not proof it lives: the runner decides that."""
+        raise NotImplementedError(_NO_LINEAGE)
+
+    def close_lineage(
+        self, instance: str, *, reaped_at: datetime, exit_state: ChildExit, archive: str | None = None
+    ) -> None:
+        """Close the open row of `instance`, once: ``ValueError`` for an unknown or already
+        closed one. `archive` names where its audit record was kept."""
+        raise NotImplementedError(_NO_LINEAGE)
 
     @abstractmethod
     def get_revision(self, revision: str) -> RevisionRecord | None:

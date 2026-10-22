@@ -132,6 +132,7 @@ def audit_event(entry: AuditEntry, storage: StorageBackend) -> tuple[str, dict[s
             "gen_ai.usage.input_tokens": entry.gen_ai_usage_input_tokens,
             "gen_ai.usage.output_tokens": entry.gen_ai_usage_output_tokens,
             "gen_ai.client.operation.duration": entry.gen_ai_client_operation_duration,
+            "gen_ai.conversation.id": entry.gen_ai_conversation_id,
             "validation_result": entry.validation_result,
         }
         assert entry.id is not None  # read back from storage -- always has a real id

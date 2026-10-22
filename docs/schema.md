@@ -20,8 +20,6 @@ reserved value of a live field, is refused when it loads, naming it; what is not
 - memory.policy <policy> has no runtime reader yet
 - memory.policy 'retrieval' has no runtime reader yet
 - memory.embed_cold: true has no runtime reader yet
-- a non-default agents section has no runtime reader yet
-- goal.objectives <label> <spelled> -- the met/expired/served lifecycle has no runtime reader yet
 - audit.archive_after has no runtime reader yet
 - audit.erasure <erasure> has no runtime reader yet
 - capability <method> <unread> has no runtime reader yet
@@ -243,7 +241,7 @@ small on-device model's context budget. See DESIGN.md §11.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `adapters` | `list[AdapterConfig]` | `[]` |  |
-| `agents` | `AgentsSpec` | all defaults | Parent-side policy for child agents this bundle may spawn (depth/width caps + alias -> ChildRef). The child's own bundle stays the base truth for its goal/measures/capabilities; this is restriction only. Anything but the default is refused at load until the engine runtime (spawn_agent, lineage, reaping) is built. |
+| `agents` | `AgentsSpec` | all defaults | Parent-side policy for child agents this bundle may spawn (depth/width caps + alias -> ChildRef). The child's own bundle stays the base truth for its goal/measures/capabilities; this is restriction only. |
 | `audit` | `AuditConfig` | all defaults |  |
 | `behavior` | `BehaviorSpec` | required |  |
 | `capabilities` | `list[Capability]` | `[]` |  |
@@ -572,6 +570,7 @@ Provider abstraction over an OpenAI-compatible interface.
 | `location` | `Locality` | `"remote"` | Enforced guardrail; 'local' admits only known-local providers ('local', 'mlx'). Under 'host' the host's own transport states this instead (`HostTransport.locality`) -- a disagreement is refused before any cycle, never trusted blind (ADR 0012). |
 | `model` | `str \| None` | `null` | Required for every provider except 'host', where the host supplies the model; when given there anyway, it is only a ledger label (the request-model name `run_cycle` records), never resolved locally. |
 | `provider` | `str` | required | 'local', 'anthropic', 'openai', 'host' (the host embedding Loom supplies the model and transport, ADR 0012), ... |
+| `session` | `SessionMode` | `"fresh"` | 'fresh' makes every cycle a stateless call. 'keep' resumes the agent's own last session each cycle and sends it only what arrived since; only the coding-agent providers ('claude-cli', 'codex-cli') keep one, any other is refused at load, and so is one whose `audit.payloads` keeps no model text. |
 | `structured_output` | `StructuredOutputMode` | `"prompt_fallback"` | Generation method; mapped per provider. Only `prompt_fallback` has a runtime reader; the others are refused at load. |
 
 ## IngestSpec
@@ -815,8 +814,8 @@ See DESIGN.md §5.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `condition` | `str` | required | CEL over {m, state, now}; the single source of truth for any threshold. |
-| `deadline` | `Duration \| None` | `null` | Terminal-only expiry horizon relative to activation; resolved to an absolute UTC deadline once by the engine. Past it unmet -> `expired`. Refused at load with its terminal objective. |
-| `terminal` | `bool` | `false` | Reach-once achievement (retire on met) vs invariant maintain (default). `true` is refused at load until the lifecycle ships. |
+| `deadline` | `Duration \| None` | `null` | Terminal-only expiry horizon relative to activation; resolved to an absolute UTC deadline once by the engine, keyed by `condition`. Past it unmet -> `expired`. |
+| `terminal` | `bool` | `false` | Reach-once achievement (retire on met) vs invariant maintain (default). |
 
 ## ObjectiveSpec
 
@@ -1058,6 +1057,15 @@ Last N observations verbatim, time-ordered. No summarization, no search.
 | `policy` | `Literal` | required |  |
 | `token_budget` | `int` | `8000` | Max tokens the per-cycle assembled context may occupy. Local-first conservative default, deliberately not model-maxed. |
 | `window` | `int` | `50` | How many recent observations to keep. |
+
+## SessionMode
+
+**Enum:** Whether a coding-agent model keeps one conversation across a bundle's cycles.
+
+**Values:**
+
+- `fresh` = `fresh` — every cycle is a stateless call
+- `keep` = `keep` — a cycle after the first resumes the agent's own last session
 
 ## Severity
 

@@ -12,10 +12,10 @@ from __future__ import annotations
 
 import os
 from abc import ABC, abstractmethod
-from typing import Sequence
+from typing import ClassVar, Sequence
 
-from ..contracts.bundle import InferenceConfig
-from .types import Completion, Message
+from ..contracts.bundle import InferenceConfig, SessionMode
+from .types import Completion, Message, SessionRef
 
 #: Providers with a well-known OpenAI-compatible base URL. Deliberately short —
 #: anything else (local mlx_lm.server, vLLM, a self-hosted proxy) states its
@@ -44,7 +44,13 @@ MLX_PROVIDER = "mlx"
 
 class ChatTransport(ABC):
     """Messages in, one :class:`Completion` out. Implementations are async —
-    network and subprocess I/O is where asyncio earns its place."""
+    network and subprocess I/O is where asyncio earns its place.
+
+    ``keeps_sessions`` is whether the transport can serve a call made in a kept session
+    (``complete(..., session=SessionRef(...))``): the two coding-agent CLIs can, nothing
+    else is ever passed one."""
+
+    keeps_sessions: ClassVar[bool] = False
 
     @abstractmethod
     async def complete(
@@ -53,9 +59,14 @@ class ChatTransport(ABC):
         *,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        session: SessionRef | None = None,
     ) -> Completion:
         """Return the model's reply. Raise :class:`~loom.inference.types.TransportError`
-        on failure — never return a half-result."""
+        on failure — never return a half-result. With a ``session`` (only a transport that
+        ``keeps_sessions`` takes one) the call continues the session ``session.id`` names,
+        or begins one; ``messages`` then carry only what the session has not seen, and the
+        reply names its session (:attr:`Completion.session`). A session that cannot be
+        resumed raises :class:`~loom.inference.types.SessionLost`."""
 
     async def aclose(self) -> None:
         """Release transport resources. Default: nothing to release."""
@@ -84,7 +95,7 @@ def build_transport(config: InferenceConfig, *, api_key: str | None = None) -> C
     if config.provider == CODEX_PROVIDER:
         from .codex import CodexCliTransport
 
-        return CodexCliTransport(model=config.model)
+        return CodexCliTransport(model=config.model, for_session=config.session is SessionMode.keep)
 
     if config.provider == CLAUDE_PROVIDER:
         from .claude import ClaudeCliTransport

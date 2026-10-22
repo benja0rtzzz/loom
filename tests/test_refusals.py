@@ -81,16 +81,6 @@ _REFUSED = [
         "embed_cold",
         _UNREAD,
     ),
-    ("agents_children", {"agents": {"children": {"c": _CHILD}}}, "agents", _UNREAD),
-    ("agents_max_depth", {"agents": {"max_depth": 2}}, "agents", _UNREAD),
-    ("agents_max_children", {"agents": {"max_children": 3}}, "agents", _UNREAD),
-    ("objective_terminal", _goal(terminal=True), "'done' terminal: true", _UNREAD),
-    (
-        "objective_deadline",
-        _goal(terminal=True, deadline="30d"),
-        "'done' terminal: true + deadline",
-        _UNREAD,
-    ),
     ("audit_archive_after", {"audit": {"archive_after": "90d"}}, "audit.archive_after", _UNREAD),
     ("audit_erasure", {"audit": {"erasure": "surface"}}, "audit.erasure 'surface'", _UNREAD),
     ("cap_reference", {"capabilities": [_cap(reference="x.md")]}, "'x' reference", _UNREAD),
@@ -158,7 +148,12 @@ def test_unhonored_spelling_refused(overrides, spelling, tail):
         {"memory": {"policy": "rolling_window", "window": 10}},
         {"agents": {}},
         {"agents": {"max_depth": 1, "max_children": 1, "children": {}}},
+        {"agents": {"children": {"c": _CHILD}}},
+        {"agents": {"max_depth": 2}},
+        {"agents": {"max_children": 3}},
         _goal(terminal=False),
+        _goal(terminal=True),
+        _goal(terminal=True, deadline="30d"),
         {"audit": {"archive_after": None, "erasure": "none"}},
         {"capabilities": [_cap(reference=None, secret_ref=None)]},
         {"storage": {"secret_ref": None, "options": {"path": "a.db"}}},
@@ -171,7 +166,12 @@ def test_unhonored_spelling_refused(overrides, spelling, tail):
         "rolling_window",
         "agents_empty",
         "agents_explicit_default",
+        "agents_children",
+        "agents_max_depth",
+        "agents_max_children",
         "objective_invariant_mapping",
+        "objective_terminal",
+        "objective_deadline",
         "audit_explicit_default",
         "capability_no_refs",
         "storage_options_path",
@@ -187,10 +187,10 @@ def test_every_refusal_is_reported_at_once():
     # One load names every offender, so a stranger fixes a bundle in one pass.
     with pytest.raises(ValidationError) as exc:
         Bundle.model_validate(
-            _raw(memory={"policy": "retrieval"}, agents={"max_depth": 2})
+            _raw(memory={"policy": "retrieval"}, audit={"archive_after": "90d"})
         )
     msg = str(exc.value)
-    assert "memory.policy 'retrieval'" in msg and "agents section" in msg
+    assert "memory.policy 'retrieval'" in msg and "audit.archive_after" in msg
 
 
 # --- adapter contract refusals (ADR 0007 §7) -------------------------------------

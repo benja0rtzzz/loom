@@ -123,7 +123,8 @@ total = 157
 globs = ["clients/**"]
 unit = "lines"
 per_file = 408
-total = 864
+total = 1264
+docstring_lines = 15
 
 [kind.config]
 globs = [".gitignore", "**/pyproject.toml", ".github/**/*.yml", ".claude/settings.json"]
@@ -146,7 +147,7 @@ total = 108
 globs = ["tests/bundles/*.yaml"]
 unit = "lines"
 per_file = 258
-total = 1179
+total = 1579
 code = false
 
 [kind.fixture]

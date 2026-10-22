@@ -1,0 +1,33 @@
+# Loom bundle -- the DEV LOOP, a reviewer: a child of bundle.devloop.yaml, spawned only where a stored verdict says `review: needed`.
+# It is the blind judge (.claude/agents/loom-judge.md, docs/protocols/judge-protocol.md) over one unit's commit, read-only: the
+# handler (src/loom_devloop/reviewer.py) picks the unit from the parent's log, never from this model, makes a scratch worktree of the
+# unit's commit and reports the findings to the parent. This model only asks for the review once.
+name: devloop-reviewer
+schema_version: v1
+
+goal:
+  objectives:
+    idle: "m.requests == 0"
+
+measures:
+  requests: {aggregation: count, filter: "type == 'review_request'", default: 0}
+
+behavior:
+  directive: >-
+    You are a dev-loop reviewer. When a review_request is in the recent observations, propose `judge` once, with no parameter.
+    Propose nothing else.
+
+adapters:
+  - name: inbox
+    trigger: {mode: push}
+    normalize: {mode: passthrough, type_from: "$.kind"}
+
+capabilities:
+  - method: judge
+    risk: mutating
+    approval: auto
+    params_schema: {type: object, properties: {}, additionalProperties: false}
+    handler: loom_devloop.reviewer:judge
+
+inference: {provider: claude-cli, model: haiku, structured_output: prompt_fallback, session: keep}
+limits: {max_calls: 20, window: 1d}
