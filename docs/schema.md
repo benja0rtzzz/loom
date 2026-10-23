@@ -85,7 +85,7 @@ reserved value of a live field, is refused when it loads, naming it; what is not
 The `agents:` entry — parent-side child policy only. Depth
 and width are the tree-shape caps: `max_depth` bounds subtree generations
 below this bundle (the engine min-composes it down the lineage: `remaining =
-min(parent_remaining - 1, own_max_depth)` — runtime work); `max_children`
+min(parent_remaining - 1, own_max_depth)`); `max_children`
 bounds concurrent live children. `children` is alias -> `ChildRef`; the alias
 is a bare identifier (so it can be referenced elsewhere, e.g. instance
 namespacing/tags) and is collision-safe by dict construction — no separate
@@ -95,9 +95,9 @@ duplicate check needed, unlike the list-shaped `adapters`/`capabilities`.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `children` | `dict[str, ChildRef]` | `{}` | alias -> ChildRef. Alias is a bare identifier, collision-safe by dict construction. |
-| `max_children` | `int` | `1` | Max concurrent live children this bundle may spawn. |
-| `max_depth` | `int` | `1` | Subtree generations below this bundle. Engine min-composes down the lineage: remaining = min(parent_remaining - 1, own_max_depth). |
+| `children` | `dict[str, ChildRef]` | `{}` | alias -> ChildRef: the children this bundle may spawn, and no others. The alias is a bare identifier. |
+| `max_children` | `int` | `1` | Most children of this bundle that may be live at once; a spawn past it is refused until one is reaped. |
+| `max_depth` | `int` | `1` | Generations of children this bundle may start below itself: 1 allows children but no grandchildren. The engine min-composes it down the lineage: remaining = min(parent_remaining - 1, own_max_depth). |
 
 ## Aggregation
 
@@ -159,25 +159,26 @@ column in `keep` is legal, it just doesn't float the way `full` does.
 
 **Values:**
 
-- `context_ref` = `context_ref`
-- `model_output` = `model_output`
+- `context_ref` = `context_ref` — the id of the cycle that made the proposal: a reference, not the context text
+- `model_output` = `model_output` — the proposal as the model emitted it ({method, params, rationale}); only a `proposed` row carries it
 
 ## AuditConfig
 
 What the audit ledger keeps, not what it records. The checkpoint-stage trail
 and token-usage capture are never knobs here (ADR 0013 §7) -- a config that could
 silently drop the safety record must be unrepresentable. Erasure is content-level
-only (never row-level), per-surface, and v1 records intent only (ADR 0008 §3).
+only (never row-level) and per-surface; no key exists, so only `none` loads
+(ADR 0008 §3).
 
 **Fields:** (named as a bundle spells them)
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `archive_after` | `Duration \| None` | `null` | Horizon after which ledger rows move to the cold archive. None (default) keeps rows hot indefinitely. Archived, never deleted -- the same rule OnFull.compact already follows for the audit log. Refused at load until honored. |
-| `erasure` | `ErasureScope` | `"none"` | Scope of content erasure in the audit ledger. `none` (default) disables erasure; `surface` enables per-surface erasure (requires payloads `full` or `custom`). `surface` is refused at load until per-surface keys ship. |
-| `keep` | `list[AuditColumn] \| None` | `null` | Which AuditColumn(s) to keep -- valid, and required, only when `payloads` is `custom` (either alone is a load error). Duplicate members are rejected. Naming every current AuditColumn here is legal, but `keep` is pinned to its spelled columns while `full` floats with the payload vocabulary -- they diverge if that vocabulary grows. |
-| `payloads` | `AuditPayloads` | `"full"` | `full` keeps model_output/context_ref blobs (the SFT corpus / Owner-Profile feedstock); `lean` keeps metadata + gen_ai.* columns only, for surfaces where storing model text is unwanted; `custom` keeps exactly the columns named in `keep`, no more, no less. |
-| `transcripts` | `bool` | `false` | Keep each model-call attempt's exact prompt and answer text, queryable and keyed to its own `inferred` ledger row -- never loaded wholesale. Off by default: prompts are large and can hold personal data. `true` requires `payloads` to keep model text (`full`, or `custom` with `model_output` in `keep`) -- a load error otherwise, same cross-field pattern as `erasure: surface` requiring payloads that keep content. |
+| `archive_after` | `Duration \| None` | `null` | Reserved: refused at load when set, because nothing archives on a schedule. Rows stay hot, and `storage.retention.on_full: compact` archives settled ones only when the store is over its cap. |
+| `erasure` | `ErasureScope` | `"none"` | Scope of content erasure in the audit ledger. `none` (default) disables erasure and is the only live value; `surface` is refused at load until per-surface keys exist (it would also need payloads `full` or `custom`). |
+| `keep` | `list[AuditColumn] \| None` | `null` | The payload columns kept under `custom`, at least one and none twice. Required with `custom` and refused with any other `payloads` (either alone is a load error). |
+| `payloads` | `AuditPayloads` | `"full"` | Which of the two payload columns each ledger row keeps: `model_output` (the proposal as the model emitted it, stored on its `proposed` row) and `context_ref` (the id of the cycle that made it). `full` keeps both; `lean` drops both and keeps stage, outcome, validation result, usage and cycle id; `custom` keeps exactly the columns named in `keep`. Refused at load: a `human` or `parent` capability, or `inference.session: keep`, with `model_output` dropped (a release reads the proposal back); an export row naming a dropped column. |
+| `transcripts` | `bool` | `false` | Keep each model-call attempt's exact prompt and answer text, queryable and keyed to its own `inferred` ledger row -- never loaded wholesale. Off by default: prompts are large and can hold personal data. `true` requires `payloads` to keep model text (`full`, or `custom` with `model_output` in `keep`) -- a load error otherwise. |
 
 ## AuditPayloads
 
@@ -189,9 +190,9 @@ member is a curated middle, never "keep nothing": `lean` still keeps metadata +
 
 **Values:**
 
-- `custom` = `custom` — attribute selection over AuditColumn, named in AuditConfig.keep
-- `full` = `full` — model_output/context_ref kept -- the SFT corpus / Owner-Profile feedstock
-- `lean` = `lean` — metadata + gen_ai.* columns only -- no stored model text
+- `custom` = `custom` — the AuditColumn members named in AuditConfig.keep are kept, the rest dropped
+- `full` = `full` — model_output and context_ref kept: what an export reads
+- `lean` = `lean` — model_output and context_ref dropped: no model text stored
 
 ## AuthSpec
 
@@ -295,41 +296,40 @@ breaker counts (ADR 0013 §5).
 
 **Values:**
 
-- `approved` = `approved`
-- `executed` = `executed`
-- `failed` = `failed`
-- `inferred` = `inferred`
-- `proposed` = `proposed`
-- `validated` = `validated`
+- `approved` = `approved` — approval is given, by the gate or a release, and the handler is about to run
+- `executed` = `executed` — the handler ran, and its result passed the capability's `returns` when one is declared
+- `failed` = `failed` — the proposal was invalid or denied, or the handler or its result failed; `outcome` says which
+- `inferred` = `inferred` — one model-call attempt, not a proposal stage; `outcome` carries the reply's verdict
+- `proposed` = `proposed` — the model's proposal, written before anything checks it
+- `validated` = `validated` — the registry accepted it; a parked proposal gets a second row with outcome `pending`
 
 ## ChildApproval
 
 **Enum:** A per-method approval floor a parent may impose on a child's own capability
-(`ChildRef.approval`). `auto` is deliberately unrepresentable here — a
-parent-imposed override is a restriction, and the widest one may grant is
-`parent` (its own sign-off), never a bypass of approval entirely. Excluding
-`auto` from the *type* (rather than validating it away from `ApprovalMode`)
-makes the worst-case widening structurally impossible to express.
+(`ChildRef.approval`); the child keeps its own approval for the method when that is
+stricter. `auto` is deliberately unrepresentable here — a parent-imposed override
+is a restriction, and the widest one may grant is `parent`, never a bypass of
+approval entirely. Excluding `auto` from the *type* (rather than validating it away
+from `ApprovalMode`) makes the worst-case widening structurally impossible to
+express.
 
 **Values:**
 
-- `deny` = `deny`
-- `human` = `human`
-- `parent` = `parent`
+- `deny` = `deny` — the proposal is rejected
+- `human` = `human` — the proposal waits for a person's release
+- `parent` = `parent` — the proposal waits for a release, as under `human`; nothing routes it to the parent
 
 ## ChildPersistence
 
-**Enum:** Whether a child's own state survives a reap. `ephemeral` (default) — the
-child's instance state (memory, storage) does not outlive it. `persistent` —
-it does, keyed by instance namespace (child name + alias + tag-or-spawn-id) so
-a later spawn under the same identity resumes it. Either way the audit ledger
-is archived on reap, never deleted (ADR 0013 §9) — persistence here is about the
-child's *working* state, not its audit trail.
+**Enum:** Whether a child's own working state survives a reap; its audit record is
+archived on reap either way, never deleted (ADR 0013 §9). The state of a child
+lives in its own folder, named by its alias and then by the spawn's `tag` or, with
+no tag, by a fresh instance id.
 
 **Values:**
 
-- `ephemeral` = `ephemeral`
-- `persistent` = `persistent`
+- `ephemeral` = `ephemeral` — the child's folder is deleted after its audit record is archived
+- `persistent` = `persistent` — the folder is kept; a spawn that names the same tag reopens it, one without a tag starts a new folder
 
 ## ChildRef
 
@@ -338,35 +338,34 @@ own bundle (referenced by `bundle`) stays the base truth for its goal,
 measures, capabilities, etc.; this model only carries the *restriction* the
 parent additionally imposes, never a second copy of the child's own config.
 
-`kind` is a discriminator, defaulted to (and today the only variant) `bundle`
-— TieredMemory-style: present from day one so a future non-bundle child kind
-slots in behind `Field(discriminator="kind")` without a breaking change, but
-not yet wired as a `Union` since there is only the one variant.
+`kind` is a discriminator with one value, `bundle`, which nothing reads: it is
+present from day one so a non-bundle child kind can be added without a breaking
+change.
 
-Validation split: what's checked here, at the *parent's*
-load time, is shape only — identifiers, durations, CEL syntax, bounds, caps.
-Everything that needs the child's own bundle (the `revision` pin matching,
-`deny`/`approval` keys existing in the child's registry) is spawn/dry-spawn-time
-work — this model does not and cannot check it without loading the
-child. Monotonicity — a delta may tighten, never widen — is the invariant
-throughout: `deny` only adds restrictions, `approval` cannot express `auto`,
-and `extra_condition` is AND-composed with the child capability's own
+Validation split: this model checks shape only — identifiers, durations, CEL
+syntax, bounds, caps. Everything that needs the child's own bundle (the file
+loading, the `revision` pin matching, `deny`/`approval` keys naming a capability the
+child has, `extra_condition` and `instructions` leaving a valid bundle) is checked
+when the parent loads through `load_bundle`, which composes every declared child,
+and again at each spawn. Monotonicity — a delta may tighten, never widen — is the
+invariant throughout: `deny` only adds restrictions, `approval` cannot express
+`auto`, and `extra_condition` is AND-composed with the child capability's own
 condition (AND can only tighten), all by construction, not by a runtime check.
 
 **Fields:** (named as a bundle spells them)
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `approval` | `dict[str, ChildApproval]` | `{}` | method -> tightened approval floor the parent imposes, overriding the child's own declared floor for that method. `auto` is unrepresentable by the value type (see ChildApproval). |
-| `bundle` | `str` | required | Ref to the child's own bundle declaration — the one grant the parent makes. Resolved at spawn time; opaque here. |
-| `deny` | `list[str]` | `[]` | Capability methods the parent additionally denies the child, beyond the child's own registry. Restriction-only: existence in the child's registry is checked at spawn time. |
-| `extra_condition` | `str \| None` | `null` | CEL, AND-composed with the child capability's own condition at spawn time (AND can only tighten). Syntax-checked here; its measure references live in the child's own namespace, so they resolve at spawn time, not against this parent bundle's measures. |
-| `instructions` | `list[str]` | `[]` | Bounded strings appended to the child's own BehaviorSpec.principles at spawn — steering only, never a hard rule. Caps mirror BehaviorSpec. |
-| `kind` | `Literal` | `"bundle"` |  |
-| `on_parent_exit` | `OnParentExit` | `"reap"` | What happens to this child when the parent's own cycle ends. |
-| `persistence` | `ChildPersistence` | `"ephemeral"` | Whether the child's own working state survives a reap. The audit ledger is archived on reap either way, never deleted. |
-| `revision` | `str \| None` | `null` | Optional content-hash pin against the child Bundle.revision; checked for a match at spawn time, not here (needs the child bundle loaded). |
-| `ttl` | `Duration \| None` | `null` | Time-to-live before the child is automatically reaped. None = unbounded (governed only by on_parent_exit/max_children). |
+| `approval` | `dict[str, ChildApproval]` | `{}` | method -> approval floor for that capability of the child: the stricter of this and the child's own approval applies. Each key must be a method the child declares. `auto` cannot be spelled. |
+| `bundle` | `str` | required | Path of the child's own bundle file, resolved beside the parent's file; a path that leaves that folder is refused. The file is loaded and composed when the parent loads and again at each spawn, so a child that does not load, or does not stay valid under this entry's restrictions, refuses the parent. |
+| `deny` | `list[str]` | `[]` | Capability methods removed from the child's registry. Each must be a method the child declares, checked when the parent loads and at each spawn. |
+| `extra_condition` | `str \| None` | `null` | CEL, joined with AND to the condition of every capability the child keeps, those without one included, so it can only tighten. Its syntax is checked here; its `m.<name>` references resolve against the child's own measures when the parent loads and at each spawn. |
+| `instructions` | `list[str]` | `[]` | Lines appended to the child's own `behavior.principles` at spawn: steering only, never a hard rule. At most 25 of at most 240 characters, and the child's own principles count toward the same 25. |
+| `kind` | `Literal` | `"bundle"` | The kind of child. `bundle` is the only one, and nothing reads it: it is reserved so another kind can be added later. |
+| `on_parent_exit` | `OnParentExit` | `"reap"` | What happens to this child when the parent's own cycle ends: `reap` stops it, `detach` leaves it running. |
+| `persistence` | `ChildPersistence` | `"ephemeral"` | Whether the child's own working state survives a reap: `ephemeral` deletes it after the audit record is archived, `persistent` keeps it, and a spawn that names the same `tag` reopens it. The audit record is archived on reap either way, never deleted. |
+| `revision` | `str \| None` | `null` | Optional pin: must equal the child bundle's derived `revision`, checked when the parent loads and at each spawn. A child whose file changed since is refused. |
+| `ttl` | `Duration \| None` | `null` | How long after its spawn the child may live. A child past it is stopped at the next cycle boundary or spawn attempt, not by a timer. None sets no limit. |
 
 ## Duration
 
@@ -383,49 +382,45 @@ entities the cycle touches.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `entity_key` | `str` | required | Field/expression identifying the entity to key state by (a reference into the envelope; resolved at dry-spawn). |
-| `max_entities` | `int` | `1000` | Cap on distinct tracked entities. |
-| `policy` | `Literal` | required |  |
-| `token_budget` | `int` | `8000` | Max tokens the per-cycle assembled context may occupy. Local-first conservative default, deliberately not model-maxed. |
+| `entity_key` | `str` | required | Reserved: the `entity` policy is refused at load, so this is never read. Meant to name what identifies the entity each observation belongs to. |
+| `max_entities` | `int` | `1000` | Reserved: the `entity` policy is refused at load, so this is never read. Meant as the cap on distinct tracked entities. |
+| `policy` | `Literal` | required | Selects this policy, which is refused at load: no per-entity memory exists. |
+| `token_budget` | `int` | `8000` | Reserved: the `entity` policy is refused at load, so this is never read. Meant as the cap, in estimated tokens, on the memory block; a negative value is refused. |
 
 ## ErasureScope
 
 **Enum:** Scope of erasure in the audit ledger. Content-level only, never row-level.
-Per-surface keys (ADR 0008 §3) determine which surfaces are erasable; the bundle
-author sets the scope via this field. v1 records intent only — no key exists yet
-(forward compatibility, ADR 0008).
+Per-surface keys (ADR 0008 §3) would determine which surfaces are erasable; none
+exist, so `surface` is refused at load and `none` is the only live value.
 
 **Values:**
 
 - `none` = `none` — erasure disabled; content preserved indefinitely
-- `surface` = `surface` — **reserved**, refused at load; content erasable per surface; requires payloads full|custom
+- `surface` = `surface` — **reserved**, refused at load; no per-surface key exists to erase with; it would also need payloads full|custom
 
 ## ExportColumn
 
-**Enum:** The audit row's queryable columns, derived 1:1 from `AuditEntry`
-(`src/loom/audit/ledger.py`) -- excluding `id` (internal SQLite rowid, not a
-queryable column) and the ledger's internal reservation column, which
-is not yet queryable and confined to the audit module. The four `gen_ai.*`
-members reuse the ledger's own column-name constants rather than
-re-spelling the OTel dotted strings -- no second source of truth for that
-vocabulary. `gen_ai_provider_name` (ADR 0013 §3) is not yet among
-them: wiring a fifth member through `export/engine.py`'s exhaustive
-per-column getters is outside this unit's authorized paths.
+**Enum:** The audit-ledger columns an export row may name. Left out: the row id, the erasure
+key (reserved), `gen_ai.provider.name`,
+`gen_ai.client.operation.duration`, `gen_ai.conversation.id` and `cycle_id`
+(each export line carries the cycle id as `loom.cycle_id` in its `meta` anyway). The
+four `gen_ai.*` members are spelled with the ledger's own dotted column names,
+which `audit/ledger.py` defines, so there is no second source for that vocabulary.
 
 **Values:**
 
-- `checkpoint_stage` = `checkpoint_stage`
-- `context_ref` = `context_ref`
-- `gen_ai_request_model` = `gen_ai.request.model`
-- `gen_ai_response_model` = `gen_ai.response.model`
-- `gen_ai_usage_input_tokens` = `gen_ai.usage.input_tokens`
-- `gen_ai_usage_output_tokens` = `gen_ai.usage.output_tokens`
-- `model_output` = `model_output`
-- `outcome` = `outcome`
-- `proposal_id` = `proposal_id`
-- `timestamp` = `timestamp`
-- `token_usage` = `token_usage`
-- `validation_result` = `validation_result`
+- `checkpoint_stage` = `checkpoint_stage` — the stage the row records
+- `context_ref` = `context_ref` — on a proposal's rows, the id of the cycle that made the proposal (a release keeps it): a reference, not text; empty on a model-call row and when the audit policy drops it
+- `gen_ai_request_model` = `gen_ai.request.model` — the model a call asked for, on a model-call row
+- `gen_ai_response_model` = `gen_ai.response.model` — the model that answered, on a model-call row
+- `gen_ai_usage_input_tokens` = `gen_ai.usage.input_tokens` — prompt tokens the call used, on a model-call row
+- `gen_ai_usage_output_tokens` = `gen_ai.usage.output_tokens` — answer tokens the call used, on a model-call row
+- `model_output` = `model_output` — the proposal as the model emitted it ({method, params, rationale}); only a `proposed` row carries it
+- `outcome` = `outcome` — how the row's step ended (LedgerOutcome): set on a failed, executed, parked or model-call row, empty on the rest
+- `proposal_id` = `proposal_id` — ties the rows of one proposal together; a model call has its own
+- `timestamp` = `timestamp` — when the row was written (UTC, ISO 8601)
+- `token_usage` = `token_usage` — the provider's usage payload, on a model-call row
+- `validation_result` = `validation_result` — detail the stage recorded: validation errors, the handler's result or error, or who released it
 
 ## ExportFormat
 
@@ -436,38 +431,37 @@ a template language.
 
 **Values:**
 
-- `prompt_completion` = `prompt_completion` — JSONL {prompt, completion, meta}
+- `prompt_completion` = `prompt_completion` — one JSON object per line: {prompt, completion, meta}
 
 ## ExportProjection
 
 One named SFT projection over the audit ledger (ADR 0009) -- to the audit
 ledger what a `MeasureSpec` is to the observation log: named, declarative,
-declared in the bundle, evaluated by core. The exporter engine (JSONL
-emission, provenance stamping) that turns this into a dataset is a separate
-unit (`src/loom/export/engine.py`); this only declares the projection.
+declared in the bundle, evaluated by core. `python -m loom.export <bundle> <name>`
+reads the ledger and writes the JSONL; nothing else runs a projection.
 
 **Fields:** (named as a bundle spells them)
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `format` | `ExportFormat` | `"prompt_completion"` | On-disk shape; closed vocabulary, grows additively (ADR 0009 §2). |
-| `row` | `ExportRow` | required |  |
+| `format` | `ExportFormat` | `"prompt_completion"` | The shape of each exported line. `prompt_completion` (one JSON object per line: prompt, completion, meta) is the only one; the vocabulary grows additively (ADR 0009 §2). |
+| `row` | `ExportRow` | required | Which ledger column each line's `prompt`, `completion` and `meta` read. |
 | `where` | `ExportWhere` | all defaults | Row filter; default = no filter (every row). |
 
 ## ExportRow
 
 Verbatim column mapping for one export projection (ADR 0009 §2) -- no
-templating, only a `ExportColumn` per output position. `prompt`/`completion`
+templating, only an `ExportColumn` per output position. `prompt`/`completion`
 are the SFT pair; `meta` carries any additional columns alongside them
-(duplicates rejected).
+(duplicates rejected). No column holds prompt text: `context_ref` is the proposing cycle's id.
 
 **Fields:** (named as a bundle spells them)
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `completion` | `ExportColumn` | required |  |
-| `meta` | `list[ExportColumn]` | `[]` |  |
-| `prompt` | `ExportColumn` | required |  |
+| `completion` | `ExportColumn` | required | The column written as each line's `completion`, in the same form as `prompt`. Refused at load when it names a payload column the audit policy drops. |
+| `meta` | `list[ExportColumn]` | `[]` | Further columns written under `meta`, by column name, as typed values (a JSON column stays an object). Each line's `meta` also carries six `loom.*` keys Loom always adds: bundle, revision, proposal id, projection, export time and cycle id. A column listed twice, or one the audit policy drops, is refused at load. |
+| `prompt` | `ExportColumn` | required | The column written as each line's `prompt`, as stored text: a JSON column (`model_output`, `validation_result`, `token_usage`) as its JSON text, an empty one as null. Refused at load when it names a payload column the audit policy drops. |
 
 ## ExportWhere
 
@@ -484,8 +478,8 @@ it joins additively once that capture exists.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `checkpoint_stage` | `list[CheckpointStage] \| None` | `null` |  |
-| `outcome` | `list[LedgerOutcome] \| None` | `null` |  |
+| `checkpoint_stage` | `list[CheckpointStage] \| None` | `null` | Keep only rows at these stages, none listed twice. Unset keeps every stage. Only a `proposed` row carries `model_output`. |
+| `outcome` | `list[LedgerOutcome] \| None` | `null` | Keep only rows with these outcomes, none listed twice. Unset keeps every row; a set filter drops the rows that carry no outcome, such as `proposed` rows. |
 
 ## ExtractorCascade
 
@@ -605,13 +599,13 @@ per ADR 0007 §3 — a rule stated at every call site becomes a type.
 
 **Values:**
 
-- `handler_error` = `handler_error`
-- `invalid` = `invalid`
-- `invalid_result` = `invalid_result`
-- `pending` = `pending`
-- `rejected` = `rejected`
-- `success` = `success`
-- `transport_error` = `transport_error`
+- `handler_error` = `handler_error` — the handler raised
+- `invalid` = `invalid` — the proposal failed validation; on an `inferred` row, the reply was rejected
+- `invalid_result` = `invalid_result` — the handler's result broke the capability's `returns` schema
+- `pending` = `pending` — parked: the proposal waits for a human or parent release
+- `rejected` = `rejected` — the gate denied the proposal
+- `success` = `success` — the handler ran and returned; on an `inferred` row, the reply was accepted
+- `transport_error` = `transport_error` — a model call produced no reply
 
 ## Limits
 
@@ -636,9 +630,9 @@ per-method Limits this would need.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `max_calls` | `int \| None` | `null` |  |
-| `max_tokens` | `int \| None` | `null` |  |
-| `window` | `str` | `"1d"` |  |
+| `max_calls` | `int \| None` | `null` | Cap on the model calls of the trailing `window`. Every attempt counts, a retry or a failed one included; a capability the model proposes does not. Reaching it stops model calls until the window rolls on. Unset sets no call cap. |
+| `max_tokens` | `int \| None` | `null` | Cap on the tokens the model calls of the trailing `window` may use, prompt and answer together, as the provider reports them (a call that reports none adds nothing). Reaching it stops model calls until the window rolls on. Unset sets no token cap. |
+| `window` | `str` | `"1d"` | The trailing span `max_calls` and `max_tokens` count over; it rolls with the clock, so a tripped breaker resumes once old calls leave it. It also sets how recent a settled audit row must be to stay out of the cold archive. |
 
 ## Locality
 
@@ -848,14 +842,14 @@ invariant objective keeps it running. See DESIGN.md §5.
 Representation-statistics capture (the LeJEPA research surface).
 
 OFF by default. Flipping ``stats`` on starts recording from that point *forward* — no
-backfill, since cycles already run un-instrumented can't be observed — and gates the
-stats read. Sampling/retention knobs land with the stats subsystem, not here.
+backfill, since cycles already run un-instrumented can't be observed. Sampling and
+retention knobs do not exist.
 
 **Fields:** (named as a bundle spells them)
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `stats` | `bool` | `false` | Record + expose per-cycle representation statistics. Off by default; enabling captures forward-only (no backfill). |
+| `stats` | `bool` | `false` | Embed each cycle's validated output (the recommendation, rationale and declared fields) and store the vector with running statistics in the store's stats table, for cycles from now on only. Nothing in Loom reads the rows back; they are queried from the store. Needs an embedder: the `loom[embeddings]` extra supplies one, and a host that passes its own to `run_cycle` needs no extra. With neither, the command-line and API loaders refuse the bundle at load, and a host's `run_cycle` refuses it before any model call. |
 
 ## OnConflict
 
@@ -878,60 +872,62 @@ Checked before each observation write. Only observations compact (roll up to
 sufficient statistics); the append-only audit log is archived to a cold file,
 never deleted (ADR 0013 §9). `grow`, and a `compact` that ends still over the cap,
 then stay quiet until the store grows another 10% of `max_bytes`; `block` refuses
-every write while over. See DESIGN.md §7.
+every observation write while over. See DESIGN.md §7.
 
 **Values:**
 
-- `block` = `block` — halt writes (raises StorageFull); no alert yet
+- `block` = `block` — refuse every observation write while at or over the cap (raises StorageFull)
 - `compact` = `compact` — roll observations past raw_window (zero when it is neither set nor derivable) up to sufficient statistics; if still over, move settled audit rows (terminal proposals older than limits.window) to a gzip'd JSONL cold file beside the store + warn to export it; if still over, warn.
 - `grow` = `grow` — ignore the cap, keep writing, warn once per 10% of cap growth
 
 ## OnParentExit
 
-**Enum:** What happens to a live child when its parent's own cycle ends. `reap`
-(default) tears the child down; `detach` lets it keep running unsupervised.
-Runtime behavior lives in the engine; this only declares the policy.
+**Enum:** What happens to a live child when its parent's own cycle ends. Reaping happens
+at cycle boundaries and spawn attempts, never on a timer; the engine holds the
+runtime behavior and this only declares the policy.
 
 **Values:**
 
-- `detach` = `detach`
-- `reap` = `reap`
+- `detach` = `detach` — the child is left running; `ttl` still stops it, and it is started again if it ended with the parent's process
+- `reap` = `reap` — the child is stopped when the parent's cycle ends, or at the next cycle start if a crash left it
 
 ## OutputField
 
 One typed field the model must fill each cycle.
 
-``description`` is dual-purpose: the instruction handed to the model for this field
-*and* the field's API doc string.
+``description`` is the instruction the model reads for this field: it goes into the
+emission schema in the format instruction.
 
 **Fields:** (named as a bundle spells them)
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `description` | `str` | required | Instruction to the model for this field; also its API doc string. |
-| `item_type` | `OutputFieldType \| None` | `null` | Element type; required when type is 'list', forbidden otherwise. |
-| `required` | `bool` | `false` | A missing/invalid required field fails the emission (cycle errored, no state change). |
-| `type` | `OutputFieldType` | required |  |
-| `values` | `list[str] \| None` | `null` | Allowed values; required when type is 'enum', forbidden otherwise. |
+| `description` | `str` | required | The instruction the model reads for this field, sent as the field's `description` in the emission schema. |
+| `item_type` | `OutputFieldType \| None` | `null` | The element type of an `array` field, one of `string`, `integer`, `number`, `boolean` or `date` (not `array` or `enum`); required for `array` and refused for any other type. |
+| `required` | `bool` | `false` | Whether the field must be present. A field that is present must match its type either way (null does not), and a key no field declares is invalid. An invalid emission is re-asked up to `max_retries` times, then the cycle ends errored and none of its proposals run. |
+| `type` | `OutputFieldType` | required | The field's type: `string`, `integer`, `number`, `boolean`, `enum`, `array` or `date`. An emission whose value is another type is invalid and re-asked. |
+| `values` | `list[str] \| None` | `null` | The allowed values of an `enum` field; required for `enum` and refused for any other type. |
 
 ## OutputFieldType
 
-**Enum:** Closed type vocabulary for a declared output field.
+**Enum:** Closed type vocabulary for a declared output field, spelled as `params_schema`
+spells JSON Schema types (`str`, `int`, `float`, `bool` and `list` are refused, naming
+the new spelling).
 
 Closed on purpose: every emission must be validatable and every ``out.<field>``
-projection selector typo-checkable at dry-spawn. A JSON-Schema escape hatch would be
-unbounded — unvalidatable in practice and impossible to typo-guard — so we don't open
-one (same discipline as the memory-policy union).
+selector in a notification rule checkable when the bundle loads. A JSON-Schema escape
+hatch would be unbounded — unvalidatable in practice and impossible to typo-guard — so
+we don't open one (same discipline as the memory-policy union).
 
 **Values:**
 
-- `array` = `list`
-- `boolean` = `bool`
-- `date` = `date`
-- `enum` = `enum`
-- `integer` = `int`
-- `number` = `float`
-- `string` = `str`
+- `array` = `array` — a list whose every element has the field's `item_type`
+- `boolean` = `boolean` — true or false
+- `date` = `date` — a calendar date as text, YYYY-MM-DD; a date with a time is invalid
+- `enum` = `enum` — text equal to one of the field's `values`
+- `integer` = `integer` — a whole number, written as 3 or 3.0; a boolean is not one
+- `number` = `number` — any number, a whole one included; a boolean is not one
+- `string` = `string` — text
 
 ## OutputSchema
 
@@ -948,8 +944,8 @@ Declared fields are also the domain surface the observability stats sample over.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `fields` | `dict[str, OutputField]` | `{}` | Typed fields merged onto the built-in recommendation/rationale; the key is the field name, projected to consumers as out.<name>. |
-| `max_retries` | `int` | `2` | Re-asks on an invalid emission before the cycle is parked as errored. |
+| `fields` | `dict[str, OutputField]` | `{}` | Typed fields the model fills beside the built-in `recommendation` and `rationale`. The key is the field name, a bare identifier other than those two; a notification rule reads the value as `out.<name>`. |
+| `max_retries` | `int` | `2` | Re-asks of the model after an invalid emission, each carrying the validation errors; once they are spent the cycle ends errored and none of its proposals run. Every attempt counts toward `limits.max_calls`. |
 
 ## Period
 
@@ -1014,29 +1010,29 @@ so a standing/invariant goal runs indefinitely under a fixed cap. Distinct from
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `max_bytes` | `ByteSize` | `500000000` | Tenant-wide disk circuit breaker. Accepts human sizes ('500MB'). |
-| `on_full` | `OnFull` | `"compact"` |  |
-| `raw_window` | `Duration \| None` | `null` | Keep full-resolution observations this long; beyond it they roll up to sufficient statistics (kept, bounded). None = derive from the longest `MeasureSpec.reach()` (a rolling window plus its offset, or a calendar period's length plus a day), so data a live measure still needs never rolls up; with no bounded measure, rows roll up only when an over-cap `compact` trips. |
+| `max_bytes` | `ByteSize` | `500000000` | Size cap on this bundle's one SQLite store, counting the file and its write-ahead-log files. Workspace folders and the audit archive file sit outside it. Checked before each observation write; `on_full` says what happens at or over the cap. Accepts human sizes ('500MB'). |
+| `on_full` | `OnFull` | `"compact"` | What happens when the store is at or over `max_bytes`: `compact` rolls observations up and archives settled audit rows, `block` refuses observation writes, `grow` keeps writing and warns. |
+| `raw_window` | `Duration \| None` | `null` | Keep full-resolution observations this long; beyond it they roll up to sufficient statistics (kept, bounded). None = derive from the longest `MeasureSpec.reach()` (a rolling window plus its offset, or a calendar period's length plus a day), so data a live measure still needs never rolls up; with no bounded measure, rows roll up only when an over-cap `compact` trips. A value shorter than the longest measure reach is refused at load. |
 
 ## RetrievalMemory
 
 Semantic recall — refused at load.
 
-Semantic recall over the whole observation log — the only policy that runs a
-query, so the only one with search knobs. Always uses vectors (needs a
-vector-capable backend). Recency decay matters because the log is temporal.
+Semantic recall over the whole observation log — the only policy that would run a
+query, so the only one with search knobs. It would always use vectors, and no
+backend has a vector index.
 
 **Fields:** (named as a bundle spells them)
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `fetch_k` | `int` | `40` | Candidate pool retrieved before threshold/decay. |
-| `hybrid` | `bool` | `false` | Fuse vector similarity with FTS5/BM25 keyword ranking (RRF). |
-| `policy` | `Literal` | required |  |
-| `recency_half_life` | `Duration \| None` | `null` | Exponential time-decay half-life on scores; None = pure similarity. The log is temporal, so stale-but-similar rows should sink. |
-| `score_threshold` | `float \| None` | `null` | Drop candidates below this cosine similarity. |
-| `token_budget` | `int` | `8000` | Max tokens the per-cycle assembled context may occupy. Local-first conservative default, deliberately not model-maxed. |
-| `top_k` | `int` | `12` | Final matches assembled into context. |
+| `fetch_k` | `int` | `40` | Reserved: the `retrieval` policy is refused at load, so this is never read. Meant as the candidate pool fetched before the threshold and decay. |
+| `hybrid` | `bool` | `false` | Reserved: the `retrieval` policy is refused at load, so this is never read. Meant to fuse vector similarity with keyword ranking. |
+| `policy` | `Literal` | required | Selects this policy, which is refused at load: no semantic recall exists. |
+| `recency_half_life` | `Duration \| None` | `null` | Reserved: the `retrieval` policy is refused at load, so this is never read. Meant as the half-life of an exponential time decay on scores; none would rank by similarity alone. |
+| `score_threshold` | `float \| None` | `null` | Reserved: the `retrieval` policy is refused at load, so this is never read. Meant to drop candidates below this cosine similarity. |
+| `token_budget` | `int` | `8000` | Reserved: the `retrieval` policy is refused at load, so this is never read. Meant as the cap, in estimated tokens, on the memory block; a negative value is refused. |
+| `top_k` | `int` | `12` | Reserved: the `retrieval` policy is refused at load, so this is never read. Meant as the matches assembled into context. |
 
 ## RiskTier
 
@@ -1054,9 +1050,9 @@ Last N observations verbatim, time-ordered. No summarization, no search.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `policy` | `Literal` | required |  |
-| `token_budget` | `int` | `8000` | Max tokens the per-cycle assembled context may occupy. Local-first conservative default, deliberately not model-maxed. |
-| `window` | `int` | `50` | How many recent observations to keep. |
+| `policy` | `Literal` | required | Selects this policy: the last `window` observations verbatim, with no compacted tier. |
+| `token_budget` | `int` | `8000` | Cap, in estimated tokens (characters / 4), on the memory block of a cycle's prompt: the recent observations first, then for `tiered` the compacted aggregates in what is left. The system prompt, goal and measures are outside it. With `inference.session: keep` the same cap bounds the observations that arrived since the session's last reply. Zero leaves the block empty; a negative value is refused at load. |
+| `window` | `int` | `50` | How many of the most recent observations the memory block shows verbatim, newest first, within `token_budget`: a count, not a duration. Zero shows none; a negative value is refused at load. |
 
 ## SessionMode
 
@@ -1093,12 +1089,12 @@ no way to typo-check a destination at load. See ADR 0010.
 
 ## StorageBackend
 
-**Enum:** Engine. Postgres (next) also covers Supabase + AWS RDS/Aurora — those are
-deployment flavors of Postgres, not separate backends. See DESIGN.md §7.
+**Enum:** The engine that holds the store: one local file per bundle. `sqlite` is the only
+one. See DESIGN.md §7.
 
 **Values:**
 
-- `sqlite` = `sqlite`
+- `sqlite` = `sqlite` — one SQLite file per bundle
 
 ## StorageConfig
 
@@ -1111,11 +1107,11 @@ Context: DESIGN.md §7.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `backend` | `StorageBackend` | `"sqlite"` |  |
-| `location` | `Locality` | `"local"` | Enforced guardrail; 'local' refuses remote. |
-| `options` | `dict` | `{}` | Engine-specific settings. Only `path` is read; other keys are refused at load. |
-| `retention` | `RetentionSpec` | all defaults |  |
-| `secret_ref` | `str \| None` | `null` | Vault pointer for remote creds; never inline. Refused at load. |
+| `backend` | `StorageBackend` | `"sqlite"` | The engine that holds the store. `sqlite` is the only one: a single local file per bundle. |
+| `location` | `Locality` | `"local"` | Where the store lives. Must be `local`: the only engine is an on-disk file, so `remote` is refused at load. |
+| `options` | `dict` | `{}` | Engine settings. Only `path` is read: the store file's own path (`~` expanded), in place of `<name>.sqlite3` in the data folder. Any other key is refused at load. |
+| `retention` | `RetentionSpec` | all defaults | How the store's size stays bounded: the size cap, how long full-resolution observations are kept, and what happens at the cap. |
+| `secret_ref` | `str \| None` | `null` | Refused at load when set: the only engine takes no credentials. |
 
 ## StreamSpec
 
@@ -1154,9 +1150,9 @@ A rolling summary of everything older, plus the last N verbatim.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `policy` | `Literal` | required |  |
-| `recent` | `int` | `20` | Verbatim recent kept alongside the summary. |
-| `token_budget` | `int` | `8000` | Max tokens the per-cycle assembled context may occupy. Local-first conservative default, deliberately not model-maxed. |
+| `policy` | `Literal` | required | Selects this policy, which is refused at load: no summarizing memory exists. |
+| `recent` | `int` | `20` | Reserved: the `summary_buffer` policy is refused at load, so this is never read. Meant as the count of recent observations kept verbatim beside the summary. |
+| `token_budget` | `int` | `8000` | Reserved: the `summary_buffer` policy is refused at load, so this is never read. Meant as the cap, in estimated tokens, on the memory block; a negative value is refused. |
 
 ## TieredMemory
 
@@ -1171,10 +1167,10 @@ No warm (summarized) tier: summarization is `summary_buffer`'s. Cold embeddings
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `embed_cold` | `bool` | `false` | Embed the cold tier for semantic recall (needs a vector-capable backend). `true` is refused at load. |
-| `hot` | `int` | `20` | Most-recent observations kept at full fidelity. |
-| `policy` | `Literal` | `"tiered"` |  |
-| `token_budget` | `int` | `8000` | Max tokens the per-cycle assembled context may occupy. Local-first conservative default, deliberately not model-maxed. |
+| `embed_cold` | `bool` | `false` | Reserved: `true` is refused at load, because no embedding index exists; `false` is the only live value. |
+| `hot` | `int` | `20` | How many of the most recent observations the memory block shows verbatim, newest first, within `token_budget`. Zero shows none and the cold tier still renders; a negative value is refused at load. |
+| `policy` | `Literal` | `"tiered"` | Selects this policy: the recent observations verbatim, then the compacted aggregates. The default when `memory:` is left out. |
+| `token_budget` | `int` | `8000` | Cap, in estimated tokens (characters / 4), on the memory block of a cycle's prompt: the recent observations first, then for `tiered` the compacted aggregates in what is left. The system prompt, goal and measures are outside it. With `inference.session: keep` the same cap bounds the observations that arrived since the session's last reply. Zero leaves the block empty; a negative value is refused at load. |
 
 ## Transport
 

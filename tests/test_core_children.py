@@ -171,6 +171,15 @@ async def test_max_children_bounds_live_children(rig):
     await r.supervisor.spawn("worker")  # a place frees when a child is reaped
 
 
+async def test_max_children_is_the_declared_cap(rig):
+    r = rig(parent_over={"agents": {"max_children": 3, "children": {"worker": {"bundle": "worker.json"}}}})
+    for _ in range(3):
+        await r.supervisor.spawn("worker")
+    with pytest.raises(ChildCapReached, match="3 of 3 children are live"):
+        await r.supervisor.spawn("worker")
+    assert len(r.runner.launches) == 3
+
+
 async def test_a_cap_over_a_capability_request(rig):
     r = rig({"worker": {"bundle": "worker.json", "on_parent_exit": "detach"}})
     first = await r.cycle()
@@ -263,6 +272,14 @@ async def test_a_floor_is_never_loosened(rig):
     spawned = {c.method: c for c in Bundle.model_validate(r.runner.launches[0].bundle).capabilities}
     assert spawned["wipe"].approval is ApprovalMode.human  # `parent` would loosen the child's own `human`
     assert spawned["report"].approval is ApprovalMode.deny
+
+
+async def test_a_parent_floor_raises_auto(rig):
+    r = rig({"worker": {"bundle": "worker.json", "approval": {"report": "parent", "wipe": "human"}}})
+    await r.supervisor.spawn("worker")
+    spawned = {c.method: c for c in Bundle.model_validate(r.runner.launches[0].bundle).capabilities}
+    assert spawned["report"].approval is ApprovalMode.parent  # raised from the child's own `auto`, and not to `human`
+    assert spawned["wipe"].approval is ApprovalMode.human
 
 
 async def test_extra_condition_when_none_own(rig):
@@ -587,6 +604,19 @@ async def test_persistent_store_survives(rig):
     await r.supervisor.reap(spawned.instance)
     assert (spawned.store / "worker.sqlite3").exists()
     assert r.storage.get_lineage(spawned.instance).archive  # archived all the same
+
+
+async def test_persistence_keeps_or_drops_state(rig):
+    declared = {"temp": {"bundle": "worker.json"}, "keeper": {"bundle": "worker.json", "persistence": "persistent"}}
+    r = rig(declared, parent_over={"agents": {"max_children": 2, "children": declared}})
+    temp = await r.supervisor.spawn("temp")
+    keeper = await r.supervisor.spawn("keeper", tag="t")
+    for launch in r.runner.launches:
+        _child_store(launch).close()
+    await r.supervisor.reap(temp.instance)
+    await r.supervisor.reap(keeper.instance)
+    assert not temp.store.exists()  # `ephemeral` (the default): its working state goes with it
+    assert (keeper.store / "worker.sqlite3").exists()  # `persistent`: it stays
 
 
 async def test_a_bad_archive_does_not_block(rig):

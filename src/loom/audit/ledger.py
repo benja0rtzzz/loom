@@ -53,12 +53,12 @@ class CheckpointStage(str, Enum):
     with ``outcome`` carrying the reply's verdict — the rows the ``limits``
     breaker counts (ADR 0013 §5)."""
 
-    proposed = "proposed"
-    validated = "validated"
-    approved = "approved"
-    executed = "executed"
-    failed = "failed"
-    inferred = "inferred"
+    proposed = "proposed"  # the model's proposal, written before anything checks it
+    validated = "validated"  # the registry accepted it; a parked proposal gets a second row with outcome `pending`
+    approved = "approved"  # approval is given, by the gate or a release, and the handler is about to run
+    executed = "executed"  # the handler ran, and its result passed the capability's `returns` when one is declared
+    failed = "failed"  # the proposal was invalid or denied, or the handler or its result failed; `outcome` says which
+    inferred = "inferred"  # one model-call attempt, not a proposal stage; `outcome` carries the reply's verdict
 
 
 # Stages a recovery scan treats as "nothing left to resume" — see recoverable_proposals().
@@ -80,13 +80,13 @@ class LedgerOutcome(str, Enum):
     per ADR 0007 §3 — a rule stated at every call site becomes a type.
     """
 
-    invalid = "invalid"
-    rejected = "rejected"
-    pending = "pending"
-    handler_error = "handler_error"
-    invalid_result = "invalid_result"
-    success = "success"
-    transport_error = "transport_error"
+    invalid = "invalid"  # the proposal failed validation; on an `inferred` row, the reply was rejected
+    rejected = "rejected"  # the gate denied the proposal
+    pending = "pending"  # parked: the proposal waits for a human or parent release
+    handler_error = "handler_error"  # the handler raised
+    invalid_result = "invalid_result"  # the handler's result broke the capability's `returns` schema
+    success = "success"  # the handler ran and returned; on an `inferred` row, the reply was accepted
+    transport_error = "transport_error"  # a model call produced no reply
 
 
 class AuditEntry(BaseModel):

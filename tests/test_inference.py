@@ -81,8 +81,8 @@ SCHEMA = OutputSchema.model_validate(
     {
         "fields": {
             "severity": {"type": "enum", "values": ["low", "high"], "description": "x", "required": True},
-            "count": {"type": "int", "description": "x"},
-            "tags": {"type": "list", "item_type": "str", "description": "x"},
+            "count": {"type": "integer", "description": "x"},
+            "tags": {"type": "array", "item_type": "string", "description": "x"},
             "due": {"type": "date", "description": "x"},
         }
     }

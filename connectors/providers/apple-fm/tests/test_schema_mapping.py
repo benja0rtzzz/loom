@@ -17,6 +17,7 @@ import json
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 from loom.contracts.action import ApprovalMode, RiskTier
 from loom.contracts.bundle import Capability, OutputField, OutputFieldType, OutputSchema
 from loom.inference.schema import emission_json_schema
@@ -385,6 +386,57 @@ def test_real_shape_no_caps_falls_back():
     assert maps_cleanly(_real_emission_schema()) is False
 
 
+def _declared(**fields: dict[str, Any]) -> dict[str, Any]:
+    """The emission schema for output fields spelled as a bundle spells them
+    (`string`, `integer`, `number`, `boolean`, `array`), with the one typed capability."""
+    declared = OutputSchema.model_validate({"fields": {n: {"description": "d", **f} for n, f in fields.items()}})
+    return emission_json_schema(declared, [_ALERT])
+
+
+def test_declared_output_types_map():
+    real = _declared(
+        note={"type": "string"},
+        count={"type": "integer"},
+        ratio={"type": "number"},
+        done={"type": "boolean"},
+        names={"type": "array", "item_type": "string"},
+        sizes={"type": "array", "item_type": "integer"},
+    )
+    assert maps_cleanly(real) is True
+    output = real["properties"]["output"]["properties"]
+    assert output["names"] == {"type": "array", "items": {"type": "string"}, "description": "d"}
+    assert [output[n]["type"] for n in ("note", "count", "ratio", "done")] == ["string", "integer", "number", "boolean"]
+
+
+@pytest.mark.parametrize(
+    ("item_type", "clean"),
+    [("string", True), ("integer", True), ("number", True), ("boolean", False), ("date", False)],
+)
+def test_declared_array_items_decide_mapping(item_type, clean):
+    # The builder spells `array<string|integer|number>` only; a boolean or a dated element falls back.
+    assert maps_cleanly(_declared(xs={"type": "array", "item_type": item_type})) is clean
+
+
+def test_declared_date_falls_back():
+    assert maps_cleanly(_declared(due={"type": "date"})) is False
+
+
+@pytest.mark.parametrize("old", ["str", "list"])
+def test_old_output_spellings_are_refused(old):
+    # What a pre-`params_schema` bundle spelled: refused at load, never mapped.
+    field = {"type": old, "item_type": "string", "description": "d"}
+    with pytest.raises(ValidationError, match="is spelled"):
+        OutputSchema.model_validate({"fields": {"xs": field}})
+
+
+def test_nested_array_of_strings_is_refused():
+    # A bundle cannot declare an array of arrays, so the emission schema never holds one.
+    with pytest.raises(ValidationError, match="'array' of 'array' is not supported"):
+        OutputField(type="array", item_type="array", description="d")
+    nested = {"type": "array", "items": {"type": "array", "items": {"type": "string"}}}
+    assert maps_cleanly(_wrap(nested)) is False  # and the mapper would fall back if a model sent one
+
+
 # --- the native builder: schema construction only ----------------------------
 
 
@@ -494,6 +546,17 @@ def test_native_real_shape_round_trips(built_library):
     params = native["$defs"][proposal["properties"]["params"]["$ref"].rsplit("/", 1)[1]]
     assert params["required"] == ["message"]
     assert params["properties"]["message"]["type"] == "string"
+
+
+def test_native_declared_types_round_trip(built_library):
+    real = _declared(
+        note={"type": "string"},
+        count={"type": "integer"},
+        done={"type": "boolean"},
+        names={"type": "array", "item_type": "string"},
+    )
+    native = _assert_round_trips(built_library, real, "Declared")
+    assert sorted(native["required"]) == ["output", "proposals"]
 
 
 def test_native_colliding_names_stay_apart(built_library):

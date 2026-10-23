@@ -127,8 +127,8 @@ output_schema:
       values: ["reply", "archive", "escalate", "snooze"]
       description: "The disposition recommended for the most important thread this cycle."
     flagged_threads:
-      type: list
-      item_type: str
+      type: array
+      item_type: string
       description: "Thread ids surfaced as important this cycle."
   max_retries: 2
 

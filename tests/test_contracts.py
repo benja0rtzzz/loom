@@ -1213,7 +1213,7 @@ def test_output_schema_declares_typed_fields():
     s = OutputSchema(
         fields={
             "severity": OutputField(type="enum", values=["low", "high"], description="x"),
-            "flaky": OutputField(type="list", item_type="str", description="y"),
+            "flaky": OutputField(type="array", item_type="string", description="y"),
         }
     )
     assert set(s.fields) == {"severity", "flaky"}
@@ -1221,13 +1221,13 @@ def test_output_schema_declares_typed_fields():
 
 def test_output_field_no_shadow_builtin():
     with pytest.raises(ValidationError, match="reserved built-ins"):
-        OutputSchema(fields={"recommendation": OutputField(type="str", description="x")})
+        OutputSchema(fields={"recommendation": OutputField(type="string", description="x")})
 
 
 def test_output_field_name_identifier():
     # Names become out.<name> projection selectors, so they must parse as bare idents.
     with pytest.raises(ValidationError, match="bare identifiers"):
-        OutputSchema(fields={"flaky tests": OutputField(type="list", item_type="str", description="x")})
+        OutputSchema(fields={"flaky tests": OutputField(type="array", item_type="string", description="x")})
 
 
 def test_limits_rejects_removed_max_cost():
@@ -1411,11 +1411,11 @@ def test_webhook_rejects_scheme_only():
     "kw, match",
     [
         (dict(type="enum", description="x"), "needs 'values'"),
-        (dict(type="str", values=["a"], description="x"), "only valid for an 'enum'"),
-        (dict(type="list", description="x"), "needs 'item_type'"),
-        (dict(type="str", item_type="str", description="x"), "only valid for a 'list'"),
-        (dict(type="list", item_type="list", description="x"), "'list' of 'list'"),
-        (dict(type="list", item_type="enum", description="x"), "'list' of 'enum'"),
+        (dict(type="string", values=["a"], description="x"), "only valid for an 'enum'"),
+        (dict(type="array", description="x"), "needs 'item_type'"),
+        (dict(type="string", item_type="string", description="x"), "only valid for an 'array'"),
+        (dict(type="array", item_type="array", description="x"), "'array' of 'array'"),
+        (dict(type="array", item_type="enum", description="x"), "'array' of 'enum'"),
     ],
 )
 def test_output_field_type_shape_is_enforced(kw, match):
@@ -1432,7 +1432,7 @@ def test_notification_out_ref_resolves():
         )
     # The built-in recommendation/rationale and a declared output field both resolve.
     _finance_bundle(
-        output_schema=OutputSchema(fields={"severity": OutputField(type="str", description="x")}),
+        output_schema=OutputSchema(fields={"severity": OutputField(type="string", description="x")}),
         notifications={
             "ok": NotificationRule(
                 when="m.spend_mxn > 0 && out.severity == 'x' && out.recommendation != ''"

@@ -227,15 +227,15 @@ limits:
 output_schema:
   fields:
     overdue_loans:
-      type: list
-      item_type: str
+      type: array
+      item_type: string
       description: "Loans overdue and never returned, as 'patron: book_id (due date)', most-overdue first."
     open_holds:
-      type: list
-      item_type: str
+      type: array
+      item_type: string
       description: "Hold requests still open, as 'patron: book_title', oldest first."
     next_action:
-      type: str
+      type: string
       description: "The single most useful next step. One. Empty string if nothing is overdue and nothing is open."
   max_retries: 2
 

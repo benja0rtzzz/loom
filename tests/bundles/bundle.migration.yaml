@@ -160,8 +160,8 @@ output_schema:
       values: ["discovery", "backfill", "verification", "cutover", "done"]
       description: "Which phase of the migration this cycle's work falls into."
     blocking_issues:
-      type: list
-      item_type: str
+      type: array
+      item_type: string
       description: "Anything currently blocking progress toward the deadline."
   max_retries: 2
 

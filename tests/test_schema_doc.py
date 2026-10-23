@@ -80,12 +80,16 @@ def test_members_render_source_comments() -> None:
         assert f"- `{member.name}` = `{member.value}` — {comment}\n" in section
 
 
+class _Commented(enum.Enum):
+    kept = "kept"  # said on the line
+    bare = "bare"
+    # commented_out = "commented_out"
+
+
 def test_commented_out_member_not_attached() -> None:
     """A comment-only line below a member without a trailing comment (e.g. a
     commented-out member) is not that member's meaning."""
-    section = _section(_render(), "StorageBackend")
-    assert "- `sqlite` = `sqlite`\n" in section
-    assert "postgres =" not in section
+    assert _module()._member_comments(_Commented) == {"kept": "said on the line"}
 
 
 def test_only_loom_defined_docstrings_render() -> None:
@@ -409,3 +413,24 @@ def test_field_tables_have_whole_rows() -> None:
     for table in re.findall(r"^\| Field \| Type \| Default \| Description \|\n(?:\|.*\n?)+", doc, re.MULTILINE):
         widths |= {len(re.findall(r"(?<!\\)\|", row)) for row in table.splitlines()}
     assert widths == {5}
+
+
+def test_record_enum_members_render_text() -> None:
+    """Each member of the record enums reaches the doc with text of its own: the source comment on its line."""
+    from loom.audit.ledger import CheckpointStage, LedgerOutcome
+    from loom.contracts import bundle as bundle_module
+
+    from .proofs_records import PROOFS
+
+    doc = _render()
+    bare = []
+    for name in sorted({key.split(".")[0] for key in PROOFS}):
+        model = getattr(bundle_module, name, None) or {"CheckpointStage": CheckpointStage, "LedgerOutcome": LedgerOutcome}[name]
+        if not issubclass(model, enum.Enum):
+            continue
+        lines = _section(doc, name).splitlines()
+        for member in model:
+            line = next(text for text in lines if text.startswith(f"- `{member.name}` = "))
+            if not line.partition(" — ")[2].removeprefix("**reserved**, refused at load").strip("; "):
+                bare.append(f"{name}.{member.name}")
+    assert not bare, f"enum members render no text: {bare}"

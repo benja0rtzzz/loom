@@ -163,8 +163,8 @@ limits:
 output_schema:
   fields:
     affected_hosts:
-      type: list
-      item_type: str
+      type: array
+      item_type: string
       description: "Hostnames implicated this cycle."
     severity:
       type: enum
@@ -190,12 +190,13 @@ observability:
 
 # --- export (dict[str, ExportProjection], ADR 0009) --------------------------
 # audit defaults to `payloads: full` (no audit: block above), so every column
-# below -- including the two payload columns -- is a legal row reference.
+# below -- including the two payload columns -- is a legal row reference. Only a
+# `proposed` row carries `model_output` (the proposal), so the filter reads those;
+# `context_ref` is the id of the cycle that made the proposal, not its text.
 export:
   restart_decisions:
     where:
-      checkpoint_stage: [executed]
-      outcome: [success]
+      checkpoint_stage: [proposed]
     row:
       prompt: context_ref
       completion: model_output
