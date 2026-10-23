@@ -26,6 +26,7 @@ def _raw(**overrides: Any) -> dict[str, Any]:
         "inference": {
             "provider": "local",
             "model": "m",
+            "endpoint": "http://127.0.0.1:8080/v1",
             "location": "local",
             "structured_output": "prompt_fallback",
         },
@@ -46,7 +47,7 @@ def _goal(**objective: Any) -> dict[str, Any]:
 
 
 def _mode(structured_output: str) -> dict[str, Any]:
-    inference = {"provider": "local", "model": "m", "location": "local"}
+    inference = {"provider": "local", "model": "m", "endpoint": "http://127.0.0.1:8080/v1", "location": "local"}
     return {"inference": {**inference, "structured_output": structured_output}}
 
 

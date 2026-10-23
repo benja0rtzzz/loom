@@ -288,7 +288,8 @@ def _bundle(**overrides: object) -> dict:
     raw: dict = {
         "name": "doc-test", "schema_version": "v1", "goal": {"objectives": {"quiet": "m.count_x == 0"}},
         "measures": {"count_x": {"aggregation": "count", "default": 0}}, "behavior": {"directive": "a terse test agent"},
-        "inference": {"provider": "local", "model": "m", "location": "local", "structured_output": "prompt_fallback"},
+        "inference": {"provider": "local", "model": "m", "endpoint": "http://127.0.0.1:8080/v1", "location": "local",
+                      "structured_output": "prompt_fallback"},
     }
     raw.update(overrides)
     return raw
@@ -304,8 +305,8 @@ def _adapter(**trigger: object) -> dict:
 # (the table's row, how a value of it is set in a bundle)
 _SETTERS = {
     "audit.erasure": lambda v: {"audit": {"erasure": v}},
-    "inference.structured_output": lambda v: {"inference": {"provider": "local", "model": "m", "location": "local",
-                                                            "structured_output": v}},
+    "inference.structured_output": lambda v: {"inference": {"provider": "local", "model": "m", "endpoint": "http://127.0.0.1:8080/v1",
+                                                            "location": "local", "structured_output": v}},
     "adapters[].trigger.mode": lambda v: _adapter(mode=v),
     "memory.policy": lambda v: {"memory": {"policy": v, **({"entity_key": "fields.id"} if v == "entity" else {})}},
     "storage.options": lambda v: {"storage": {"options": {"path": "a.db", v: "x"}}},

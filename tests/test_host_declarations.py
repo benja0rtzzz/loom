@@ -234,7 +234,7 @@ def test_run_cycle_provider_no_transport():
 
 
 def test_run_cycle_transport_no_provider():
-    bundle = _bundle(inference=InferenceConfig(provider="local", model="m", location=Locality.local))
+    bundle = _bundle(inference=InferenceConfig(provider="local", model="m", endpoint="http://127.0.0.1:8080/v1", location=Locality.local))
     with pytest.raises(ValueError, match="not 'host'"):
         _validate_host_wiring(bundle, _HostFake(Locality.local), [])
 
@@ -270,7 +270,7 @@ def test_run_cycle_consistent_host_wiring():
 def test_run_cycle_non_host_bundle(tmp_path):
     # Never weaken desktop behavior: a bundle that declares nothing about
     # 'host' must pass this check untouched, transport given or not.
-    bundle = _bundle(inference=InferenceConfig(provider="local", model="m", location=Locality.local))
+    bundle = _bundle(inference=InferenceConfig(provider="local", model="m", endpoint="http://127.0.0.1:8080/v1", location=Locality.local))
     _validate_host_wiring(bundle, None, [])
     _validate_host_wiring(bundle, _PlainFake(), [])
 
@@ -382,6 +382,7 @@ behavior:
 inference:
   provider: local
   model: m
+  endpoint: http://127.0.0.1:8080/v1
   location: local
 adapters:
   - name: feed
@@ -441,6 +442,7 @@ behavior:
 inference:
   provider: local
   model: m
+  endpoint: http://127.0.0.1:8080/v1
   location: local
 observability:
   stats: true
@@ -491,7 +493,7 @@ def test_build_adapter_refuses_host():
     # `load_bundle` already refuses a host bundle before this is ever reached
     # (ADR 0012); this is defense in depth against a crafted AdapterConfig
     # reaching it some other way — the CLI has nothing to construct for it.
-    bundle = _bundle(inference=InferenceConfig(provider="local", model="m", location=Locality.local))
+    bundle = _bundle(inference=InferenceConfig(provider="local", model="m", endpoint="http://127.0.0.1:8080/v1", location=Locality.local))
     with pytest.raises(ValueError, match="no CLI-constructible adapter"):
         _build_adapter(_host_adapter(), bundle)
 

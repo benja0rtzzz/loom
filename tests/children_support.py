@@ -150,8 +150,7 @@ def model_app(replies: list[dict[str, Any]], calls: list[Any] | None = None, del
 
 def inference(model_url: str | None) -> dict[str, Any]:
     spec: dict[str, Any] = {"provider": "local", "model": "m", "location": "local", "structured_output": "prompt_fallback"}
-    if model_url is not None:
-        spec["endpoint"] = f"{model_url}/v1"
+    spec["endpoint"] = "http://127.0.0.1:8080/v1" if model_url is None else f"{model_url}/v1"
     return spec
 
 

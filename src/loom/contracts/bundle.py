@@ -13,6 +13,7 @@ import hashlib
 import ipaddress
 import json
 import re
+import string
 import warnings
 from datetime import timedelta
 from enum import Enum
@@ -42,11 +43,23 @@ from ..audit.ledger import (
 from . import process_probe
 from .action import ApprovalMode, Principal, RiskTier
 from .adapter import _PATH_SEGMENT_RE, AdapterConfig, _zone_problem
-from .cel import compile_cel, measure_refs
+from .bindings import (
+    CAPABILITY_CONDITION,
+    MEASURE_COLUMNS,
+    MEASURE_ROW,
+    NOTIFICATION_MESSAGE,
+    NOTIFICATION_WHEN,
+    OBJECTIVE_CONDITION,
+)
+from .cel import compile_cel, measure_refs, path_refs
 from .duration import Duration, parse_duration
 
 # Measure names are accessed as `m.<name>` in CEL, so they must be bare identifiers.
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+# The `schema_version` spellings this runtime reads (ADR 0002): exactly these, newest last.
+# A breaking change adds the next major here with its converter; it never edits a member.
+SCHEMA_VERSIONS = ("v1",)
 
 
 def _dupes(items: list[str]) -> list[str]:
@@ -65,12 +78,13 @@ class UnusedMeasureWarning(UserWarning):
 
 
 class Locality(str, Enum):
-    """Where a resource runs/lives. `local` is an *enforced* guardrail (refuse
-    remote) — shared vocabulary across inference and storage.
+    """Where a resource runs or lives, declared and checked at load: `inference.location`
+    must agree with its provider and `storage.location` with the backend. It is a
+    declaration refused when it is wrong, not a runtime filter on what leaves the machine.
     """
 
-    local = "local"
-    remote = "remote"
+    local = "local"  # on this machine: refused for a provider not known to run here ('local', 'mlx' are)
+    remote = "remote"  # off this machine: refused for 'local' and 'mlx', and for storage (no remote backend)
 
 
 @runtime_checkable
@@ -110,17 +124,25 @@ class Objective(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     condition: str = Field(
-        description="CEL over {m, state, now}; the single source of truth for any threshold."
+        description="CEL over `m` alone (the measures, `m.<name>`), the single source of "
+        "truth for any threshold: true is `pass`, false `fail`, and a measure with no data "
+        "yet makes it `no_data`, never `fail`. Refused at load: any other name (`now`, "
+        "`state`) and any undeclared measure. A condition that evaluates to a non-boolean "
+        "fails the cycle."
     )
     terminal: bool = Field(
         default=False,
-        description="Reach-once achievement (retire on met) vs invariant maintain (default).",
+        description="True: a reach-once achievement, `met` after it passes on every "
+        "evaluation across at least `goal.evaluate_every` (one passing cycle never counts) "
+        "and then retired from the model's context. False (default): an invariant kept "
+        "forever.",
     )
     deadline: Duration | None = Field(
         default=None,
-        description="Terminal-only expiry horizon relative to activation; resolved to an "
-        "absolute UTC deadline once by the engine, keyed by `condition`. Past it unmet -> "
-        "`expired`.",
+        description="Terminal only (refused on an invariant): the horizon after the "
+        "objective's activation at which, still not passing, it becomes `expired`. The "
+        "engine pins the absolute time once under this `condition`, so a longer deadline in "
+        "a later revision does not move it, and a changed condition starts a new clock.",
     )
 
     @model_validator(mode="after")
@@ -141,8 +163,8 @@ class ObjectiveSpec(BaseModel):
 
     Each value is either a bare **CEL string** (shorthand for an *invariant* objective —
     the common case, zero extra ceremony) or a full :class:`Objective` (``condition`` +
-    ``terminal`` + ``deadline``). CEL is over measures (``m``), ``state`` and ``now`` —
-    the same evaluator as ``Capability.condition`` (ADR 0003). The label keys it for
+    ``terminal`` + ``deadline``). CEL is over the measures (``m``) alone, checked at load
+    against ``contracts/bindings.py`` (ADR 0003). The label keys it for
     logs/rendering and is named after its measure when 1:1. The threshold lives *only* in
     the CEL, never duplicated in prose, so it cannot drift. Qualitative intent is not a
     goal; it lives in ``BehaviorSpec.principles``.
@@ -157,13 +179,15 @@ class ObjectiveSpec(BaseModel):
     objectives: dict[str, str | Objective] = Field(
         min_length=1,
         description="label -> CEL string (invariant shorthand) OR an Objective "
-        "{condition, terminal, deadline}. The condition is the single source of truth.",
+        "{condition, terminal, deadline}; at least one. The condition is the single source "
+        "of truth.",
     )
     evaluate_every: Duration = Field(
         default="1d",
-        description="Cadence hint for the external scheduler (Loom never schedules itself, "
-        "DESIGN.md §5): `python -m loom.config --launchd` renders it as the heartbeat "
-        "plist's StartInterval.",
+        description="The heartbeat's cadence. Loom never schedules itself (DESIGN.md §5): "
+        "`python -m loom.config --launchd` renders it as the heartbeat plist's "
+        "StartInterval, and it is also the stability window a terminal objective must "
+        "pass across to become `met`.",
     )
 
     def resolved(self) -> dict[str, Objective]:
@@ -193,12 +217,12 @@ class Aggregation(str, Enum):
       state per entity" — the shape that motivates having it at all.
     """
 
-    count = "count"
-    sum = "sum"
-    avg = "avg"
-    min = "min"
-    max = "max"
-    ratio = "ratio"  # count(filter) / count(of); the "success rate" shape
+    count = "count"  # rows matching `filter`
+    sum = "sum"  # of `field`; only numbers count (a boolean is 1/0, a string or absent value is skipped)
+    avg = "avg"  # mean of `field`'s numeric values
+    min = "min"  # smallest numeric `field` value
+    max = "max"  # largest numeric `field` value
+    ratio = "ratio"  # count(filter) / count(of); not limited to rows `of` matches, so it can exceed 1
     latest = "latest"  # field of the row with max envelope ts; order-dependent
     earliest = "earliest"  # field of the row with min envelope ts; order-dependent
 
@@ -276,26 +300,42 @@ class MeasureSpec(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    aggregation: Aggregation
+    aggregation: Aggregation = Field(
+        description="How the matching rows in the window collapse to the value bound at "
+        "`m.<name>` (a {group -> value} map with `group_by`). `sum`, `avg`, `min`, `max`, "
+        "`latest` and `earliest` need `field`, `count` and `ratio` refuse it, and `ratio` "
+        "needs `filter`."
+    )
     field: str | None = Field(
         default=None,
-        description="Column or 'fields.<path>' to aggregate/select; required for "
-        "sum/avg/min/max/latest/earliest, unused for count/ratio.",
+        description="What to aggregate or select: a column of the observation row (one of "
+        f"{', '.join(sorted(MEASURE_COLUMNS))}) or 'fields.<path>' into the extracted values; "
+        "any other name, or an empty path segment ('fields.a..b'), is refused at load. "
+        "Required for sum/avg/min/max/latest/earliest, "
+        "refused for count/ratio. sum/avg/min/max take numbers only (a boolean is 1/0; a "
+        "string, null or absent value contributes nothing); latest/earliest return any value.",
     )
     filter: str | None = Field(
         default=None,
-        description="Optional CEL over one observation row (envelope columns + fields.*). "
-        "For `ratio` this is the numerator predicate.",
+        description="Optional CEL over one observation row, which binds `type`, `source` (the "
+        "adapter name, or '<adapter>.<stream>' for a stream), `id`, `fields` (the extracted "
+        "values) and `unextracted` (field -> reason for a field held back). Any other name "
+        "(`timestamp`, `tags`, `ingested_at`, `m`) is refused at load; a row the expression "
+        "cannot be evaluated on (a missing field, a type mismatch) does not match. For "
+        "`ratio` this is the numerator predicate.",
     )
     of: str | None = Field(
         default=None,
-        description="`ratio` only: denominator CEL predicate; defaults to all rows in the window.",
+        description="`ratio` only (refused otherwise): the denominator predicate, over the "
+        "same names as `filter`; unset counts every row in the window. The numerator is "
+        "not limited to the rows this matches, so the ratio can exceed 1.",
     )
     window: Duration | None = Field(
         default=None,
-        description="Lookback over which the aggregate is computed — a property of the "
+        description="Rolling lookback over which the aggregate is computed — a property of the "
         "measure, not the objective. Omit (null) for an all-time aggregate over the "
-        "agent's entire log (no time bound).",
+        "agent's entire log (no time bound). Raw rows older than the longest window plus "
+        "offset of any measure roll up (`storage.retention.raw_window`).",
     )
     period: Period | None = Field(
         default=None,
@@ -312,8 +352,12 @@ class MeasureSpec(BaseModel):
     )
     group_by: str | list[str] | None = Field(
         default=None,
-        description="Column(s)/'fields.<path>' to bucket the aggregate by. When set, "
-        "m.<name> binds to a MAP {group_key -> scalar} instead of a bare scalar; "
+        description="Column(s)/'fields.<path>' to bucket the aggregate by (names as for "
+        "`field`); at least one, and a string and a one-item list give the same keys. A key "
+        "is the value when "
+        "one column holds a string, else a JSON array of the columns' values "
+        '(`["a", 1]`). When set, m.<name> binds to a MAP {group_key -> scalar} instead of '
+        "a bare scalar; "
         "objectives/conditions quantify over it with a CEL macro "
         "(`m.x.all(k, m.x[k] <= 0.9)` / `.exists(...)`) — the key lets a notification "
         "or action name the offending group. Paired with 'latest'/'earliest' this is "
@@ -322,13 +366,15 @@ class MeasureSpec(BaseModel):
     max_groups: int = Field(
         default=_MAX_GROUPS_DEFAULT,
         gt=0,
-        description="Cardinality cap on distinct group_by keys per window. Only "
-        "meaningful with 'group_by'.",
+        description="Cardinality cap on distinct group_by keys, rolled-up groups included. "
+        "More raises and fails the cycle, never truncates. Refused without 'group_by'.",
     )
     default: float | None = Field(
         default=None,
         description="Value when the window is empty / denominator is 0. Unset -> the measure "
-        "is `no_data`, and an objective referencing it reports `no_data`, never `failed`.",
+        "is `no_data`, and an objective referencing it reports `no_data`, never `failed`. "
+        "With `group_by` an empty window is an empty map and `default` fills only a group "
+        "whose own aggregate is empty.",
     )
 
     @model_validator(mode="after")
@@ -363,6 +409,8 @@ class MeasureSpec(BaseModel):
                 "'offset' requires 'window' (shifting an all-time/unbounded aggregate "
                 "back is meaningless)"
             )
+        if self.group_by == []:
+            raise ValueError("'group_by' names no column: leave it out, or name at least one")
         if self.group_by is None and self.max_groups != _MAX_GROUPS_DEFAULT:
             raise ValueError("'max_groups' is only valid with 'group_by' (nothing to cap without groups)")
         # Syntax-check predicates and forbid composition: a row filter may not read m.*.
@@ -372,7 +420,30 @@ class MeasureSpec(BaseModel):
                     f"measure '{label}' must not reference m.* (measures don't compose; "
                     "combine them in the objective/condition CEL instead)"
                 )
+            if expr is not None:
+                MEASURE_ROW.refuse_unbound(expr)
+        for label, ref in [("field", self.field)] + [("group_by", g) for g in self.group_refs()]:
+            if ref is None:
+                continue
+            if ref.startswith("fields."):
+                if "" in ref.removeprefix("fields.").split("."):
+                    raise ValueError(
+                        f"measure '{label}' {ref!r} has an empty path segment: "
+                        "'fields.<name>[.<name>...]' names each level of the extracted values"
+                    )
+            elif ref not in MEASURE_COLUMNS:
+                raise ValueError(
+                    f"measure '{label}' {ref!r} is neither 'fields.<path>' nor a column of the "
+                    f"observation row ({', '.join(sorted(MEASURE_COLUMNS))})"
+                )
         return self
+
+    def group_refs(self) -> list[str]:
+        """`group_by` as a list, whichever spelling it was written in: the one place that
+        says a string and a one-item list are the same grouping."""
+        if self.group_by is None:
+            return []
+        return self.group_by if isinstance(self.group_by, list) else [self.group_by]
 
     def reach(self) -> timedelta | None:
         """The farthest back from `now` this measure can read, or None for an all-time
@@ -401,16 +472,21 @@ class BehaviorSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     directive: Annotated[str, StringConstraints(max_length=300)] = Field(
-        description="One-line 'who you are / what you do'. Capped on purpose."
+        description="One-line 'who you are / what you do', the first line of the system "
+        "message; at most 300 characters, on purpose."
     )
     principles: list[Annotated[str, StringConstraints(max_length=240)]] = Field(
         default_factory=list,
         max_length=25,
-        description="Bounded soft values/heuristics the agent holds (not hard rules). "
-        "Imperative task steps are the engine's job and live in the core prompt, not here.",
+        description="Bounded soft values/heuristics the agent holds (not hard rules), one "
+        "system-message line each: at most 25, each at most 240 characters. A parent's "
+        "`agents.children.<name>.instructions` are appended to a child's. Imperative task "
+        "steps are the engine's job and live in the core prompt, not here.",
     )
     personality: Annotated[str, StringConstraints(max_length=480)] | None = Field(
-        default=None, description="Optional tone / voice."
+        default=None,
+        description="Optional tone / voice, one system-message line after the directive; "
+        "at most 480 characters.",
     )
 
 
@@ -419,8 +495,8 @@ class StructuredOutputMode(str, Enum):
     mandatory regardless of method — this only reduces retries. See DESIGN.md §5.
     """
 
-    grammar = "grammar"  # local: constrained decoding (XGrammar/GBNF)
-    native = "native"  # cloud: provider structured-output / tool-calling
+    grammar = "grammar"  # local: constrained decoding (XGrammar/GBNF); refused at load, unbuilt
+    native = "native"  # cloud: provider structured-output / tool-calling; refused at load, unbuilt
     prompt_fallback = "prompt_fallback"  # universal: prompt -> parse -> validate -> retry
 
 
@@ -428,7 +504,7 @@ class SessionMode(str, Enum):
     """Whether a coding-agent model keeps one conversation across a bundle's cycles."""
 
     fresh = "fresh"  # every cycle is a stateless call
-    keep = "keep"  # a cycle after the first resumes the agent's own last session
+    keep = "keep"  # a cycle after the first resumes the agent's own last session; coding-agent providers only
 
 
 # Providers that keep inference on this machine — the only ones `location: local`
@@ -451,6 +527,11 @@ _SERVERLESS_PROVIDERS = frozenset({"codex-cli", "claude-cli", "mlx"})
 # serverless but in-process, no subprocess). Gates the process-start probe below.
 _PROCESS_PROVIDERS = frozenset({"codex-cli", "claude-cli"})
 
+# Providers `build_transport` reaches at a well-known OpenAI-compatible URL when `endpoint` is
+# unset (`inference/transport.py`'s `_DEFAULT_ENDPOINTS`, pinned to this set by
+# `tests/test_bindings.py`). Any other HTTP provider, `local` included, states its endpoint.
+_DEFAULT_ENDPOINT_PROVIDERS = frozenset({"openai", "openrouter"})
+
 # Providers whose CLI keeps a session a later call can resume -- the only ones
 # `inference.session: keep` admits. `tests/test_session.py` pins this set to the two
 # transports that declare `keeps_sessions`.
@@ -468,13 +549,18 @@ HOST_TIMEZONE = "host"
 
 
 class InferenceConfig(BaseModel):
-    """Provider abstraction over an OpenAI-compatible interface."""
+    """Which model answers and how Loom reaches it: a subprocess, an in-process model, the
+    embedding host's own transport, or an OpenAI-compatible HTTP server."""
 
     model_config = ConfigDict(extra="forbid")
 
     provider: str = Field(
-        description="'local', 'anthropic', 'openai', 'host' (the host embedding "
-        "Loom supplies the model and transport, ADR 0012), ..."
+        description="Which transport Loom builds: 'claude-cli' and 'codex-cli' run the "
+        "coding-agent CLI as a subprocess, 'mlx' runs mlx-lm in process (Apple silicon), "
+        "'host' means the host embedding Loom supplies the model and transport (ADR 0012), "
+        "and any other name is an OpenAI-compatible HTTP server at `endpoint`: 'openai' and "
+        "'openrouter' have a default endpoint, every other name ('local' too) is refused "
+        "at load without one."
     )
     model: str | None = Field(
         default=None,
@@ -484,14 +570,16 @@ class InferenceConfig(BaseModel):
     )
     endpoint: str | None = Field(
         default=None,
-        description="OpenAI-compatible base URL. With provider 'local' its host must be "
-        "loopback (localhost, 127.0.0.0/8, ::1). Refused for providers with no server "
-        "('codex-cli', 'claude-cli', 'mlx', 'host').",
+        description="OpenAI-compatible base URL, an http(s) URL with a host. Required unless "
+        "the provider has a default endpoint ('openai', 'openrouter'). With provider "
+        "'local' its host must be loopback (localhost, 127.0.0.0/8, ::1). Refused for "
+        "providers with no server ('codex-cli', 'claude-cli', 'mlx', 'host').",
     )
     location: Locality = Field(
         default=Locality.remote,
-        description="Enforced guardrail; 'local' admits only known-local providers "
-        "('local', 'mlx'). Under 'host' the host's own transport states this instead "
+        description="Declared and checked at load against `provider`, not a runtime filter: "
+        "'local' admits only the known-local providers ('local', 'mlx'), which cannot be "
+        "'remote'. Under 'host' the host's own transport states this instead "
         "(`HostTransport.locality`) -- a disagreement is refused before any cycle, "
         "never trusted blind (ADR 0012).",
     )
@@ -580,6 +668,38 @@ class InferenceConfig(BaseModel):
                 "first use; choose a provider that doesn't need a subprocess"
             )
         return self
+
+    @model_validator(mode="after")
+    def _http_provider_has_an_endpoint(self) -> InferenceConfig:
+        # Every provider but the serverless ones and 'host' is OpenAI-compatible HTTP, and
+        # `build_transport` raises on one with nowhere to connect: refused here instead.
+        if self.provider in _SERVERLESS_PROVIDERS or self.provider == HOST_PROVIDER:
+            return self
+        if self.endpoint is None and self.provider not in _DEFAULT_ENDPOINT_PROVIDERS:
+            raise ValueError(
+                f"provider {self.provider!r} has no default endpoint (only "
+                f"{', '.join(sorted(_DEFAULT_ENDPOINT_PROVIDERS))} do) -- set "
+                "inference.endpoint to its OpenAI-compatible base URL, e.g. "
+                "'http://127.0.0.1:8080/v1' for a local server"
+            )
+        problem = None if self.endpoint is None else _http_url_problem(self.endpoint)
+        if problem:
+            raise ValueError(f"inference.endpoint {self.endpoint!r} {problem}")
+        return self
+
+
+def _http_url_problem(url: str) -> str | None:
+    """Why `url` is no http(s) URL with a host, or None. Parsed with `httpx.URL`, the parser
+    the HTTP transport and webhook delivery hand it to, so a pass here parses there too;
+    httpx reads a plain string like "not a url" into an empty scheme rather than raising,
+    so scheme and host are checked explicitly."""
+    try:
+        parsed = httpx.URL(url)
+    except httpx.InvalidURL as e:
+        return f"is not a valid URL: {e}"
+    if parsed.scheme not in ("http", "https") or not parsed.host:
+        return "must be an http(s) URL with a host"
+    return None
 
 
 def _is_loopback(endpoint: str) -> bool:
@@ -1158,28 +1278,56 @@ class Capability(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    method: str
-    risk: RiskTier
-    approval: ApprovalMode
+    method: str = Field(
+        description="The capability's name: what the model proposes and the registry's key. "
+        "Unique in the bundle; with `workspace: true` it also names the folder."
+    )
+    risk: RiskTier = Field(
+        description="A load-time classification (ADR 0003 §1): `dangerous` may only be "
+        "`human`- or `deny`-approved. No gate or executor reads it, and `read_only` and "
+        "`mutating` differ in nothing but the label the definition view shows."
+    )
+    approval: ApprovalMode = Field(
+        description="The floor the gate starts from: only `auto` runs without a person, "
+        "`parent` and `human` park the proposal until someone releases it, `deny` refuses "
+        "it. A false `condition` denies, and a measure with no data raises the mode to at "
+        "least `human`, never below the floor. `human` and `parent` are refused at load "
+        "where `audit.payloads` keeps no `model_output` (nothing could release it)."
+    )
     params_schema: dict[str, Any] = Field(
         default_factory=dict,
-        description="JSON Schema for params; the typed contract for semantic validation.",
+        description="JSON Schema (Draft 2020-12; an invalid one is refused at load) for the "
+        "proposal's `params`. The model is shown it, a proposal that breaks it is re-asked "
+        "then refused, and its top-level `description` is the capability's description in "
+        "the prompt. `workspace` (with `workspace: true`) and `parent` (unless declared) are "
+        "Loom's own keywords and may not be proposed.",
     )
     returns: dict[str, Any] | None = Field(
         default=None,
-        description="Optional JSON Schema for the result payload — types the agent-specific "
-        "slice of the outcome event a bespoke consumer reads. The event envelope around it "
-        "(type/timestamp/status) is uniform, part of the Agent API contract (DESIGN.md §12).",
+        description="Optional JSON Schema (Draft 2020-12; an invalid one is refused at load) "
+        "for the handler's result. The executor checks the result against it after the "
+        "handler has run, so its effect has happened: a result that fails is recorded as "
+        "`invalid_result`, not `success`. Shown in the definition view.",
     )
     condition: str | None = Field(
         default=None,
-        description="Optional CEL expression; the policy gate denies when it is false. "
-        "See docs/decisions/0003-cel-policy-conditions.md.",
+        description="Optional CEL over {m, actor, action}: the measures, the engine-supplied "
+        "`Principal` (`actor.id`, `.kind`, `.roles`, `.authenticated`) and the proposal being "
+        "gated (`action.method`, `.params`, `.rationale`). True leaves the `approval` floor, "
+        "false denies, a measure with no data raises the mode to at least `human`. Refused "
+        "at load: any other name (`now`, `state`), an undeclared measure, an `actor` field "
+        "`Principal` lacks, and an `action.params.<x>` the `params_schema` does not list "
+        "under `required` (the proposal may omit it, and the condition would halt the "
+        "cycle). `action.params.*` is the model's own report, not authenticated. See "
+        "docs/decisions/0003-cel-policy-conditions.md.",
     )
     handler: str | None = Field(
         default=None,
-        description="'pkg.module:func' binding to the coded implementation. Absent -> resolved "
-        "by the engine's built-in registry (none universal in v1; capabilities are coded).",
+        description="'pkg.module:func' (a dotted attribute path may follow the colon) "
+        "binding the method to its coded implementation, imported when the registry is "
+        "built: a spec that does not resolve to a callable fails there. Absent, every "
+        "proposal for the method is refused (\"no handler bound\"): v1 has no built-in "
+        "registry.",
     )
     secret_ref: str | None = Field(
         default=None,
@@ -1316,9 +1464,9 @@ class Severity(str, Enum):
     no way to typo-check a destination at load. See ADR 0010.
     """
 
-    info = "info"
-    warning = "warning"
-    critical = "critical"
+    info = "info"  # a label only: stored, printed and sent; nothing branches on it
+    warning = "warning"  # the default
+    critical = "critical"  # a label only, like `info`
 
 
 class NotificationTransport(str, Enum):
@@ -1330,8 +1478,8 @@ class NotificationTransport(str, Enum):
     (SMTP, SMS, push) is a vendor sink and waits for a separate sink contract.
     """
 
-    stdout = "stdout"
-    webhook = "webhook"
+    stdout = "stdout"  # one line on the process's standard output; no `target`, no `secret_ref`
+    webhook = "webhook"  # one HTTP POST of the notification as JSON to `target`
 
 
 class NotificationChannel(BaseModel):
@@ -1349,7 +1497,10 @@ class NotificationChannel(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    transport: NotificationTransport
+    transport: NotificationTransport = Field(
+        description="The delivery protocol: 'stdout' prints a line, 'webhook' POSTs the "
+        "notification as JSON."
+    )
     target: str | None = Field(
         default=None,
         description="Destination the transport delivers to (e.g. a webhook URL). "
@@ -1359,8 +1510,10 @@ class NotificationChannel(BaseModel):
     )
     secret_ref: str | None = Field(
         default=None,
-        description="Vault pointer for a delivery credential; never inline. Forbidden for "
-        "'stdout' (nothing to authenticate).",
+        description="Vault pointer for a delivery credential; never inline. Resolved when "
+        "the notification is delivered and sent as an `Authorization: Bearer` header on "
+        "the POST, over whatever scheme `target` has. Forbidden for 'stdout' (nothing to "
+        "authenticate).",
     )
 
     @model_validator(mode="after")
@@ -1377,24 +1530,12 @@ class NotificationChannel(BaseModel):
         elif self.transport is NotificationTransport.webhook:
             if not self.target:
                 raise ValueError("'webhook' channel requires 'target' (the endpoint URL)")
-            # Parse with httpx.URL -- the exact parser `deliver.py` hands `target` to at
-            # send time -- so a load-time pass guarantees delivery can parse it too
-            # (correct by construction, schema-gate ruling 2026-08-12). A plain string
-            # like "not a url" or a scheme typo doesn't raise here (httpx.URL parses it
-            # into an empty/wrong scheme+host rather than rejecting it), so scheme/host
-            # are checked explicitly; only a structurally malformed string (a NUL byte,
-            # an over-length URL) raises httpx.InvalidURL itself.
-            try:
-                parsed = httpx.URL(self.target)
-            except httpx.InvalidURL as e:
-                raise ValueError(
-                    f"'webhook' channel 'target' {self.target!r} is not a valid URL: {e}"
-                ) from e
-            if parsed.scheme not in ("http", "https") or not parsed.host:
-                raise ValueError(
-                    f"'webhook' channel 'target' {self.target!r} must be an http(s) URL "
-                    "with a host (the delivery transport, ADR 0010)"
-                )
+            # Parsed as `deliver.py` parses it at send time (`_http_url_problem`), so a
+            # load-time pass guarantees delivery can parse it too (correct by
+            # construction, schema-gate ruling 2026-08-12).
+            problem = _http_url_problem(self.target)
+            if problem:
+                raise ValueError(f"'webhook' channel 'target' {self.target!r} {problem} (ADR 0010)")
         return self
 
 
@@ -1409,34 +1550,51 @@ DEFAULT_NOTIFICATION_CHANNEL = "stdout"
 class NotificationRule(BaseModel):
     """A code-disposed alert.
 
-    The engine evaluates ``when`` (CEL over ``{m, status, out, state}``) each cycle; if true
-    it emits a normalized, delivery-agnostic notification object. **The model never decides
-    to send** — so it can neither hallucinate a false alert nor forget a real one; it
-    influences only through *validated* output fields the condition may read (e.g.
-    ``out.severity``). ``cooldown`` debounces a standing condition so it can't spam.
+    The engine evaluates ``when`` (CEL over ``{m, out}``, ``contracts/bindings.py``) each
+    cycle; if true it emits a normalized, delivery-agnostic notification object. **The model
+    never decides to send** — so it can neither hallucinate a false alert nor forget a real
+    one; it influences only through *validated* output fields the condition may read
+    (e.g. a required ``out.severity``). ``cooldown`` debounces a standing condition so it
+    can't spam.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     when: str = Field(
-        description="CEL over {m, status, out, state}; the deterministic trigger — code "
-        "disposes, never the model."
+        description="CEL over {m, out}: the measures and the cycle's validated output "
+        "(`out.recommendation`, `out.rationale`, and each output field declared "
+        "`required: true`). The deterministic trigger — code disposes, never the model. A "
+        "measure with no data skips the rule that cycle, and so does a cycle with no model "
+        "emission for a rule that reads `out`. Refused at load: any other name (`status`, "
+        "`state`, `now`), an undeclared measure or output field, and an output field that is "
+        "not required (the model may omit it, and the rule could not be evaluated)."
     )
-    severity: Severity = Severity.warning
+    severity: Severity = Field(
+        default=Severity.warning,
+        description="A label carried to the stored notification, the stdout line and the "
+        "webhook body; nothing routes or branches on it (ADR 0010 §4).",
+    )
     message: str | None = Field(
         default=None,
-        description="Human-readable text template; may reference out.recommendation etc. "
-        "None -> engine default from rule label + condition.",
+        description="Text of the notification, a Python `str.format` template: only "
+        "`{out.<field>}` fills (`recommendation`, `rationale` or a required output field), "
+        "as its value's own text, and `{{` and `}}` are literal braces. An unbalanced "
+        "brace, a `!conversion` or `:format spec` (what it can format depends on the "
+        "value's type) or any other name is refused at load. None -> '<label>: <when>'.",
     )
     cooldown: Duration | None = Field(
         default=None,
-        description="Suppress re-firing while the condition persists. None -> may fire each "
-        "cycle it holds.",
+        description="Minimum time between two firings of this rule: one within `cooldown` "
+        "of the rule's last stored firing is dropped, whether or not the condition lapsed "
+        "in between. A firing is stored before it is delivered (ADR 0010 §1), so the count "
+        "holds across restarts. None -> may fire each cycle it holds.",
     )
     channels: list[str] | None = Field(
         default=None,
+        min_length=1,
         description="Channel labels (keys into Bundle.notification_channels) this rule "
-        "delivers to when it fires. None -> the default 'stdout' channel "
+        "delivers to when it fires; at least one, so a rule never fires into the void "
+        "(ADR 0010 §5). None -> the default 'stdout' channel "
         "(DEFAULT_NOTIFICATION_CHANNEL). Every label named here, explicit or defaulted, "
         "must exist in notification_channels or the bundle fails to load (ADR 0010).",
     )
@@ -1793,14 +1951,22 @@ class Bundle(BaseModel):
     )
     schema_version: str = Field(
         description="Which Bundle contract this file targets (ADR 0002). Required on every "
-        "bundle (apiVersion-style): the runtime dispatches compatibility/migration on it, "
-        "and rejects a file newer than itself rather than silently misreading."
+        "bundle (apiVersion-style) and exactly one of the versions this runtime reads "
+        "(today 'v1'). `Bundle` itself refuses any other spelling as not a version this "
+        "runtime reads, an older-looking 'v0' included. The loader (`load_bundle`) first "
+        "says which kind of wrong it is: a newer major is refused with 'upgrade Loom', "
+        "rather than misread, and the rest as unrecognized."
     )
-    goal: ObjectiveSpec
+    goal: ObjectiveSpec = Field(
+        description="The named conditions the agent reasons toward, and how often they are "
+        "re-evaluated."
+    )
     measures: dict[str, MeasureSpec] = Field(
         default_factory=dict,
-        description="name -> aggregate over Loom's own logs; the name keys m.<name>. "
-        "Every m.* referenced by an objective or capability condition must resolve here.",
+        description="name -> aggregate over Loom's own logs; the name keys m.<name> and is a "
+        "bare identifier. Every m.* referenced by an objective, capability condition or "
+        "notification trigger must resolve here; a measure nothing reads is computed anyway "
+        "and warned about.",
     )
     timezone: str | None = Field(
         default=None,
@@ -1808,14 +1974,33 @@ class Bundle(BaseModel):
         "spells it, so the same bundle loads on every OS) a measure's calendar `period` "
         "is read in, or 'host': the host embedding Loom passes the zone to `run_cycle` every "
         "cycle, and a cycle with none (or one for a bundle that does not declare 'host') is "
-        "refused before it runs (ADR 0012). Required when any measure uses `period`; there is "
-        "no silent UTC default, since a UTC day is not the person's day.",
+        "refused before it runs (ADR 0012); `python -m loom.core` and `python -m loom.api` "
+        "have no host and refuse 'host' at load. Required when any measure uses `period`; "
+        "there is no silent UTC default, since a UTC day is not the person's day.",
     )
-    behavior: BehaviorSpec
-    adapters: list[AdapterConfig] = Field(default_factory=list)
-    memory: MemoryPolicyConfig = Field(default_factory=TieredMemory)
-    storage: StorageConfig = Field(default_factory=StorageConfig)
-    audit: AuditConfig = Field(default_factory=AuditConfig)
+    behavior: BehaviorSpec = Field(
+        description="The system message's soft steering: a directive, optional principles "
+        "and a personality, each length-capped."
+    )
+    adapters: list[AdapterConfig] = Field(
+        default_factory=list,
+        description="The sources observations are read from each cycle, in order; names are "
+        "unique.",
+    )
+    memory: MemoryPolicyConfig = Field(
+        default_factory=TieredMemory,
+        description="How recent observations are assembled into the model's context each "
+        "cycle, chosen by `policy` (default 'tiered').",
+    )
+    storage: StorageConfig = Field(
+        default_factory=StorageConfig,
+        description="Where this agent's observation log and audit ledger live and how its "
+        "footprint stays bounded (a local SQLite file).",
+    )
+    audit: AuditConfig = Field(
+        default_factory=AuditConfig,
+        description="What the audit ledger keeps of each proposal's model text.",
+    )
     export: dict[str, ExportProjection] = Field(
         default_factory=dict,
         description="name -> ExportProjection over the audit ledger (ADR 0009); dict-keyed "
@@ -1823,9 +2008,16 @@ class Bundle(BaseModel):
         "Declaring one here runs nothing -- the exporter engine "
         "(`src/loom/export/engine.py`) reads it by name.",
     )
-    capabilities: list[Capability] = Field(default_factory=list)
-    inference: InferenceConfig
-    limits: Limits = Field(default_factory=Limits)
+    capabilities: list[Capability] = Field(
+        default_factory=list,
+        description="The actions the model may propose, each gated and executed through "
+        "validate -> approve -> execute; methods are unique.",
+    )
+    inference: InferenceConfig = Field(description="Which model answers each cycle and how it is reached.")
+    limits: Limits = Field(
+        default_factory=Limits,
+        description="The safety circuit breaker on model calls and tokens per rolling window.",
+    )
     output_schema: OutputSchema = Field(
         default_factory=OutputSchema,
         description="Shape the model must emit each cycle (validated; 'code disposes'). "
@@ -1839,14 +2031,17 @@ class Bundle(BaseModel):
         "rule's channels (ADR 0010) — see notification_channels.",
     )
     notification_channels: dict[str, NotificationChannel] = Field(
-        default_factory=lambda: {
-            DEFAULT_NOTIFICATION_CHANNEL: NotificationChannel(transport=NotificationTransport.stdout)
-        },
+        default_factory=lambda: {DEFAULT_NOTIFICATION_CHANNEL: {"transport": "stdout"}},
+        validate_default=True,
         description="label -> delivery channel. Dict-keyed so a duplicate label is "
         "unspellable (same idiom as export projections/child aliases). Defaults to one "
-        "'stdout' channel so a notification rule can never fire into the void (ADR 0010).",
+        "'stdout' channel so a notification rule can never fire into the void (ADR 0010); "
+        "a bundle that sets this without a 'stdout' label must name channels on every rule.",
     )
-    observability: ObservabilityConfig = Field(default_factory=ObservabilityConfig)
+    observability: ObservabilityConfig = Field(
+        default_factory=ObservabilityConfig,
+        description="Opt-in representation statistics recorded per cycle.",
+    )
     agents: AgentsSpec = Field(
         default_factory=AgentsSpec,
         description="Parent-side policy for child agents this bundle may spawn "
@@ -1858,6 +2053,16 @@ class Bundle(BaseModel):
         description="System-derived content hash; never set by the user. A value other "
         "than the derived hash is refused at load.",
     )
+
+    @field_validator("schema_version")
+    @classmethod
+    def _schema_version_is_known(cls, v: str) -> str:
+        if v not in SCHEMA_VERSIONS:
+            raise ValueError(
+                f"schema_version {v!r} is not a version this runtime reads "
+                f"({', '.join(SCHEMA_VERSIONS)}); ADR 0002"
+            )
+        return v
 
     @model_validator(mode="after")
     def _validate_and_derive(self) -> Bundle:
@@ -1919,9 +2124,11 @@ class Bundle(BaseModel):
                 )
         referenced: set[str] = set()
         for obj in self.goal.resolved().values():
+            OBJECTIVE_CONDITION.refuse_unbound(obj.condition)
             referenced |= measure_refs(obj.condition)
         for cap in self.capabilities:
             if cap.condition:
+                CAPABILITY_CONDITION.refuse_unbound(cap.condition)
                 referenced |= measure_refs(cap.condition)
                 # A condition's actor.* refs must resolve to a Principal field — the same
                 # "compile before load" discipline as m.*/out.* (see out.* check below).
@@ -1931,19 +2138,41 @@ class Bundle(BaseModel):
                         f"capability '{cap.method}' condition references actor.* field(s) "
                         f"{sorted(bad_actor)} not in Principal ({sorted(_ACTOR_FIELDS)})"
                     )
-        # A notification trigger is CEL too; its m.* refs must resolve like any other.
-        # Its out.* refs are checked below against the built-ins + declared output
-        # fields; status.*/state.* aren't checked here (deferred to the dry-spawn check).
+        # A notification trigger is CEL too: its names are `NOTIFICATION_WHEN`'s, its m.* refs
+        # must resolve like any other, and its out.* refs are held to the output the
+        # model must fill: the built-ins and the fields declared `required` (an optional
+        # field the model omits would fail the rule on that cycle). A `message` template
+        # is held to the same fields.
         allowed_out_refs = set(_BUILTIN_OUTPUT_FIELDS) | set(self.output_schema.fields)
+        always_out = set(_BUILTIN_OUTPUT_FIELDS) | {
+            n for n, f in self.output_schema.fields.items() if f.required
+        }
         for label, rule in self.notifications.items():
+            NOTIFICATION_WHEN.refuse_unbound(rule.when)
             referenced |= measure_refs(rule.when)
-            bad_out = measure_refs(rule.when, root="out") - allowed_out_refs
+            out_refs = measure_refs(rule.when, root="out")
+            bad_out = out_refs - allowed_out_refs
             if bad_out:
                 raise ValueError(
                     f"notification '{label}' references out.* field(s) {sorted(bad_out)} not "
                     f"in the built-ins {_BUILTIN_OUTPUT_FIELDS} or output_schema.fields "
                     f"({sorted(self.output_schema.fields)})"
                 )
+            if out_refs - always_out:
+                raise ValueError(
+                    f"notification '{label}' reads out.* field(s) {sorted(out_refs - always_out)}, "
+                    "which the model may omit: declare them `required: true` in "
+                    "output_schema.fields, or the rule fails on a cycle without them"
+                )
+            if rule.message is not None:
+                for field in NOTIFICATION_MESSAGE.refuse_unbound_template(rule.message):
+                    name = field.removeprefix("out.")
+                    if name == field or name not in always_out:
+                        raise ValueError(
+                            f"notification '{label}' message {rule.message!r} fills {{{field}}}, "
+                            f"but a template fills only out.<field> for one of "
+                            f"{sorted(always_out)} (the built-ins and the `required` output fields)"
+                        )
             # Every channel label a rule routes to -- named explicitly or defaulted --
             # must exist, checked at load, never at delivery time (ADR 0010 DoD). An
             # unset `channels` still names DEFAULT_NOTIFICATION_CHANNEL, so a bundle
@@ -1964,6 +2193,18 @@ class Bundle(BaseModel):
                 f"objectives/conditions reference undeclared measures: {sorted(dangling)} "
                 f"(declared: {sorted(self.measures)})"
             )
+        # A condition on `action.params.<x>` is evaluated on the model's proposal: a param the
+        # proposal may omit would raise there and halt the cycle, so only a param the
+        # `params_schema` requires (validated before the gate) may be read.
+        for cap in self.capabilities:
+            required = cap.params_schema.get("required", [])
+            optional = path_refs(cap.condition, ("action", "params")) - set(required) if cap.condition else set()
+            if optional:
+                raise ValueError(
+                    f"capability '{cap.method}' condition reads action.params.* field(s) "
+                    f"{sorted(optional)}, which the model may omit: list them under `required` in "
+                    "params_schema, or the condition fails on a proposal without them"
+                )
         # The reverse is advisory, not an error: a declared measure no objective/condition
         # reads is still computed (e.g. for display), but is often a config smell.
         unused = set(self.measures) - referenced
@@ -2008,8 +2249,7 @@ class Bundle(BaseModel):
         }
         undeclared = []
         for mname, measure in self.measures.items():
-            group_by = measure.group_by if isinstance(measure.group_by, list) else [measure.group_by]
-            refs = [("field", measure.field)] + [("group_by", ref) for ref in group_by]
+            refs = [("field", measure.field)] + [("group_by", ref) for ref in measure.group_refs()]
             for key, ref in refs:
                 if ref is None or not ref.startswith("fields."):
                     continue

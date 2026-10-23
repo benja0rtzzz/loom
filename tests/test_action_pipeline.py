@@ -128,7 +128,7 @@ async def test_valid_proposal_writes_note(tmp_path):
     validation = registry.validate(proposal)
     assert validation.ok, validation.errors
 
-    decision = evaluate_gate(cap, _ACTOR, values={})
+    decision = evaluate_gate(cap, _ACTOR, {}, proposal)
     assert decision.mode is ApprovalMode.auto  # no condition -> the capability's own approval
 
     result = await executor.run(proposal, "p-note", decision)
@@ -199,7 +199,7 @@ async def test_invalid_params_rejected(tmp_path):
     assert not validation.ok
     assert any("note" in e for e in validation.errors)
 
-    decision = evaluate_gate(cap, _ACTOR, values={})
+    decision = evaluate_gate(cap, _ACTOR, {}, proposal)
     result = await executor.run(proposal, "p-bad-params", decision)
 
     assert result.checkpoint_stage is CheckpointStage.failed
@@ -232,7 +232,7 @@ async def test_traversal_id_rejected_at_validate(tmp_path):
     assert not validation.ok
     assert any("patron_id" in e for e in validation.errors)
 
-    decision = evaluate_gate(cap, _ACTOR, values={})
+    decision = evaluate_gate(cap, _ACTOR, {}, proposal)
     result = await executor.run(proposal, "p-traversal", decision)
 
     assert result.checkpoint_stage is CheckpointStage.failed
@@ -320,7 +320,7 @@ async def test_folder_never_reaches_handler(tmp_path):
     )
     assert registry.validate(proposal).ok
 
-    result = await executor.run(proposal, "p-folder", evaluate_gate(cap, _ACTOR, values={}))
+    result = await executor.run(proposal, "p-folder", evaluate_gate(cap, _ACTOR, {}, proposal))
 
     assert result.checkpoint_stage is CheckpointStage.failed
     assert result.outcome == "handler_error"

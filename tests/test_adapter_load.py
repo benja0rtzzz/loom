@@ -27,7 +27,8 @@ def _bundle(*adapters: dict[str, Any], **goal: Any) -> dict[str, Any]:
         "goal": {"objectives": {"quiet": "m.count_x == 0"}, **goal},
         "measures": {"count_x": {"aggregation": "count", "default": 0}},
         "behavior": {"directive": "a terse test agent"},
-        "inference": {"provider": "local", "model": "m", "location": "local", "structured_output": "prompt_fallback"},
+        "inference": {"provider": "local", "model": "m", "endpoint": "http://127.0.0.1:8080/v1", "location": "local",
+                      "structured_output": "prompt_fallback"},
         "adapters": list(adapters),
     }
 

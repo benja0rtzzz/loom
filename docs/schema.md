@@ -117,14 +117,14 @@ Two classes, distinguished by whether row *order* matters:
 
 **Values:**
 
-- `avg` = `avg`
-- `count` = `count`
+- `avg` = `avg` — mean of `field`'s numeric values
+- `count` = `count` — rows matching `filter`
 - `earliest` = `earliest` — field of the row with min envelope ts; order-dependent
 - `latest` = `latest` — field of the row with max envelope ts; order-dependent
-- `max` = `max`
-- `min` = `min`
-- `ratio` = `ratio` — count(filter) / count(of); the "success rate" shape
-- `sum` = `sum`
+- `max` = `max` — largest numeric `field` value
+- `min` = `min` — smallest numeric `field` value
+- `ratio` = `ratio` — count(filter) / count(of); not limited to rows `of` matches, so it can exceed 1
+- `sum` = `sum` — of `field`; only numbers count (a boolean is 1/0, a string or absent value is skipped)
 
 ## ApprovalMode
 
@@ -143,10 +143,10 @@ escalation) is runtime work, not yet built.
 
 **Values:**
 
-- `auto` = `auto`
-- `deny` = `deny`
-- `human` = `human`
-- `parent` = `parent`
+- `auto` = `auto` — the executor runs it with no one asked
+- `deny` = `deny` — refused: the proposal is rejected and the handler never runs
+- `human` = `human` — parks the proposal until a caller approves or rejects it through the release door
+- `parent` = `parent` — parks the proposal like `human`: any caller of approve releases it; no parent routing exists yet
 
 ## AuditColumn
 
@@ -230,9 +230,9 @@ small on-device model's context budget. See DESIGN.md §11.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `directive` | `str` | required | One-line 'who you are / what you do'. Capped on purpose. |
-| `personality` | `str \| None` | `null` | Optional tone / voice. |
-| `principles` | `list[str]` | `[]` | Bounded soft values/heuristics the agent holds (not hard rules). Imperative task steps are the engine's job and live in the core prompt, not here. |
+| `directive` | `str` | required | One-line 'who you are / what you do', the first line of the system message; at most 300 characters, on purpose. |
+| `personality` | `str \| None` | `null` | Optional tone / voice, one system-message line after the directive; at most 480 characters. |
+| `principles` | `list[str]` | `[]` | Bounded soft values/heuristics the agent holds (not hard rules), one system-message line each: at most 25, each at most 240 characters. A parent's `agents.children.<name>.instructions` are appended to a child's. Imperative task steps are the engine's job and live in the core prompt, not here. |
 
 ## Bundle
 
@@ -240,26 +240,26 @@ small on-device model's context budget. See DESIGN.md §11.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `adapters` | `list[AdapterConfig]` | `[]` |  |
+| `adapters` | `list[AdapterConfig]` | `[]` | The sources observations are read from each cycle, in order; names are unique. |
 | `agents` | `AgentsSpec` | all defaults | Parent-side policy for child agents this bundle may spawn (depth/width caps + alias -> ChildRef). The child's own bundle stays the base truth for its goal/measures/capabilities; this is restriction only. |
-| `audit` | `AuditConfig` | all defaults |  |
-| `behavior` | `BehaviorSpec` | required |  |
-| `capabilities` | `list[Capability]` | `[]` |  |
+| `audit` | `AuditConfig` | all defaults | What the audit ledger keeps of each proposal's model text. |
+| `behavior` | `BehaviorSpec` | required | The system message's soft steering: a directive, optional principles and a personality, each length-capped. |
+| `capabilities` | `list[Capability]` | `[]` | The actions the model may propose, each gated and executed through validate -> approve -> execute; methods are unique. |
 | `export` | `dict[str, ExportProjection]` | `{}` | name -> ExportProjection over the audit ledger (ADR 0009); dict-keyed so a duplicate projection name is unspellable (same idiom as child aliases). Declaring one here runs nothing -- the exporter engine (`src/loom/export/engine.py`) reads it by name. |
-| `goal` | `ObjectiveSpec` | required |  |
-| `inference` | `InferenceConfig` | required |  |
-| `limits` | `Limits` | all defaults |  |
-| `measures` | `dict[str, MeasureSpec]` | `{}` | name -> aggregate over Loom's own logs; the name keys m.<name>. Every m.* referenced by an objective or capability condition must resolve here. |
-| `memory` | `TieredMemory \| RollingWindowMemory \| SummaryBufferMemory \| RetrievalMemory \| EntityMemory` | all defaults |  |
+| `goal` | `ObjectiveSpec` | required | The named conditions the agent reasons toward, and how often they are re-evaluated. |
+| `inference` | `InferenceConfig` | required | Which model answers each cycle and how it is reached. |
+| `limits` | `Limits` | all defaults | The safety circuit breaker on model calls and tokens per rolling window. |
+| `measures` | `dict[str, MeasureSpec]` | `{}` | name -> aggregate over Loom's own logs; the name keys m.<name> and is a bare identifier. Every m.* referenced by an objective, capability condition or notification trigger must resolve here; a measure nothing reads is computed anyway and warned about. |
+| `memory` | `TieredMemory \| RollingWindowMemory \| SummaryBufferMemory \| RetrievalMemory \| EntityMemory` | all defaults | How recent observations are assembled into the model's context each cycle, chosen by `policy` (default 'tiered'). |
 | `name` | `str` | required | Stable agent identity; keys memory, audit, the hub. A plain name (letters, digits, '_', '-', '.', not starting with '.'), never a path: it names the store file and the workspace folder. |
-| `notification_channels` | `dict[str, NotificationChannel]` | `{"stdout": "transport=<NotificationTransport.stdout: 'stdout'> target=None secret_ref=None"}` | label -> delivery channel. Dict-keyed so a duplicate label is unspellable (same idiom as export projections/child aliases). Defaults to one 'stdout' channel so a notification rule can never fire into the void (ADR 0010). |
+| `notification_channels` | `dict[str, NotificationChannel]` | `{"stdout": {"transport": "stdout"}}` | label -> delivery channel. Dict-keyed so a duplicate label is unspellable (same idiom as export projections/child aliases). Defaults to one 'stdout' channel so a notification rule can never fire into the void (ADR 0010); a bundle that sets this without a 'stdout' label must name channels on every rule. |
 | `notifications` | `dict[str, NotificationRule]` | `{}` | label -> code-disposed alert rule; the label is the routable semantic identity. A fired rule emits a delivery-agnostic notification object {rule, severity, text, ts, context}; the engine persists then delivers it to the rule's channels (ADR 0010) — see notification_channels. |
-| `observability` | `ObservabilityConfig` | all defaults |  |
+| `observability` | `ObservabilityConfig` | all defaults | Opt-in representation statistics recorded per cycle. |
 | `output_schema` | `OutputSchema` | all defaults | Shape the model must emit each cycle (validated; 'code disposes'). Built-in recommendation/rationale plus optional typed domain fields. |
 | `revision` | `str` | `""` | System-derived content hash; never set by the user. A value other than the derived hash is refused at load. |
-| `schema_version` | `str` | required | Which Bundle contract this file targets (ADR 0002). Required on every bundle (apiVersion-style): the runtime dispatches compatibility/migration on it, and rejects a file newer than itself rather than silently misreading. |
-| `storage` | `StorageConfig` | all defaults |  |
-| `timezone` | `str \| None` | `null` | The IANA zone name ('America/Mexico_City', spelled as the tz database spells it, so the same bundle loads on every OS) a measure's calendar `period` is read in, or 'host': the host embedding Loom passes the zone to `run_cycle` every cycle, and a cycle with none (or one for a bundle that does not declare 'host') is refused before it runs (ADR 0012). Required when any measure uses `period`; there is no silent UTC default, since a UTC day is not the person's day. |
+| `schema_version` | `str` | required | Which Bundle contract this file targets (ADR 0002). Required on every bundle (apiVersion-style) and exactly one of the versions this runtime reads (today 'v1'). `Bundle` itself refuses any other spelling as not a version this runtime reads, an older-looking 'v0' included. The loader (`load_bundle`) first says which kind of wrong it is: a newer major is refused with 'upgrade Loom', rather than misread, and the rest as unrecognized. |
+| `storage` | `StorageConfig` | all defaults | Where this agent's observation log and audit ledger live and how its footprint stays bounded (a local SQLite file). |
+| `timezone` | `str \| None` | `null` | The IANA zone name ('America/Mexico_City', spelled as the tz database spells it, so the same bundle loads on every OS) a measure's calendar `period` is read in, or 'host': the host embedding Loom passes the zone to `run_cycle` every cycle, and a cycle with none (or one for a bundle that does not declare 'host') is refused before it runs (ADR 0012); `python -m loom.core` and `python -m loom.api` have no host and refuse 'host' at load. Required when any measure uses `period`; there is no silent UTC default, since a UTC day is not the person's day. |
 
 ## Capability
 
@@ -273,14 +273,14 @@ through validate -> approve -> execute (see DESIGN.md §6). Capabilities are
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `approval` | `ApprovalMode` | required |  |
-| `condition` | `str \| None` | `null` | Optional CEL expression; the policy gate denies when it is false. See docs/decisions/0003-cel-policy-conditions.md. |
-| `handler` | `str \| None` | `null` | 'pkg.module:func' binding to the coded implementation. Absent -> resolved by the engine's built-in registry (none universal in v1; capabilities are coded). |
-| `method` | `str` | required |  |
-| `params_schema` | `dict[str, Any]` | `{}` | JSON Schema for params; the typed contract for semantic validation. |
+| `approval` | `ApprovalMode` | required | The floor the gate starts from: only `auto` runs without a person, `parent` and `human` park the proposal until someone releases it, `deny` refuses it. A false `condition` denies, and a measure with no data raises the mode to at least `human`, never below the floor. `human` and `parent` are refused at load where `audit.payloads` keeps no `model_output` (nothing could release it). |
+| `condition` | `str \| None` | `null` | Optional CEL over {m, actor, action}: the measures, the engine-supplied `Principal` (`actor.id`, `.kind`, `.roles`, `.authenticated`) and the proposal being gated (`action.method`, `.params`, `.rationale`). True leaves the `approval` floor, false denies, a measure with no data raises the mode to at least `human`. Refused at load: any other name (`now`, `state`), an undeclared measure, an `actor` field `Principal` lacks, and an `action.params.<x>` the `params_schema` does not list under `required` (the proposal may omit it, and the condition would halt the cycle). `action.params.*` is the model's own report, not authenticated. See docs/decisions/0003-cel-policy-conditions.md. |
+| `handler` | `str \| None` | `null` | 'pkg.module:func' (a dotted attribute path may follow the colon) binding the method to its coded implementation, imported when the registry is built: a spec that does not resolve to a callable fails there. Absent, every proposal for the method is refused ("no handler bound"): v1 has no built-in registry. |
+| `method` | `str` | required | The capability's name: what the model proposes and the registry's key. Unique in the bundle; with `workspace: true` it also names the folder. |
+| `params_schema` | `dict[str, Any]` | `{}` | JSON Schema (Draft 2020-12; an invalid one is refused at load) for the proposal's `params`. The model is shown it, a proposal that breaks it is re-asked then refused, and its top-level `description` is the capability's description in the prompt. `workspace` (with `workspace: true`) and `parent` (unless declared) are Loom's own keywords and may not be proposed. |
 | `reference` | `str \| None` | `null` | Pointer to deep usage docs for this method (a path/URL, not the docs themselves) — loaded into context only when the capability is actively being considered. Progressive disclosure, the same move BehaviorSpec's length caps make for prose: keep the always-loaded bundle lean by keeping the bulk out of it. Refused at load until the core loop reads it. |
-| `returns` | `dict[str, Any] \| None` | `null` | Optional JSON Schema for the result payload — types the agent-specific slice of the outcome event a bespoke consumer reads. The event envelope around it (type/timestamp/status) is uniform, part of the Agent API contract (DESIGN.md §12). |
-| `risk` | `RiskTier` | required |  |
+| `returns` | `dict[str, Any] \| None` | `null` | Optional JSON Schema (Draft 2020-12; an invalid one is refused at load) for the handler's result. The executor checks the result against it after the handler has run, so its effect has happened: a result that fails is recorded as `invalid_result`, not `success`. Shown in the definition view. |
+| `risk` | `RiskTier` | required | A load-time classification (ADR 0003 §1): `dangerous` may only be `human`- or `deny`-approved. No gate or executor reads it, and `read_only` and `mutating` differ in nothing but the label the definition view shows. |
 | `secret_ref` | `str \| None` | `null` | Vault pointer for the handler's OWN outbound credential; never inline. Refused at load until handlers receive it. |
 | `workspace` | `bool` | `false` | True: Loom calls the handler with `workspace=<Path>`, a folder it creates for this method inside the store's own data folder (`<store folder>/workspaces/<bundle name>/<method>/`). The bundle names no path and the model never sees it, so it is not a param: a `workspace` key in `params_schema` is refused, and so is a method name that is not a plain name (the bundle's own name must always be one). The handler must accept `workspace=`, checked when the registry is built (ADR 0008 §1). |
 
@@ -551,16 +551,17 @@ exactly-once streams with no natural key.
 
 ## InferenceConfig
 
-Provider abstraction over an OpenAI-compatible interface.
+Which model answers and how Loom reaches it: a subprocess, an in-process model, the
+embedding host's own transport, or an OpenAI-compatible HTTP server.
 
 **Fields:** (named as a bundle spells them)
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `endpoint` | `str \| None` | `null` | OpenAI-compatible base URL. With provider 'local' its host must be loopback (localhost, 127.0.0.0/8, ::1). Refused for providers with no server ('codex-cli', 'claude-cli', 'mlx', 'host'). |
-| `location` | `Locality` | `"remote"` | Enforced guardrail; 'local' admits only known-local providers ('local', 'mlx'). Under 'host' the host's own transport states this instead (`HostTransport.locality`) -- a disagreement is refused before any cycle, never trusted blind (ADR 0012). |
+| `endpoint` | `str \| None` | `null` | OpenAI-compatible base URL, an http(s) URL with a host. Required unless the provider has a default endpoint ('openai', 'openrouter'). With provider 'local' its host must be loopback (localhost, 127.0.0.0/8, ::1). Refused for providers with no server ('codex-cli', 'claude-cli', 'mlx', 'host'). |
+| `location` | `Locality` | `"remote"` | Declared and checked at load against `provider`, not a runtime filter: 'local' admits only the known-local providers ('local', 'mlx'), which cannot be 'remote'. Under 'host' the host's own transport states this instead (`HostTransport.locality`) -- a disagreement is refused before any cycle, never trusted blind (ADR 0012). |
 | `model` | `str \| None` | `null` | Required for every provider except 'host', where the host supplies the model; when given there anyway, it is only a ledger label (the request-model name `run_cycle` records), never resolved locally. |
-| `provider` | `str` | required | 'local', 'anthropic', 'openai', 'host' (the host embedding Loom supplies the model and transport, ADR 0012), ... |
+| `provider` | `str` | required | Which transport Loom builds: 'claude-cli' and 'codex-cli' run the coding-agent CLI as a subprocess, 'mlx' runs mlx-lm in process (Apple silicon), 'host' means the host embedding Loom supplies the model and transport (ADR 0012), and any other name is an OpenAI-compatible HTTP server at `endpoint`: 'openai' and 'openrouter' have a default endpoint, every other name ('local' too) is refused at load without one. |
 | `session` | `SessionMode` | `"fresh"` | 'fresh' makes every cycle a stateless call. 'keep' resumes the agent's own last session each cycle and sends it only what arrived since; only the coding-agent providers ('claude-cli', 'codex-cli') keep one, any other is refused at load, and so is one whose `audit.payloads` keeps no model text. |
 | `structured_output` | `StructuredOutputMode` | `"prompt_fallback"` | Generation method; mapped per provider. Only `prompt_fallback` has a runtime reader; the others are refused at load. |
 
@@ -633,13 +634,14 @@ per-method Limits this would need.
 
 ## Locality
 
-**Enum:** Where a resource runs/lives. `local` is an *enforced* guardrail (refuse
-remote) — shared vocabulary across inference and storage.
+**Enum:** Where a resource runs or lives, declared and checked at load: `inference.location`
+must agree with its provider and `storage.location` with the backend. It is a
+declaration refused when it is wrong, not a runtime filter on what leaves the machine.
 
 **Values:**
 
-- `local` = `local`
-- `remote` = `remote`
+- `local` = `local` — on this machine: refused for a provider not known to run here ('local', 'mlx' are)
+- `remote` = `remote` — off this machine: refused for 'local' and 'mlx', and for storage (no remote backend)
 
 ## MeasureSpec
 
@@ -676,16 +678,16 @@ migration (CLAUDE.md "persist sufficient statistics"). See DESIGN.md §8.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `aggregation` | `Aggregation` | required |  |
-| `default` | `float \| None` | `null` | Value when the window is empty / denominator is 0. Unset -> the measure is `no_data`, and an objective referencing it reports `no_data`, never `failed`. |
-| `field` | `str \| None` | `null` | Column or 'fields.<path>' to aggregate/select; required for sum/avg/min/max/latest/earliest, unused for count/ratio. |
-| `filter` | `str \| None` | `null` | Optional CEL over one observation row (envelope columns + fields.*). For `ratio` this is the numerator predicate. |
-| `group_by` | `str \| list[str] \| None` | `null` | Column(s)/'fields.<path>' to bucket the aggregate by. When set, m.<name> binds to a MAP {group_key -> scalar} instead of a bare scalar; objectives/conditions quantify over it with a CEL macro (`m.x.all(k, m.x[k] <= 0.9)` / `.exists(...)`) — the key lets a notification or action name the offending group. Paired with 'latest'/'earliest' this is last-value-per-group — current state per tracked entity. |
-| `max_groups` | `int` | `1000` | Cardinality cap on distinct group_by keys per window. Only meaningful with 'group_by'. |
-| `of` | `str \| None` | `null` | `ratio` only: denominator CEL predicate; defaults to all rows in the window. |
+| `aggregation` | `Aggregation` | required | How the matching rows in the window collapse to the value bound at `m.<name>` (a {group -> value} map with `group_by`). `sum`, `avg`, `min`, `max`, `latest` and `earliest` need `field`, `count` and `ratio` refuse it, and `ratio` needs `filter`. |
+| `default` | `float \| None` | `null` | Value when the window is empty / denominator is 0. Unset -> the measure is `no_data`, and an objective referencing it reports `no_data`, never `failed`. With `group_by` an empty window is an empty map and `default` fills only a group whose own aggregate is empty. |
+| `field` | `str \| None` | `null` | What to aggregate or select: a column of the observation row (one of id, ingested_at, raw_ref, source, tags, timestamp, timestamp_imputed, type) or 'fields.<path>' into the extracted values; any other name, or an empty path segment ('fields.a..b'), is refused at load. Required for sum/avg/min/max/latest/earliest, refused for count/ratio. sum/avg/min/max take numbers only (a boolean is 1/0; a string, null or absent value contributes nothing); latest/earliest return any value. |
+| `filter` | `str \| None` | `null` | Optional CEL over one observation row, which binds `type`, `source` (the adapter name, or '<adapter>.<stream>' for a stream), `id`, `fields` (the extracted values) and `unextracted` (field -> reason for a field held back). Any other name (`timestamp`, `tags`, `ingested_at`, `m`) is refused at load; a row the expression cannot be evaluated on (a missing field, a type mismatch) does not match. For `ratio` this is the numerator predicate. |
+| `group_by` | `str \| list[str] \| None` | `null` | Column(s)/'fields.<path>' to bucket the aggregate by (names as for `field`); at least one, and a string and a one-item list give the same keys. A key is the value when one column holds a string, else a JSON array of the columns' values (`["a", 1]`). When set, m.<name> binds to a MAP {group_key -> scalar} instead of a bare scalar; objectives/conditions quantify over it with a CEL macro (`m.x.all(k, m.x[k] <= 0.9)` / `.exists(...)`) — the key lets a notification or action name the offending group. Paired with 'latest'/'earliest' this is last-value-per-group — current state per tracked entity. |
+| `max_groups` | `int` | `1000` | Cardinality cap on distinct group_by keys, rolled-up groups included. More raises and fails the cycle, never truncates. Refused without 'group_by'. |
+| `of` | `str \| None` | `null` | `ratio` only (refused otherwise): the denominator predicate, over the same names as `filter`; unset counts every row in the window. The numerator is not limited to the rows this matches, so the ratio can exceed 1. |
 | `offset` | `Duration \| None` | `null` | Shift the window back by this much before aggregating, so m.<name> binds a *prior* period's value (an objective then compares current vs prior — trend). Requires 'window'; shifting an all-time aggregate back is meaningless. |
 | `period` | `Period \| None` | `null` | Calendar-aligned window: the current `day`, ISO `week` (Monday start) or `month`, from its start in the bundle's `timezone` up to now (e.g. `day` = since local midnight; a rolling `1d` window is the last 24 hours). Exclusive with 'window'; needs a top-level `timezone`; 'offset' is not valid with it. |
-| `window` | `Duration \| None` | `null` | Lookback over which the aggregate is computed — a property of the measure, not the objective. Omit (null) for an all-time aggregate over the agent's entire log (no time bound). |
+| `window` | `Duration \| None` | `null` | Rolling lookback over which the aggregate is computed — a property of the measure, not the objective. Omit (null) for an all-time aggregate over the agent's entire log (no time bound). Raw rows older than the longest window plus offset of any measure roll up (`storage.retention.raw_window`). |
 
 ## NormalizeMode
 
@@ -742,29 +744,30 @@ inline credential).
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `secret_ref` | `str \| None` | `null` | Vault pointer for a delivery credential; never inline. Forbidden for 'stdout' (nothing to authenticate). |
+| `secret_ref` | `str \| None` | `null` | Vault pointer for a delivery credential; never inline. Resolved when the notification is delivered and sent as an `Authorization: Bearer` header on the POST, over whatever scheme `target` has. Forbidden for 'stdout' (nothing to authenticate). |
 | `target` | `str \| None` | `null` | Destination the transport delivers to (e.g. a webhook URL). Required for 'webhook'; forbidden for 'stdout'. For 'webhook' must be an http(s) URL with a host, parsed the same way delivery parses it (httpx.URL) so a load-time pass guarantees delivery can parse it too. |
-| `transport` | `NotificationTransport` | required |  |
+| `transport` | `NotificationTransport` | required | The delivery protocol: 'stdout' prints a line, 'webhook' POSTs the notification as JSON. |
 
 ## NotificationRule
 
 A code-disposed alert.
 
-The engine evaluates ``when`` (CEL over ``{m, status, out, state}``) each cycle; if true
-it emits a normalized, delivery-agnostic notification object. **The model never decides
-to send** — so it can neither hallucinate a false alert nor forget a real one; it
-influences only through *validated* output fields the condition may read (e.g.
-``out.severity``). ``cooldown`` debounces a standing condition so it can't spam.
+The engine evaluates ``when`` (CEL over ``{m, out}``, ``contracts/bindings.py``) each
+cycle; if true it emits a normalized, delivery-agnostic notification object. **The model
+never decides to send** — so it can neither hallucinate a false alert nor forget a real
+one; it influences only through *validated* output fields the condition may read
+(e.g. a required ``out.severity``). ``cooldown`` debounces a standing condition so it
+can't spam.
 
 **Fields:** (named as a bundle spells them)
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `channels` | `list[str] \| None` | `null` | Channel labels (keys into Bundle.notification_channels) this rule delivers to when it fires. None -> the default 'stdout' channel (DEFAULT_NOTIFICATION_CHANNEL). Every label named here, explicit or defaulted, must exist in notification_channels or the bundle fails to load (ADR 0010). |
-| `cooldown` | `Duration \| None` | `null` | Suppress re-firing while the condition persists. None -> may fire each cycle it holds. |
-| `message` | `str \| None` | `null` | Human-readable text template; may reference out.recommendation etc. None -> engine default from rule label + condition. |
-| `severity` | `Severity` | `"warning"` |  |
-| `when` | `str` | required | CEL over {m, status, out, state}; the deterministic trigger — code disposes, never the model. |
+| `channels` | `list[str] \| None` | `null` | Channel labels (keys into Bundle.notification_channels) this rule delivers to when it fires; at least one, so a rule never fires into the void (ADR 0010 §5). None -> the default 'stdout' channel (DEFAULT_NOTIFICATION_CHANNEL). Every label named here, explicit or defaulted, must exist in notification_channels or the bundle fails to load (ADR 0010). |
+| `cooldown` | `Duration \| None` | `null` | Minimum time between two firings of this rule: one within `cooldown` of the rule's last stored firing is dropped, whether or not the condition lapsed in between. A firing is stored before it is delivered (ADR 0010 §1), so the count holds across restarts. None -> may fire each cycle it holds. |
+| `message` | `str \| None` | `null` | Text of the notification, a Python `str.format` template: only `{out.<field>}` fills (`recommendation`, `rationale` or a required output field), as its value's own text, and `{{` and `}}` are literal braces. An unbalanced brace, a `!conversion` or `:format spec` (what it can format depends on the value's type) or any other name is refused at load. None -> '<label>: <when>'. |
+| `severity` | `Severity` | `"warning"` | A label carried to the stored notification, the stdout line and the webhook body; nothing routes or branches on it (ADR 0010 §4). |
+| `when` | `str` | required | CEL over {m, out}: the measures and the cycle's validated output (`out.recommendation`, `out.rationale`, and each output field declared `required: true`). The deterministic trigger — code disposes, never the model. A measure with no data skips the rule that cycle, and so does a cycle with no model emission for a rule that reads `out`. Refused at load: any other name (`status`, `state`, `now`), an undeclared measure or output field, and an output field that is not required (the model may omit it, and the rule could not be evaluated). |
 
 ## NotificationTransport
 
@@ -777,8 +780,8 @@ Discord, ntfy, a personal server), the same no-lock-in move
 
 **Values:**
 
-- `stdout` = `stdout`
-- `webhook` = `webhook`
+- `stdout` = `stdout` — one line on the process's standard output; no `target`, no `secret_ref`
+- `webhook` = `webhook` — one HTTP POST of the notification as JSON to `target`
 
 ## Objective
 
@@ -804,9 +807,9 @@ See DESIGN.md §5.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `condition` | `str` | required | CEL over {m, state, now}; the single source of truth for any threshold. |
-| `deadline` | `Duration \| None` | `null` | Terminal-only expiry horizon relative to activation; resolved to an absolute UTC deadline once by the engine, keyed by `condition`. Past it unmet -> `expired`. |
-| `terminal` | `bool` | `false` | Reach-once achievement (retire on met) vs invariant maintain (default). |
+| `condition` | `str` | required | CEL over `m` alone (the measures, `m.<name>`), the single source of truth for any threshold: true is `pass`, false `fail`, and a measure with no data yet makes it `no_data`, never `fail`. Refused at load: any other name (`now`, `state`) and any undeclared measure. A condition that evaluates to a non-boolean fails the cycle. |
+| `deadline` | `Duration \| None` | `null` | Terminal only (refused on an invariant): the horizon after the objective's activation at which, still not passing, it becomes `expired`. The engine pins the absolute time once under this `condition`, so a longer deadline in a later revision does not move it, and a changed condition starts a new clock. |
+| `terminal` | `bool` | `false` | True: a reach-once achievement, `met` after it passes on every evaluation across at least `goal.evaluate_every` (one passing cycle never counts) and then retired from the model's context. False (default): an invariant kept forever. |
 
 ## ObjectiveSpec
 
@@ -817,8 +820,8 @@ declares, *status* is what the engine computes.
 
 Each value is either a bare **CEL string** (shorthand for an *invariant* objective —
 the common case, zero extra ceremony) or a full :class:`Objective` (``condition`` +
-``terminal`` + ``deadline``). CEL is over measures (``m``), ``state`` and ``now`` —
-the same evaluator as ``Capability.condition`` (ADR 0003). The label keys it for
+``terminal`` + ``deadline``). CEL is over the measures (``m``) alone, checked at load
+against ``contracts/bindings.py`` (ADR 0003). The label keys it for
 logs/rendering and is named after its measure when 1:1. The threshold lives *only* in
 the CEL, never duplicated in prose, so it cannot drift. Qualitative intent is not a
 goal; it lives in ``BehaviorSpec.principles``.
@@ -831,8 +834,8 @@ invariant objective keeps it running. See DESIGN.md §5.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `evaluate_every` | `str` | `"1d"` | Cadence hint for the external scheduler (Loom never schedules itself, DESIGN.md §5): `python -m loom.config --launchd` renders it as the heartbeat plist's StartInterval. |
-| `objectives` | `dict[str, str \| Objective]` | required | label -> CEL string (invariant shorthand) OR an Objective {condition, terminal, deadline}. The condition is the single source of truth. |
+| `evaluate_every` | `str` | `"1d"` | The heartbeat's cadence. Loom never schedules itself (DESIGN.md §5): `python -m loom.config --launchd` renders it as the heartbeat plist's StartInterval, and it is also the stability window a terminal objective must pass across to become `met`. |
+| `objectives` | `dict[str, str \| Objective]` | required | label -> CEL string (invariant shorthand) OR an Objective {condition, terminal, deadline}; at least one. The condition is the single source of truth. |
 
 ## ObservabilityConfig
 
@@ -970,30 +973,27 @@ an anti-pattern: that field is model-self-reported, not authenticated. See ADR 0
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `authenticated` | `bool` | `false` |  |
-| `id` | `str` | required |  |
-| `kind` | `PrincipalKind` | required |  |
-| `roles` | `list[str]` | `[]` |  |
+| `authenticated` | `bool` | `false` | Whether the actor proved who it is, read as `actor.authenticated`. Loom performs no authentication: false on every cycle it starts, and a release request sets it by its own say-so. |
+| `id` | `str` | required | Stable identifier of the actor: `cli-<8 hex>` for a CLI or launchd cycle, `api` for a cycle the Agent API starts; a release request carries whatever id its caller gives. |
+| `kind` | `PrincipalKind` | required | Who or what is acting; Loom's own entry points supply `system` (the CLI heartbeat) and `service` (the Agent API). |
+| `roles` | `list[str]` | `[]` | Role names the actor claims, read as `actor.roles`. Loom assigns none: a cycle it starts carries none, and a release request's roles are its caller's own claim, since Loom authenticates no one. |
 
 ## PrincipalKind
 
-**Enum:** Who/what is acting. A human is one kind — richer human identity (name/prefs/
-workspace) is out of Loom's scope and lives in a consumer app above it (e.g. a HUB).
-
-`agent` is a spawned child Loom instance acting as the triggering
-principal — e.g. a child's own cycle, or the parent signing off an
-`ApprovalMode.parent` decision as a validated action through its own
-registry. `_ACTOR_FIELDS` (`contracts/bundle.py`) is read off `Principal`
-itself, so this addition needs no extra CEL wiring.
+**Enum:** Who/what is acting, as a condition reads `actor.kind`. A human is one kind — richer
+human identity (name/prefs/workspace) is out of Loom's scope and lives in a consumer
+app above it. Loom's own entry points build two kinds, `system` and `service`; the
+rest are values a host application or a release request may carry
+(`_ACTOR_FIELDS` in `contracts/bundle.py` is read off `Principal` itself).
 
 **Values:**
 
-- `adapter` = `adapter`
-- `agent` = `agent`
-- `human` = `human`
-- `schedule` = `schedule`
-- `service` = `service`
-- `system` = `system`
+- `adapter` = `adapter` — no Loom entry point builds it: no adapter-triggered cycle exists yet (ADR 0003 §3)
+- `agent` = `agent` — no Loom entry point builds it: a child answers through the child API as `service`
+- `human` = `human` — a person; no Loom entry point builds it, a release request may name it
+- `schedule` = `schedule` — no Loom entry point builds it: the CLI heartbeat is `system`
+- `service` = `service` — a cycle the Agent API starts (id `api`)
+- `system` = `system` — the heartbeat: the CLI cycle launchd runs (id `cli-<8 hex>`)
 
 ## RetentionSpec
 
@@ -1033,11 +1033,14 @@ backend has a vector index.
 
 ## RiskTier
 
+**Enum:** A capability's load-time classification (ADR 0003 §1): its one effect is the
+approval floor `dangerous` sets; nothing reads it at runtime.
+
 **Values:**
 
-- `dangerous` = `dangerous`
-- `mutating` = `mutating`
-- `read_only` = `read_only`
+- `dangerous` = `dangerous` — may only be `human`- or `deny`-approved; `auto` and `parent` are refused at load
+- `mutating` = `mutating` — a label only: loads and runs exactly like `read_only`
+- `read_only` = `read_only` — a label only: loads and runs exactly like `mutating`
 
 ## RollingWindowMemory
 
@@ -1058,7 +1061,7 @@ Last N observations verbatim, time-ordered. No summarization, no search.
 **Values:**
 
 - `fresh` = `fresh` — every cycle is a stateless call
-- `keep` = `keep` — a cycle after the first resumes the agent's own last session
+- `keep` = `keep` — a cycle after the first resumes the agent's own last session; coding-agent providers only
 
 ## Severity
 
@@ -1071,9 +1074,9 @@ no way to typo-check a destination at load. See ADR 0010.
 
 **Values:**
 
-- `critical` = `critical`
-- `info` = `info`
-- `warning` = `warning`
+- `critical` = `critical` — a label only, like `info`
+- `info` = `info` — a label only: stored, printed and sent; nothing branches on it
+- `warning` = `warning` — the default
 
 ## SourceDurability
 
@@ -1133,8 +1136,8 @@ mandatory regardless of method — this only reduces retries. See DESIGN.md §5.
 
 **Values:**
 
-- `grammar` = `grammar` — **reserved**, refused at load; local: constrained decoding (XGrammar/GBNF)
-- `native` = `native` — **reserved**, refused at load; cloud: provider structured-output / tool-calling
+- `grammar` = `grammar` — **reserved**, refused at load; local: constrained decoding (XGrammar/GBNF); refused at load, unbuilt
+- `native` = `native` — **reserved**, refused at load; cloud: provider structured-output / tool-calling; refused at load, unbuilt
 - `prompt_fallback` = `prompt_fallback` — universal: prompt -> parse -> validate -> retry
 
 ## SummaryBufferMemory

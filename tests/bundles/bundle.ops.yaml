@@ -117,8 +117,8 @@ capabilities:
 
 # --- inference (cloud) ---------------------------------------------------------
 inference:
-  provider: anthropic
-  model: "claude-sonnet-4-5"
+  provider: openrouter                    # a provider Loom builds, with a default endpoint
+  model: "anthropic/claude-sonnet-4.5"
   location: remote
   structured_output: prompt_fallback
 

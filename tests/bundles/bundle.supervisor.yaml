@@ -76,6 +76,7 @@ capabilities:
 inference:
   provider: local
   model: "foundation-models:on-device"
+  endpoint: "http://127.0.0.1:8080/v1"   # a local OpenAI-compatible server; 'local' has no default endpoint
   location: local
   structured_output: prompt_fallback
 

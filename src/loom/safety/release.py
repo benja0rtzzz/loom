@@ -249,7 +249,7 @@ async def approve(
 
         capability = registry.capability(proposal.method)
         assert capability is not None, "Registry.validate() returned ok=True but capability is missing"
-        decision = evaluate_gate(capability, actor, measures)
+        decision = evaluate_gate(capability, actor, measures, proposal)
         if decision.mode is ApprovalMode.deny:
             executor._write(
                 proposal_id,

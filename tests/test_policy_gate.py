@@ -12,10 +12,18 @@ from __future__ import annotations
 
 import pytest
 
-from loom.contracts.action import ApprovalMode, Principal, PrincipalKind, RiskTier
+from loom.contracts.action import ActionProposal, ApprovalMode, Principal, PrincipalKind, RiskTier
 from loom.contracts.bundle import Capability
 from loom.safety import NO_DATA
-from loom.safety.gate import GateEvaluationError, evaluate_gate
+from loom.safety.gate import GateEvaluationError
+from loom.safety.gate import evaluate_gate as _evaluate_gate
+
+_PROPOSAL = ActionProposal(method="do_thing", rationale="r")
+
+
+def evaluate_gate(capability, actor, values, proposal=_PROPOSAL):
+    """The gate for the one proposal most of these tests gate; a test that reads it passes its own."""
+    return _evaluate_gate(capability, actor, values, proposal)
 
 
 def _cap(**kwargs) -> Capability:

@@ -185,7 +185,7 @@ def _on_target_bundle(**overrides) -> Bundle:
         goal=ObjectiveSpec(objectives={"trivial": "1 == 1"}),
         behavior=BehaviorSpec(directive="a terse test agent"),
         inference=InferenceConfig(
-            provider="local", model="m", location=Locality.local,
+            provider="local", model="m", endpoint="http://127.0.0.1:8080/v1", location=Locality.local,
             structured_output=StructuredOutputMode.prompt_fallback,
         ),
     )

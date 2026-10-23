@@ -494,7 +494,7 @@ def _reasoning_bundle(**overrides) -> Bundle:
         measures={"count_x": {"aggregation": "count", "filter": "type == 'x'", "default": 0}},
         behavior=BehaviorSpec(directive="a test bundle"),
         inference=InferenceConfig(
-            provider="local", model="m", location=Locality.local,
+            provider="local", model="m", endpoint="http://127.0.0.1:8080/v1", location=Locality.local,
             structured_output=StructuredOutputMode.prompt_fallback,
         ),
         capabilities=[
@@ -653,7 +653,7 @@ def test_list_detail_no_fastapi(tmp_path):
             measures={{"count_x": {{"aggregation": "count", "filter": "type == 'x'", "default": 0}}}},
             behavior=BehaviorSpec(directive="a test bundle"),
             inference=InferenceConfig(
-                provider="local", model="m", location=Locality.local,
+                provider="local", model="m", endpoint="http://127.0.0.1:8080/v1", location=Locality.local,
                 structured_output=StructuredOutputMode.prompt_fallback,
             ),
         )

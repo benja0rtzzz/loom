@@ -158,12 +158,18 @@ def _finance_bundle(**overrides) -> Bundle:
                 method="transfer",
                 risk=RiskTier.dangerous,
                 approval=ApprovalMode.human,
+                params_schema={
+                    "type": "object",
+                    "properties": {"amount": {"type": "number"}},
+                    "required": ["amount"],
+                },
                 condition="action.params.amount <= 10000",
             ),
         ],
         inference=InferenceConfig(
             provider="local",
             model="foundation-models:on-device",
+            endpoint="http://127.0.0.1:8080/v1",
             location=Locality.local,
             structured_output=StructuredOutputMode.prompt_fallback,
         ),
@@ -1247,11 +1253,13 @@ def test_inference_locality_enforced():
     with pytest.raises(ValidationError, match="cannot be paired"):
         InferenceConfig(provider="local", model="foo", location=Locality.remote)
     # Consistent pairings are fine.
-    assert InferenceConfig(provider="anthropic", model="claude-x", location=Locality.remote)
-    assert InferenceConfig(provider="local", model="foo", location=Locality.local)
+    assert InferenceConfig(provider="openai", model="gpt-x", location=Locality.remote)
+    assert InferenceConfig(provider="local", model="foo", location=Locality.local, endpoint="http://127.0.0.1:8080/v1")
     assert InferenceConfig(provider="mlx", model="foo", location=Locality.local)
     # An unknown provider may declare remote; the transport resolves it.
-    assert InferenceConfig(provider="together", model="x", location=Locality.remote)
+    assert InferenceConfig(
+        provider="together", model="x", location=Locality.remote, endpoint="https://api.together.xyz/v1"
+    )
 
 
 def test_inference_mlx_refuses_remote():
@@ -1427,7 +1435,9 @@ def test_notification_out_ref_resolves():
         )
     # The built-in recommendation/rationale and a declared output field both resolve.
     _finance_bundle(
-        output_schema=OutputSchema(fields={"severity": OutputField(type="string", description="x")}),
+        output_schema=OutputSchema(
+            fields={"severity": OutputField(type="string", description="x", required=True)}
+        ),
         notifications={
             "ok": NotificationRule(
                 when="m.spend_mxn > 0 && out.severity == 'x' && out.recommendation != ''"

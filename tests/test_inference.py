@@ -791,9 +791,10 @@ def test_build_transport_env_provider(monkeypatch):
 
 
 def test_local_transport_needs_endpoint():
-    cfg = InferenceConfig(provider="local", model="qwen3", location="local")
-    with pytest.raises(ValueError, match="endpoint"):
-        build_transport(cfg)
+    # An HTTP provider with no endpoint and no default one is refused at load, so no config
+    # reaches `build_transport` without a place to connect.
+    with pytest.raises(ValueError, match="no default endpoint"):
+        InferenceConfig(provider="local", model="qwen3", location="local")
     cfg = InferenceConfig(
         provider="local", model="qwen3", location="local", endpoint="http://127.0.0.1:8080/v1"
     )

@@ -28,7 +28,7 @@ from loom.contracts import (
     NotificationRule,
     ObjectiveSpec,
 )
-from loom.contracts.action import ApprovalMode, Principal, PrincipalKind, RiskTier
+from loom.contracts.action import ActionProposal, ApprovalMode, Principal, PrincipalKind, RiskTier
 from loom.contracts.cel import compile_cel
 from loom.safety.evaluator import evaluate_condition
 from loom.safety.gate import evaluate_gate
@@ -88,7 +88,9 @@ def _gate(expr: str):
     cap = Capability(
         method="do_thing", risk=RiskTier.mutating, approval=ApprovalMode.auto, condition=expr,
     )
-    return evaluate_gate(cap, Principal(id="u1", kind=PrincipalKind.human), {})
+    return evaluate_gate(
+        cap, Principal(id="u1", kind=PrincipalKind.human), {}, ActionProposal(method="do_thing", rationale="r")
+    )
 
 
 def _capability_bundle(expr: str):
@@ -201,3 +203,9 @@ def test_pushdown_narrow_matches_present(require_re2):
     # this legitimately falls through to `None` -- the point here is only
     # that it does *not* raise when re2 is available.
     narrow("type.matches('x')")
+
+
+def test_a_leading_dot_call_is_refused_too(hide_re2):
+    # `.matches('a', 'a')` is the free-function form with a leading dot (`dot_ident_arg`).
+    with pytest.raises(ValueError, match=_REASON):
+        compile_cel(".matches('a', 'a')")

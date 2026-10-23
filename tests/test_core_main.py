@@ -21,7 +21,7 @@ import httpx
 import pytest
 
 from loom.config import load_bundle
-from loom.contracts import ApprovalMode, NotificationChannel, NotificationTransport
+from loom.contracts import ApprovalMode, NotificationChannel, NotificationTransport, PrincipalKind
 from loom.core import loop
 from loom.core.__main__ import _run, main
 from loom.inference import ChatTransport, Completion, Message, TransportError
@@ -276,6 +276,24 @@ async def test_run_threads_now(tmp_path, monkeypatch, call, now):
 
     assert code == 0
     assert seen["now"] == now
+
+
+async def test_heartbeat_actor_is_system(tmp_path, monkeypatch):
+    # ADR 0003 §3: a heartbeat's actor is `system`; a condition reads it as `actor.kind`.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("loom.core.__main__.load_bundle", lambda path: _loadable_bundle())
+    monkeypatch.setattr("loom.core.__main__.build_transport", lambda cfg: _StubTransport())
+    seen = {}
+
+    async def fake_run_cycle(*args, **kwargs):
+        seen["actor"] = kwargs["actor"]
+        return _fake_cycle_result()
+
+    monkeypatch.setattr("loom.core.__main__.run_cycle", fake_run_cycle)
+
+    assert await _run(str(BUNDLE)) == 0
+    assert seen["actor"].kind is PrincipalKind.system
+    assert seen["actor"].id.startswith("cli-")
 
 
 # Flag position doesn't matter: the parser assumes no order.

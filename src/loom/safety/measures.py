@@ -22,6 +22,7 @@ from datetime import date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from ..contracts.bindings import MEASURE_COLUMNS
 from ..contracts.bundle import Aggregation, MeasureSpec, Period
 from ..contracts.duration import parse_duration
 from ..errors import LoomError
@@ -72,11 +73,6 @@ class MeasureCardinalityError(MeasureComputationError):
     """`group_by` produced more distinct groups than `max_groups`. Deliberately loud:
     silently truncating the map would silently change the objective's verdict."""
 
-
-# Real columns on the observations table a `field`/`group_by` may name directly.
-_ENVELOPE_COLUMNS = frozenset(
-    {"source", "id", "type", "timestamp", "ingested_at", "timestamp_imputed", "raw_ref", "tags"}
-)
 
 _FIELDS_PREFIX = "fields."
 
@@ -246,18 +242,12 @@ def _value_sql(ref: str, gcs: Mapping[str, str]) -> str:
         if col:
             return f'"{col}"'
         return "json_extract(fields, '$.{}')".format(path.replace("'", "''"))
-    if ref in _ENVELOPE_COLUMNS:
+    if ref in MEASURE_COLUMNS:
         return f'"{ref}"'
     raise MeasureComputationError(
         f"unknown column reference {ref!r}; use 'fields.<path>' or one of "
-        f"{sorted(_ENVELOPE_COLUMNS)}"
+        f"{sorted(MEASURE_COLUMNS)}"
     )
-
-
-def _group_refs(spec: MeasureSpec) -> list[str]:
-    if spec.group_by is None:
-        return []
-    return spec.group_by if isinstance(spec.group_by, list) else [spec.group_by]
 
 
 _SQL_AGG = {
@@ -290,7 +280,7 @@ def _sql_partials(
         if spec.group_by is None:
             sql = f"SELECT * FROM observations{where} ORDER BY {order} LIMIT 1"
         else:
-            partition = ", ".join(_value_sql(r, gcs) for r in _group_refs(spec))
+            partition = ", ".join(_value_sql(r, gcs) for r in spec.group_refs())
             sql = (
                 f"SELECT * FROM (SELECT *, ROW_NUMBER() OVER "
                 f"(PARTITION BY {partition} ORDER BY {order}) AS _loom_rn "
@@ -304,7 +294,7 @@ def _sql_partials(
             p.sel_ts = row["timestamp"]
         return buckets
 
-    gsel = ", ".join(_value_sql(r, gcs) for r in _group_refs(spec))
+    gsel = ", ".join(_value_sql(r, gcs) for r in spec.group_refs())
     group_sql = f" GROUP BY {gsel}" if gsel else ""
     if agg is Aggregation.count:
         select = "COUNT(*)"
@@ -319,7 +309,7 @@ def _sql_partials(
         select = f"{_SQL_AGG[agg]}({vnum}), COUNT({vnum})"
     prefix = f"{gsel}, " if gsel else ""
     sql = f"SELECT {prefix}{select} FROM observations{where}{group_sql}"
-    n_group_cols = len(_group_refs(spec))
+    n_group_cols = len(spec.group_refs())
     for row in conn.execute(sql, time_params):
         parts = [row[i] for i in range(n_group_cols)]
         key = json.dumps(parts, sort_keys=True) if n_group_cols else ""
@@ -531,9 +521,9 @@ def _finalize(spec: MeasureSpec, p: _Partial) -> Any:
 def _display_key(spec: MeasureSpec, canonical: str) -> str:
     """The m.<name> map key. The common single-column string group (the reference
     bundle's shape) binds the raw string so a notification can name the group
-    verbatim; anything else keeps the canonical JSON encoding (also
-    `_rollup_state`'s)."""
+    verbatim, whether `group_by` was written as a string or a one-item list;
+    anything else keeps the canonical JSON encoding (also `_rollup_state`'s)."""
     parts = json.loads(canonical)
-    if isinstance(spec.group_by, str) and len(parts) == 1 and isinstance(parts[0], str):
+    if len(spec.group_refs()) == 1 and isinstance(parts[0], str):
         return parts[0]
     return canonical

@@ -23,7 +23,7 @@ import time
 
 import celpy
 
-from loom.contracts.action import ApprovalMode, Principal, PrincipalKind, RiskTier
+from loom.contracts.action import ActionProposal, ApprovalMode, Principal, PrincipalKind, RiskTier
 from loom.contracts.bundle import Capability, NotificationRule
 from loom.safety import evaluator as evaluator_mod
 from loom.safety import gate as gate_mod
@@ -98,7 +98,7 @@ def test_concurrent_compiles_never_overlap(monkeypatch):
     calls = [
         lambda i: compile_row_predicate(f"id == '{i}'"),
         lambda i: pushdown_mod.narrow(f"id == '{i}'"),
-        lambda i: evaluate_gate(cap, actor, {"spend": i}),
+        lambda i: evaluate_gate(cap, actor, {"spend": i}, ActionProposal(method="do_thing", rationale="r")),
         lambda i: evaluate_condition("m.spend < 100", {"spend": i}),
         lambda i: evaluate_notifications(rules, {"recommendation": "buy"}, {"spend": i}),
         lambda i: compute_margin(f"m.spend < {i}", {"spend": i - 1}),

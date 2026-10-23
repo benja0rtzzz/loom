@@ -22,7 +22,6 @@ import hashlib
 import json
 import math
 import re
-import string
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -44,6 +43,7 @@ from ..contracts.adapter import (
     SkippedRecord,
     Transport,
 )
+from ..contracts.bindings import template_fields, template_root
 from ..contracts.bundle import (
     HOST_PROVIDER,
     Bundle,
@@ -791,7 +791,7 @@ async def _dispatch_proposal(
     one not (ADR 0013 §6)."""
     capability = registry.capability(proposal.method)
     decision = (
-        evaluate_gate(capability, actor, measures)
+        evaluate_gate(capability, actor, measures, proposal)
         if capability is not None
         else GateDecision(mode=ApprovalMode.deny)
     )
@@ -1121,17 +1121,14 @@ def _reads_output(rule: NotificationRule) -> bool:
     `message` template — such a rule has nothing to
     read or render on a cycle with no emission. `when` uses the same static
     reference walk as the loader and `safety/notify.py`; `message` uses
-    `string.Formatter().parse`, the stdlib grammar behind the `str.format` call
-    `safety/notify.py::_render_text` renders it with."""
+    `contracts.bindings.template_fields`, the one reader of the template grammar the load
+    check and `safety/notify.py::_render_text` share."""
     with CEL_COMPILE_LOCK:  # measure_refs compiles (util/cel_lock.py)
         if measure_refs(rule.when, root="out"):
             return True
     if rule.message is None:
         return False
-    return any(
-        field is not None and re.split(r"[.\[]", field, maxsplit=1)[0] == "out"
-        for _, field, _, _ in string.Formatter().parse(rule.message)
-    )
+    return any(template_root(field) == "out" for field in template_fields(rule.message))
 
 
 def _apply_cooldown(

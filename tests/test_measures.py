@@ -334,11 +334,12 @@ def test_filter_beyond_pushdown_decides(tmp_path):
 
 
 def test_unknown_bare_column_raises(tmp_path):
-    measures = {"x": MeasureSpec(aggregation=Aggregation.sum, field="not_a_column")}
-    b = _backend(tmp_path, measures)
+    # The load refuses it (tests/test_bindings.py); a spec built around the schema still meets the guard.
+    b = _backend(tmp_path, {"x": MeasureSpec(aggregation=Aggregation.count)})
     _fill(b, [_env("a")])
+    bad = {"x": MeasureSpec.model_construct(aggregation=Aggregation.sum, field="not_a_column")}
     with pytest.raises(MeasureComputationError):
-        b.compute_measures(measures, now=NOW)
+        b.compute_measures(bad, now=NOW)
 
 
 def test_naive_now_is_rejected(tmp_path):
@@ -772,15 +773,18 @@ def test_non_utc_timestamps_normalized(tmp_path):
 
 
 def test_single_column_group_by_keys(tmp_path):
-    # The raw-string display key is the *single-string* group_by shape only; a
-    # one-element LIST group_by stays canonical JSON (also _rollup_state's encoding).
+    # A string group_by and a one-item list name the same grouping, so they bind the same keys
+    # (the raw string); several columns keep the canonical JSON encoding (also _rollup_state's).
     measures = {
         "by_k": MeasureSpec(aggregation=Aggregation.count, filter="type == 'obs'",
-                            group_by=["fields.k"])
+                            group_by=["fields.k"]),
+        "by_k_str": MeasureSpec(aggregation=Aggregation.count, filter="type == 'obs'",
+                                group_by="fields.k"),
     }
     b = _backend(tmp_path, measures)
     _fill(b, [_env("a", fields={"k": "a"})])
-    assert b.compute_measures(measures, now=NOW)["by_k"] == {'["a"]': 1}
+    got = b.compute_measures(measures, now=NOW)
+    assert got["by_k"] == got["by_k_str"] == {"a": 1}
 
 
 # --- selection ties across compaction (ADR 0004: ties break by insertion order) -----
