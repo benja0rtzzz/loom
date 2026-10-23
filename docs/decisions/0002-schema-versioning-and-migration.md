@@ -26,5 +26,6 @@ carries an older bundle or store forward.
 **Verify.** `tests/test_errors.py::test_load_invalid_message_locates`,
 `tests/test_loader.py::TestSchemaVersionCheck::test_schema_version_newer_than_v1_fails`,
 `tests/test_loader.py::TestSchemaVersionCheck::test_schema_version_unrecognized_fails`,
+`tests/test_schema_freeze.py::test_v1_floor_holds`,
 `tests/test_storage_migration.py::test_old_store_rebuilt_once`,
 `tests/test_storage_migration.py::test_migrated_store_never_altered`.
