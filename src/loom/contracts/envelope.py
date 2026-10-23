@@ -17,9 +17,28 @@ See DESIGN.md §4 and docs/decisions/0001-declarative-adapter-normalization.md.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+class SetAsideReason(str, Enum):
+    """Why a declared `extract`/`fallback_extract` field has no value: the closed reason beside
+    the free text in `Envelope.unextracted`, so a count by reason never reads the text (ADR 0001 §8)."""
+
+    not_in_text = "not_in_text"  # the model's value is not in the record's text, so it is held, never trusted
+    no_value = "no_value"  # the model answered null for the field
+    reply_malformed = "reply_malformed"  # the model's reply was no JSON object, or the value the wrong type
+    model_failed = "model_failed"  # the model call failed: a transport error, a timeout included
+    no_model = "no_model"  # no model was wired this cycle
+    limits_tripped = "limits_tripped"  # the limits breaker stopped the extraction call
+    no_text = "no_text"  # `extractor.from` did not resolve to text on this record
+    kept_first = "kept_first"  # `on_conflict: ignore` kept the record as first stored, so nothing was asked
+    rolled_up = "rolled_up"  # the record's key was already rolled up, so nothing was asked
+    no_instruction = "no_instruction"  # the recipe has no `extract` instruction for the field
+    no_catalog_type = "no_catalog_type"  # the catalog declares no string or number type for the field
+    unrecorded = "unrecorded"  # held before reasons were recorded (a store older than version 12)
 
 
 class PendingExtraction(BaseModel):
@@ -92,6 +111,12 @@ class Envelope(BaseModel):
         "call failed. The record is still stored (ADR 0001 capture-generous); the field is simply "
         "absent from `fields`, never a guess (ADR 0001 §8).",
     )
+    unextracted_reason: dict[str, SetAsideReason] = Field(
+        default_factory=dict,
+        description="field -> the closed `SetAsideReason` beside the text in `unextracted`: the same "
+        "keys, one reason each. A held field given no reason reads `unrecorded`; a reason for a field "
+        "that is not held is refused.",
+    )
     pending_extraction: PendingExtraction | None = Field(
         default=None,
         exclude=True,
@@ -108,6 +133,15 @@ class Envelope(BaseModel):
         description="Pointer back to the source payload. Durable sources keep raw at rest; "
         "transient sources persist it locally (see AdapterConfig.ingest.durability).",
     )
+
+    @model_validator(mode="after")
+    def _every_held_field_has_a_reason(self) -> Envelope:
+        stray = sorted(set(self.unextracted_reason) - set(self.unextracted))
+        if stray:
+            raise ValueError(f"unextracted_reason names fields that are not held: {stray}")
+        for name in self.unextracted:
+            self.unextracted_reason.setdefault(name, SetAsideReason.unrecorded)
+        return self
 
     @field_validator("timestamp", "ingested_at")
     @classmethod

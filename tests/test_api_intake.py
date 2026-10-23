@@ -16,7 +16,8 @@ import pytest
 from loom.api import create_app
 from loom.api.__main__ import main as api_main
 from loom.api.lazy_storage import PendingStorage
-from loom.core import LazyCommands
+from loom.contracts import SetAsideReason
+from loom.core import LazyCommands, RefusalReason
 from loom.core.intake import MAX_RECORDS
 from loom.storage import SqliteStorageBackend, StorageFull
 
@@ -265,3 +266,29 @@ async def test_server_builds_no_push_adapter(tmp_path, monkeypatch):
     assert resp.status_code == 200
     held = resp.json()["records"][0]["unextracted"]
     assert set(held) == {"amount", "merchant"}  # no model was built for this bundle: the fields are held
+
+
+async def test_http_carries_the_closed_reason(tmp_path):
+    over_http, http_store, bundle = _rig(tmp_path / "http")  # no model: both fields are held
+    in_process, _ = commands_over(bundle, tmp_path / "host", None)
+    records = [{"id": "r1", "at": sale("x")["at"], "body": "Paid $45.00 to Acme Corp on Monday."}]
+    async with _client(create_app(bundle, http_store, commands=over_http)) as client:
+        [over] = (await client.post("/observations", json={"adapter": "receipts", "records": records})).json()["records"]
+    [here] = (await in_process.add_observations("receipts", records)).records
+
+    assert over["unextracted_reason"] == {"amount": "no_model", "merchant": "no_model"}
+    assert here.unextracted_reason == {"amount": SetAsideReason.no_model, "merchant": SetAsideReason.no_model}
+    assert over == asdict(here)
+
+
+async def test_http_carries_the_refusal_kind(tmp_path):
+    over_http, http_store, bundle = _rig(tmp_path / "http")
+    in_process, _ = commands_over(bundle, tmp_path / "host", None)
+    records = [sale("s1"), "not an object", {"amount": 3}]
+    async with _client(create_app(bundle, http_store, commands=over_http)) as client:
+        over = (await client.post("/observations", json={"adapter": "hook", "records": records})).json()["records"]
+    here = (await in_process.add_observations("hook", records)).records
+
+    assert [o["refusal_reason"] for o in over] == [None, "not_an_object", "id_missing"]
+    assert [r.refusal_reason for r in here] == [None, RefusalReason.not_an_object, RefusalReason.id_missing]
+    assert over == [asdict(r) for r in here]

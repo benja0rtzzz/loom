@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from loom.adapters import GateRejection, NormalizeGate, iter_singer_records
+from loom.adapters import GateRejection, NormalizeGate, RefusalReason, iter_singer_records
 from loom.adapters.gate import _ENGINE_KEYS, content_id
 from loom.contracts import (
     AdapterConfig,
@@ -387,6 +387,7 @@ def test_envelope_mode_rejections(overrides, reason):
 _MODEL_FILLED_KEYS = {
     "extracted": {"amount": "paid $5"},
     "unextracted": {"amount": "no model this cycle"},
+    "unextracted_reason": {"amount": "no_model"},
     "pending_extraction": {"fields": ["amount"], "text": "paid $5"},
 }
 
@@ -432,3 +433,33 @@ def test_iter_singer_records_only():
     ]
     assert list(iter_singer_records(lines)) == [{"id": "1"}, {"id": "2"}]
     assert list(iter_singer_records(lines, stream="s")) == [{"id": "1"}]
+
+
+def _refusal_cases():
+    keyed = _gate(NormalizeSpec(
+        mode=NormalizeMode.passthrough, type="obs",
+        identity=IdentitySpec(strategy=IdentityStrategy.natural_key, key=["$.host"]),
+    ))
+    typed = _gate(NormalizeSpec(mode=NormalizeMode.passthrough, type_from="$.kind"), catalog={"build_result": {}})
+    plain = _gate(NormalizeSpec(mode=NormalizeMode.passthrough, type="obs"))
+    tap = _envelope_gate()
+    return {
+        RefusalReason.not_an_object: [(plain, [1, 2]), (tap, "x")],
+        RefusalReason.engine_key: [(tap, _tap_record(unextracted_reason={"amount": "no_model"}))],
+        RefusalReason.unknown_key: [(tap, _tap_record(summary="a frozen summary"))],
+        RefusalReason.id_missing: [(tap, _tap_record(id="")), (keyed, {"n": 1})],
+        RefusalReason.type_unresolved: [(typed, {"kind": None})],
+        RefusalReason.type_not_in_catalog: [(typed, {"kind": "undeclared"}), (tap, _tap_record(type="other"))],
+        RefusalReason.timestamp_invalid: [(tap, _tap_record(timestamp=...)), (tap, _tap_record(timestamp="2026-07-10T16:52:48"))],
+        RefusalReason.shape_invalid: [(tap, _tap_record(fields="not-a-dict"))],
+    }
+
+
+@pytest.mark.parametrize("kind", list(RefusalReason))
+def test_each_refusal_has_its_kind(kind):
+    cases = _refusal_cases()[kind]
+
+    for gate, record in cases:
+        with pytest.raises(GateRejection) as refused:
+            gate.normalize(record, ingested_at=NOW)
+        assert refused.value.kind is kind and str(refused.value)  # the text stays beside the closed reason

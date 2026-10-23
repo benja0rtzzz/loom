@@ -1,8 +1,8 @@
 """``POST /cycles`` and ``POST /observations``: thin callers of `loom.core.commands`, the
 functions a host with no FastAPI calls in-process (ADR 0012 §1), so the two transports can
-only agree. A cycle's body is its key; the 200 is `CycleCommandResult` as JSON (a failed
-cycle too, its ``error`` set), a resend of a key returns the first result, and a new key
-while any cycle runs is a 409 naming it. An add's body is ``{adapter, records}``; the 200
+only agree. A cycle's body is its key; the 200 is `CycleCommandResult.to_wire()` (a failed
+cycle too: its ``error``, ``error_kind`` and ``error_type`` set), a resend of a key within 30 days
+returns the first result, and a new key while any cycle runs is a 409 naming it. An add's body is ``{adapter, records}``; the 200
 is `ObservationsResult`, each record stored or refused with the gate's reason, and a call
 it cannot take (an adapter that takes no records, wiring that contradicts the bundle, too
 many records) is a 422 naming why. A 503 names the reason when the wiring cannot be built
@@ -88,6 +88,6 @@ def build_router(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (CommandsUnavailable, CycleLockUnavailable) as exc:
             raise HTTPException(status_code=503, detail=f"cannot start a cycle here: {exc}") from exc
-        return asdict(result)
+        return result.to_wire()
 
     return router

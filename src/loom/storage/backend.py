@@ -100,6 +100,15 @@ GENESIS_CURSOR = ObservationCursor(timestamp=datetime.min.replace(tzinfo=timezon
 
 
 @dataclass(frozen=True)
+class ObservationTally:
+    """What one cycle's observation rows add up to (`tally_cycle_observations`): ``by_source``
+    the rows per ``source``, ``set_aside`` the held fields per `SetAsideReason` value."""
+
+    by_source: dict[str, int]
+    set_aside: dict[str, int]
+
+
+@dataclass(frozen=True)
 class ObservationPage:
     """One page of ``query_observations``: ``rows`` are ``{select-ref: value}``
     dicts, newest-first, each with exactly the keys named in ``select``.
@@ -685,13 +694,36 @@ class StorageBackend(ABC):
         cycle records it joins are never rolled up (ADR 0005 §2)."""
 
     @abstractmethod
-    def finish_cycle_command(self, key: str, *, finished_at: datetime, error: str | None = None) -> None:
-        """Mark the claimed ``key`` ended, ``error`` the failure text when the cycle
-        raised. ``ValueError`` for a key never claimed or already finished."""
+    def finish_cycle_command(
+        self,
+        key: str,
+        *,
+        finished_at: datetime,
+        error: str | None = None,
+        error_kind: str | None = None,
+        error_type: str | None = None,
+        summary: dict[str, Any] | None = None,
+    ) -> None:
+        """Mark the claimed ``key`` ended. ``error`` is the failure text when the cycle raised,
+        ``error_kind`` and ``error_type`` its closed kind and exception class, ``summary`` the
+        JSON of how the command went, kept for a resend; the store holds them as given.
+        ``ValueError`` for a key never claimed or already finished."""
 
     @abstractmethod
     def get_cycle_command(self, key: str) -> CycleCommandRecord | None:
         """The command recorded under ``key``, or ``None``."""
+
+    @abstractmethod
+    def prune_cycle_commands(self, before: datetime) -> int:
+        """Delete every command claimed before ``before`` and return how many went: a key is
+        kept 30 days, then a resend of it runs a new cycle (ADR 0005 §2). The cycle records
+        those commands ran are untouched."""
+
+    @abstractmethod
+    def tally_cycle_observations(self, cycle_id: str) -> ObservationTally:
+        """The observation rows last written under ``cycle_id``, counted per source and,
+        for the fields they hold, per closed `SetAsideReason` (an index search on ``cycle_id``,
+        never a read of the rows)."""
 
     # --- child lineage (the parent's own store, `core.children`) ----------------------
     # Concrete, not abstract: only a backend that keeps a parent's lineage overrides them,

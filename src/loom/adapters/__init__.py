@@ -9,12 +9,13 @@ never imported by ``src/loom``. See DESIGN.md §3.
 """
 
 from .filesystem import FilesystemPollAdapter
-from .gate import GateRejection, NormalizeGate
+from .gate import GateRejection, NormalizeGate, RefusalReason
 from .singer import SingerAdapter, iter_singer_records
 
 __all__ = [
     "FilesystemPollAdapter",
     "GateRejection",
+    "RefusalReason",
     "NormalizeGate",
     "SingerAdapter",
     "iter_singer_records",

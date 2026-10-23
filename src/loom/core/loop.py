@@ -20,7 +20,6 @@ from __future__ import annotations
 import functools
 import hashlib
 import json
-import math
 import re
 import time
 import uuid
@@ -53,7 +52,7 @@ from ..contracts.bundle import (
 )
 from ..contracts.cel import measure_refs
 from ..contracts.duration import parse_duration
-from ..contracts.envelope import Envelope, PendingExtraction
+from ..contracts.envelope import Envelope, PendingExtraction, SetAsideReason
 from ..contracts.runtime import AgentStatus, Liveness, Notification, ObjectiveStatusView
 from ..errors import LoomError
 from ..inference.embeddings import Embedder, EmbeddingsUnavailable, LocalEmbedder, embeddings_importable
@@ -94,6 +93,7 @@ from .children import Boundary, Supervisor
 from .definition import definition_view
 from .lifecycle import is_served, resolve_objective
 from .session import arrivals, outlived
+from .value_check import check_extracted_value, parse_number
 
 __all__ = ["CycleResult", "new_cycle_id", "run_cycle"]
 
@@ -319,122 +319,6 @@ async def _consume(
 # value before it reaches `fields` (ADR 0001 §8: checked against its source
 # text, else held) -- the model proposes, code disposes, at the input seam ---
 
-_CURRENCY_SIGNS = "$€£¥"
-# A number in free text: an optional sign (never glued to a word, so the '-' in
-# '2026-10-03' is a separator, not a minus), an optional currency sign, then
-# digits whose '.'/',' marks sit between digits (a sentence-final '.' or ',' is
-# punctuation, not part of the number).
-_NUMBER_RE = re.compile(
-    rf"(?:(?<!\w)(?P<sign>[-+]))?(?:[{_CURRENCY_SIGNS}]\s*)?(?P<digits>\d+(?:[.,]\d+)*)"
-)
-# The same shape for a value read as a whole string ('$45.00', '-45,00 €').
-_NUMBER_VALUE_RE = re.compile(
-    rf"(?P<sign>[-+])?(?:[{_CURRENCY_SIGNS}]\s*)?(?P<digits>\d+(?:[.,]\d+)*)(?:\s*[{_CURRENCY_SIGNS}])?"
-)
-
-
-def _is_grouped(digits: str, mark: str) -> bool:
-    """`digits` read as thousands-grouped by `mark`: one to three leading digits
-    (no leading zero), then groups of exactly three."""
-    head, *groups = digits.split(mark)
-    return bool(groups) and 1 <= len(head) <= 3 and head[0] != "0" and all(len(g) == 3 for g in groups)
-
-
-def _parse_digits(digits: str) -> float | None:
-    """E4's number reading of digits with '.'/',' marks, or `None` when they make
-    no number ('1.2.3', '1,23.4'). A mark is grouping only between groups of
-    exactly three digits; the last mark before one or two digits is the decimal
-    mark ('45,00' is 45, never 4500: a 100x-wrong value must not pass); when
-    both marks occur the later one is the decimal mark ('1.234,50'). The one
-    ambiguity keeps its original reading: a lone ',' before exactly three digits
-    is grouping ('1,234' is 1234), a lone '.' is decimal ('1.234' is 1.234)."""
-    commas, periods = digits.count(","), digits.count(".")
-    if not commas and not periods:
-        return float(digits)
-    if commas and periods:
-        decimal = "," if digits.rfind(",") > digits.rfind(".") else "."
-        grouping = "." if decimal == "," else ","
-        head, _, tail = digits.rpartition(decimal)
-        if decimal in head or not _is_grouped(head, grouping):
-            return None
-        return float(f"{head.replace(grouping, '')}.{tail}")
-    mark = "," if commas else "."
-    if commas + periods > 1:  # a repeated mark can only be grouping
-        return float(digits.replace(mark, "")) if _is_grouped(digits, mark) else None
-    head, _, tail = digits.partition(mark)
-    if mark == "," and len(tail) == 3 and _is_grouped(digits, mark):
-        return float(head + tail)
-    return float(f"{head}.{tail}")
-
-
-def _signed_number(sign: str | None, digits: str) -> float | None:
-    value = _parse_digits(digits)
-    return -value if value is not None and sign == "-" else value
-
-
-def _coerce_number(value: Any) -> float | None:
-    """`int`/`float` (not `bool`, an `int` subclass) pass through; a `str` is read
-    with the same rules as a number found in the source text (E4). A model's
-    reply is schema-validated first, so a quoted number never reaches here from
-    one; the check stays tolerant because it is the last disposer on any path."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, str):
-        match = _NUMBER_VALUE_RE.fullmatch(value.strip())
-        return _signed_number(match["sign"], match["digits"]) if match else None
-    return None
-
-
-def _snippet(text: str, start: int, end: int, *, window: int = 20) -> str:
-    """The short quote around `text[start:end]` recorded
-    in `Envelope.extracted` — a fixed character window, not a sentence
-    boundary (the source text has no declared language to split on)."""
-    lo, hi = max(0, start - window), min(len(text), end + window)
-    prefix = "…" if lo > 0 else ""
-    suffix = "…" if hi < len(text) else ""
-    return prefix + text[lo:hi].strip() + suffix
-
-
-def _check_string_field(value: Any, text: str) -> tuple[bool, str]:
-    """E4 string check: verbatim, ignoring case and collapsing whitespace
-    runs on both sides -- `re.IGNORECASE` (not `.casefold()`) so the snippet
-    keeps the source text's own casing."""
-    if not isinstance(value, str) or not value.strip():
-        return False, f"{value!r} is not a non-empty string"
-    pattern = re.escape(re.sub(r"\s+", " ", value.strip()))
-    norm_text = re.sub(r"\s+", " ", text)
-    match = re.search(pattern, norm_text, re.IGNORECASE)
-    if match is None:
-        return False, f"{value!r} does not appear verbatim (case/whitespace-insensitive) in the source text"
-    return True, _snippet(norm_text, match.start(), match.end())
-
-
-def _check_number_field(value: Any, text: str) -> tuple[bool, str]:
-    """E4 number check: read every number in `text` the way `_parse_digits` does
-    (grouping, decimal mark, currency signs) and accept a float-equal match
-    anywhere in the text."""
-    target = _coerce_number(value)
-    if target is None:
-        return False, f"{value!r} is not a number"
-    for match in _NUMBER_RE.finditer(text):
-        candidate = _signed_number(match["sign"], match["digits"])
-        if candidate is not None and math.isclose(candidate, target, rel_tol=1e-9, abs_tol=1e-9):
-            return True, _snippet(text, match.start(), match.end())
-    return False, (
-        f"{value!r} does not appear (after normalizing grouping/decimal/currency) "
-        "in the source text"
-    )
-
-
-def _check_extracted_value(value: Any, kind: str, text: str) -> tuple[bool, str]:
-    """E4: the check, always on, no knob. Pure and deterministic -- pinned by
-    `tests/test_core_loop.py`, which fails if this function is removed or
-    bypassed. Returns `(True, snippet)` or `(False, reason)`; never raises --
-    a value that doesn't check is a held field (E5), not a cycle error."""
-    return _check_number_field(value, text) if kind == "number" else _check_string_field(value, text)
-
 
 def _parse_json_object(text: str) -> dict[str, Any] | None:
     """Best-effort JSON object extraction from a model reply: bare JSON, then
@@ -486,7 +370,7 @@ def _validate_extraction_reply(text: str, schema: Mapping[str, Any]) -> None:
     own "Scope note"): a JSON object that validates against `schema`. Raises
     `ValueError` enumerating every violation, so `_LedgeredTransport` ledgers
     this attempt `invalid`. Whether a *present* value actually appears in the
-    source text is `_check_extracted_value`'s separate, later job (E4)."""
+    source text is `check_extracted_value`'s separate, later job (E4)."""
     data = _parse_json_object(text)
     if data is None:
         raise ValueError("no parseable JSON object found in the extraction reply")
@@ -580,6 +464,12 @@ async def _resolve_extraction(
     text = pending_extraction.text
     extracted = dict(envelope.extracted)
     unextracted = dict(envelope.unextracted)
+    reasons = dict(envelope.unextracted_reason)
+
+    def _hold(name: str, reason: SetAsideReason, why: str) -> None:
+        # The text and the closed reason are set together here, so no held field has one without the other.
+        unextracted[name], reasons[name] = why, reason
+
     # The instruction (`FieldSource.extract`, or `fallback_extract` when the
     # gate found no deterministic path value) is static per recipe -- the gate
     # doesn't repeat it per record, this looks it up per pending field in the
@@ -591,7 +481,8 @@ async def _resolve_extraction(
         if instruction:
             pending[name] = instruction
         else:
-            unextracted[name] = f"adapter '{envelope.source}' has no extract instruction for '{name}'"
+            _hold(name, SetAsideReason.no_instruction,
+                  f"adapter '{envelope.source}' has no extract instruction for '{name}'")
 
     def _finish(tripped: LimitsDecision | None = None) -> tuple[Envelope, LimitsDecision | None]:
         resolved = envelope.model_copy(
@@ -599,6 +490,7 @@ async def _resolve_extraction(
                 "fields": fields,
                 "extracted": extracted,
                 "unextracted": unextracted,
+                "unextracted_reason": reasons,
                 "pending_extraction": None,
             }
         )
@@ -608,15 +500,15 @@ async def _resolve_extraction(
         return _finish()
     if stored is not None and on_conflict is OnConflict.ignore:
         for name in pending:
-            unextracted[name] = "record already stored; on_conflict: ignore keeps it as first stored"
+            _hold(name, SetAsideReason.kept_first, "record already stored; on_conflict: ignore keeps it as first stored")
         return _finish()
     if storage.is_rolled_up(envelope.source, envelope.id):
         for name in pending:
-            unextracted[name] = "key already rolled up"
+            _hold(name, SetAsideReason.rolled_up, "key already rolled up")
         return _finish()
     if not isinstance(text, str) or not text:
         for name in pending:
-            unextracted[name] = "extractor.from did not resolve to text on this record"
+            _hold(name, SetAsideReason.no_text, "extractor.from did not resolve to text on this record")
         return _finish()
 
     catalog_types: dict[str, str] = {}
@@ -625,26 +517,27 @@ async def _resolve_extraction(
         if kind in ("string", "number"):
             catalog_types[name] = kind
         else:
-            unextracted[name] = (
+            _hold(name, SetAsideReason.no_catalog_type, (
                 f"adapter '{envelope.source}' catalog declares no 'string'/'number' "
                 f"type for field '{name}' under type '{envelope.type}'"
-            )
+            ))
     mark = _text_mark(text)
     if stored is not None:
         for name in list(catalog_types):
             if name in stored.extracted and name in stored.fields:
-                ok, snippet = _check_extracted_value(stored.fields[name], catalog_types[name], text)
+                ok, snippet = check_extracted_value(stored.fields[name], catalog_types[name], text)
                 if ok:
                     fields[name], extracted[name] = stored.fields[name], snippet
                     del catalog_types[name]
             elif stored.unextracted.get(name, "").endswith(mark):
-                unextracted[name] = stored.unextracted[name]  # the model failed on this text: no second call
+                # the model failed on this text: no second call
+                _hold(name, stored.unextracted_reason[name], stored.unextracted[name])
                 del catalog_types[name]
     if not catalog_types:
         return _finish()
     if transport is None or bundle is None:
         for name in catalog_types:
-            unextracted[name] = "no model available this cycle"
+            _hold(name, SetAsideReason.no_model, "no model available this cycle")
         return _finish()
 
     schema = _extraction_schema(pending, catalog_types)
@@ -656,32 +549,32 @@ async def _resolve_extraction(
         completion = await ledgered.complete(_extraction_messages(schema, text))
     except _LimitsTripped as exc:
         for name in catalog_types:
-            unextracted[name] = "limits breaker tripped before this extraction call"
+            _hold(name, SetAsideReason.limits_tripped, "limits breaker tripped before this extraction call")
         return _finish(exc.decision)
     except TransportError as exc:
         for name in catalog_types:
-            unextracted[name] = f"transport error: {type(exc).__name__}: {exc}"
+            _hold(name, SetAsideReason.model_failed, f"transport error: {type(exc).__name__}: {exc}")
         return _finish()
 
     data = _parse_json_object(completion.text)
     for name, kind in catalog_types.items():
         if data is None:
-            unextracted[name] = "model reply was not a JSON object" + mark
+            _hold(name, SetAsideReason.reply_malformed, "model reply was not a JSON object" + mark)
             continue
         value = data.get(name)
         if value is None:
-            unextracted[name] = "model did not return a value for this field" + mark
+            _hold(name, SetAsideReason.no_value, "model did not return a value for this field" + mark)
             continue
         wrong = _wrong_type(value, schema["properties"][name])
         if wrong is not None:
-            unextracted[name] = f"model reply does not match the schema: {wrong}" + mark
+            _hold(name, SetAsideReason.reply_malformed, f"model reply does not match the schema: {wrong}" + mark)
             continue
-        ok, detail = _check_extracted_value(value, kind, text)
+        ok, detail = check_extracted_value(value, kind, text)
         if ok:
-            fields[name] = _coerce_number(value) if kind == "number" else value
+            fields[name] = parse_number(value) if kind == "number" else value
             extracted[name] = detail
         else:
-            unextracted[name] = detail + mark
+            _hold(name, SetAsideReason.not_in_text, detail + mark)
     return _finish()
 
 

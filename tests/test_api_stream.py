@@ -138,8 +138,8 @@ def test_omitted_select_full_columns(client, read_only_storage):
     assert event["kind"] == "observation"
     assert set(event["data"].keys()) == {
         "source", "id", "type", "timestamp", "ingested_at", "timestamp_imputed", "raw_ref", "tags", "fields",
-        # `extracted`/`unextracted` join the selectable set for clients.
-        "extracted", "unextracted",
+        # `extracted`/`unextracted` join the selectable set for clients, `unextracted_reason` beside the latter.
+        "extracted", "unextracted", "unextracted_reason",
         "cycle",
     }
     assert event["data"]["id"] == "o2"

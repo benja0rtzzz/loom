@@ -72,10 +72,10 @@ from loom.core.loop import (
     CycleResult,
     _apply_cooldown,
     _build_messages,
-    _check_extracted_value,
     _consume,
     run_cycle,
 )
+from loom.core.value_check import check_extracted_value as _check_extracted_value
 from loom.inference import ChatTransport, Completion, Role, TransportError
 from loom.inference.embeddings import Embedder
 from loom.safety.executor import Executor

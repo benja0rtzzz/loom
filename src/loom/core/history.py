@@ -39,6 +39,7 @@ __all__ = [
     "cycle_detail",
     "list_cycles",
     "observation_event",
+    "proposal_summaries",
     "status_event",
 ]
 
@@ -219,7 +220,7 @@ class ListCyclesPage:
     next_cursor: CycleCursor | None
 
 
-def _proposal_summaries(entries: list[AuditEntry]) -> list[ProposalSummary]:
+def proposal_summaries(entries: list[AuditEntry]) -> list[ProposalSummary]:
     """`entries` (one cycle's own ledger rows, insertion order) -> one
     `ProposalSummary` per distinct `proposal_id` among the *non*-`inferred`
     rows (a model-call attempt is not a proposal) — `method` from that
@@ -296,7 +297,7 @@ def _summarize_cycle(storage: StorageBackend, cycle_id: str, timestamp: datetime
         new_records=len(observation_rows),
         objective_status={r.objective: r.status.value for r in status_rows},
         reasoned=reasoned,
-        proposals=_proposal_summaries(audit_entries),
+        proposals=proposal_summaries(audit_entries),
         measures=record.measures if record is not None else None,
         margins=_cycle_record_margins(record) if record is not None else None,
         revision=record.revision if record is not None else None,

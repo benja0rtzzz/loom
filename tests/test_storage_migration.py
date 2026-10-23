@@ -796,8 +796,11 @@ def test_v6_cycle_skips_no_rebuild_alter(tmp_path, monkeypatch):
         raise AssertionError("rebuild_table ran for a brand-new table")
 
     def _boom_alter(self, table, column, sql_type):
-        if column in (audit_ledger.GEN_AI_CONVERSATION_ID, "changed_at", "changed_cycle"):
-            return  # v10's and v11's own steps: a store made from today's schema already has the column
+        if column in (
+            audit_ledger.GEN_AI_CONVERSATION_ID, "changed_at", "changed_cycle",
+            "unextracted_reason", "error_kind", "error_type", "summary",
+        ):
+            return  # v10's, v11's and v12's own steps: a store made from today's schema already has the column
         raise AssertionError(
             f"_add_column_if_absent ran for {table}.{column} -- cycle_skips is a new table "
             "(bootstrap's own CREATE TABLE IF NOT EXISTS), never an ALTER TABLE"

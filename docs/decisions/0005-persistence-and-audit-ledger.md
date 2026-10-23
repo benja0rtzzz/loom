@@ -9,10 +9,11 @@ does.
    `StorageBackend` interface lets another backend implement the same surface without touching
    callers; the stdlib `sqlite3` backend is the reference.
 2. **Two retention classes.** Only the observation log rolls up; every other table is append-only,
-   or a current-state projection, and never rolls up. The split lets a standing goal run
-   indefinitely under a fixed disk cap without discarding the evaluation record or the research
-   substrate, the two things nothing may silently lose. What a rollup preserves per measure is
-   ADR 0004's; how ledger rows leave the store is ADR 0013's.
+   or a current-state projection, and never rolls up. A command key is deleted after 30 days; a
+   later resend runs a new cycle. The split lets a standing goal run indefinitely under a fixed disk
+   cap without discarding the evaluation record or the research substrate, the two things nothing
+   may silently lose. What a rollup preserves per measure is ADR 0004's; how ledger rows leave the
+   store is ADR 0013's.
 3. **The observation log is the one table that is not append-only:** `ingest.on_conflict` (ADR 0001)
    decides upsert or keep-first on an identity collision. `fields` stays the JSON source of truth. A
    generated, indexed column per `fields.<path>` a measure's `field` or `group_by` names (literal

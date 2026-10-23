@@ -85,7 +85,7 @@ from .bundle import (
     UnusedMeasureWarning,
 )
 from .duration import Duration, parse_duration
-from .envelope import Envelope, PendingExtraction
+from .envelope import Envelope, PendingExtraction, SetAsideReason
 from .runtime import (
     AgentStatus,
     Liveness,
@@ -174,6 +174,7 @@ __all__ = [
     "UnusedMeasureWarning",
     "Envelope",
     "PendingExtraction",
+    "SetAsideReason",
     "AgentStatus",
     "Liveness",
     "Notification",
