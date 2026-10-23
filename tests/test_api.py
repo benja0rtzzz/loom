@@ -45,7 +45,7 @@ def bundle() -> Bundle:
     adapter = AdapterConfig(
         name="mail",
         transport=Transport.native,
-        trigger=TriggerSpec(mode=TriggerMode.poll, interval="1d"),
+        trigger=TriggerSpec(mode=TriggerMode.poll),
         normalize=NormalizeSpec(type="raw"),
         options={"path": "inbox"},
     )

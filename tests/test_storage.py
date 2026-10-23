@@ -2186,7 +2186,7 @@ def test_write_cycle_record_no_secret_ref(tmp_path):
     adapter = AdapterConfig(
         name="secret-source",
         transport=Transport.singer,
-        trigger=TriggerSpec(mode=TriggerMode.poll, interval="1d"),
+        trigger=TriggerSpec(mode=TriggerMode.poll),
         normalize=NormalizeSpec(type="note"),
         auth=AuthSpec(type=AuthType.api_token, secret_ref="vault://fixture/token"),
         options={"command": ["true"]},

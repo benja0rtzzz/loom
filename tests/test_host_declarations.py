@@ -63,7 +63,7 @@ def _host_adapter(name: str = "feed", **overrides) -> AdapterConfig:
     kwargs = dict(
         name=name,
         transport=Transport.host,
-        trigger=TriggerSpec(mode=TriggerMode.poll, interval="1d"),
+        trigger=TriggerSpec(mode=TriggerMode.poll),
         normalize=NormalizeSpec(mode=NormalizeMode.envelope),
         catalog={"note": {"text": "string"}},
     )
@@ -151,7 +151,7 @@ def test_singer_refused_no_spawn(monkeypatch):
         AdapterConfig(
             name="tap",
             transport=Transport.singer,
-            trigger=TriggerSpec(mode=TriggerMode.poll, interval="1d"),
+            trigger=TriggerSpec(mode=TriggerMode.poll),
             normalize=NormalizeSpec(type="note"),
             options={"command": ["tap-x"]},
         )
@@ -162,7 +162,7 @@ def test_singer_loads_can_spawn(monkeypatch):
     AdapterConfig(
         name="tap",
         transport=Transport.singer,
-        trigger=TriggerSpec(mode=TriggerMode.poll, interval="1d"),
+        trigger=TriggerSpec(mode=TriggerMode.poll),
         normalize=NormalizeSpec(type="note"),
         options={"command": ["tap-x"]},
     )
@@ -386,7 +386,7 @@ inference:
 adapters:
   - name: feed
     transport: host
-    trigger: {mode: poll, interval: 1d}
+    trigger: {mode: poll}
     normalize: {mode: envelope}
     catalog: {note: {text: string}}
 """

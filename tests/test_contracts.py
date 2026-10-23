@@ -77,7 +77,7 @@ def _adapter(
     return AdapterConfig(
         name=name,
         transport=transport,
-        trigger=TriggerSpec(mode=TriggerMode.poll, interval="1d"),
+        trigger=TriggerSpec(mode=TriggerMode.poll),
         normalize=normalize,
         options=options,
         **kw,
@@ -195,7 +195,7 @@ _UNKNOWN_KEYS = [
     ("identity", lambda: IdentitySpec(strategy=IdentityStrategy.content, bogus_extra_key=1),
      "bogus_extra_key"),
     ("field_source", lambda: FieldSource(path="$.x", bogus_extra_key=1), "bogus_extra_key"),
-    ("trigger", lambda: TriggerSpec(mode=TriggerMode.poll, interval="5m", bogus_extra_key=1),
+    ("trigger", lambda: TriggerSpec(mode=TriggerMode.poll, bogus_extra_key=1),
      "bogus_extra_key"),
     ("capability", lambda: Capability(
         method="x", risk=RiskTier.read_only, approval=ApprovalMode.auto, bogus_extra_key=1,
@@ -713,16 +713,11 @@ def test_fallback_extract_needs_path(kw, match):
         FieldSource(**kw)
 
 
-@pytest.mark.parametrize(
-    "kw, match",
-    [
-        ({"mode": TriggerMode.poll}, "requires an interval"),  # poll w/o interval
-        ({"mode": TriggerMode.push, "interval": "5m"}, "has no cadence"),  # push has no cadence
-    ],
-)
-def test_trigger_mode_requirements_enforced(kw, match):
-    with pytest.raises(ValidationError, match=match):
-        TriggerSpec(**kw)
+@pytest.mark.parametrize("mode", [TriggerMode.poll, TriggerMode.push])
+def test_trigger_interval_is_removed(mode):
+    TriggerSpec(mode=mode)  # neither mode needs a cadence of its own
+    with pytest.raises(ValidationError, match="goal.evaluate_every alone sets the cadence"):
+        TriggerSpec(mode=mode, interval="5m")
 
 
 def test_envelope_timestamps_tz_aware():

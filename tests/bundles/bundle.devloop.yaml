@@ -50,7 +50,7 @@ adapters:
   - name: github
     transport: singer
     auth: {type: api_token, secret_ref: "vault://devloop/github-read"}
-    trigger: {mode: poll, interval: 5m}
+    trigger: {mode: poll}
     options: {command: ["loom-tap-github", "--repo", "benja0rtzzz/loom"]}
     streams:
       # Stamped when read, not when GitHub changed them: the model's recent context then holds the issue's lines and the PRs whatever a
@@ -59,14 +59,14 @@ adapters:
       pull_requests: {normalize: {mode: passthrough, type: pull_request, identity: {strategy: natural_key, key: ["$.number"]}}}
   - name: git
     transport: singer
-    trigger: {mode: poll, interval: 5m}
+    trigger: {mode: poll}
     options: {command: ["loom-tap-git", "--repo", "."]}
     streams:
       commits: {normalize: {mode: passthrough, type: commit, timestamp_from: "$.committed_at", identity: {strategy: natural_key, key: ["$.sha"]}}}
       worktrees: {normalize: {mode: passthrough, type: worktree, timestamp_from: "$.updated_at", identity: {strategy: natural_key, key: ["$.path"]}}}
   - name: suite
     transport: singer
-    trigger: {mode: poll, interval: 5m}
+    trigger: {mode: poll}
     options: {command: ["loom-tap-suite-results", "--dir", ".loom/devloop/results"]}
     streams:
       runs: {normalize: {mode: passthrough, type: suite_run, timestamp_from: "$.timestamp", identity: {strategy: natural_key, key: ["$.file"]}}}

@@ -306,7 +306,7 @@ _SETTERS = {
     "audit.erasure": lambda v: {"audit": {"erasure": v}},
     "inference.structured_output": lambda v: {"inference": {"provider": "local", "model": "m", "location": "local",
                                                             "structured_output": v}},
-    "adapters[].trigger.mode": lambda v: _adapter(mode=v, **({"interval": "1d"} if v == "poll" else {})),
+    "adapters[].trigger.mode": lambda v: _adapter(mode=v),
     "memory.policy": lambda v: {"memory": {"policy": v, **({"entity_key": "fields.id"} if v == "entity" else {})}},
     "storage.options": lambda v: {"storage": {"options": {"path": "a.db", v: "x"}}},
 }
@@ -345,7 +345,7 @@ def test_the_auth_type_row_is_what_loads() -> None:
 
     def bundle(kind: str) -> dict:
         auth = {"type": kind, **({"secret_ref": "vault://feed/creds"} if kind != "none" else {})}
-        return _bundle(adapters=[{"name": "feed", "transport": "singer", "trigger": {"mode": "poll", "interval": "1d"},
+        return _bundle(adapters=[{"name": "feed", "transport": "singer", "trigger": {"mode": "poll"},
                                   "normalize": {"mode": "passthrough", "type": "tick"}, "options": {"command": ["tap-feed"]},
                                   "auth": auth}])
 

@@ -38,7 +38,8 @@ behavior:
 
 # --- adapters --------------------------------------------------------------
 # gmail-inbox: projected fields only; Gmail's native IMPORTANT label stands in
-# for model-inferred priority until the extractor cascade is built.
+# for model-inferred priority (a `fallback_extract` field would have the extractor
+# cascade infer it when the label is absent).
 adapters:
   - name: gmail-inbox
     transport: singer
@@ -49,7 +50,6 @@ adapters:
       secret_ref: "vault://gmail/oauth"
     trigger:
       mode: poll
-      interval: 15m
     normalize:
       mode: declarative
       identity:

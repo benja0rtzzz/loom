@@ -26,7 +26,6 @@ reserved value of a live field, is refused when it loads, naming it; what is not
 - storage.secret_ref has no runtime reader yet
 - storage.options <unread_opts> has no runtime reader yet
 - inference.structured_output <structured_output> has no runtime reader yet
-- adapter <name> trigger.interval <interval> differs from goal.evaluate_every <evaluate_every> -- one heartbeat job polls each adapter exactly once per evaluate_every (DESIGN.md §5), so a shorter interval would be coarsened and a longer one ignored -- set interval equal to evaluate_every
 
 **AdapterConfig** (each adapter)
 
@@ -70,15 +69,15 @@ reserved value of a live field, is refused when it loads, naming it; what is not
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `auth` | `AuthSpec` | all defaults |  |
-| `catalog` | `dict[str, dict[str, Any]]` | `{}` | Declared field schema per type: each value is a field map ({field name: type}). The keys are the type vocabulary the gate enforces, so a literal `normalize.type` must be one of them. The top-level field names across every adapter's entries are the field vocabulary a measure's `field`/`group_by` `fields.<name>` must name, refused at load otherwise (checked when every adapter declares one). |
+| `auth` | `AuthSpec` | all defaults | The credential handed to the adapter's tap (see AuthSpec). Only a 'singer' adapter reads one: 'native', 'host' and push adapters refuse any auth type but 'none'. |
+| `catalog` | `dict[str, dict[str, Any]]` | `{}` | Declared field schema per observation type: each value is a field map ({field name: type}), the type one of 'string', 'number', 'integer', 'boolean' or 'array' (any other spelling, 'float' or 'int' included, is refused at load). The keys are the type vocabulary the gate enforces on every record, so a literal `normalize.type` must be one of them, and envelope mode needs a non-empty catalog. The top-level field names across every adapter's entries are the field vocabulary a measure's `field`/`group_by` `fields.<name>` must name, refused at load otherwise (checked when every adapter declares one). A field's type is read only by extraction, which needs 'string' or 'number' for an `extract` field. |
 | `ingest` | `IngestSpec \| None` | `null` | Persistence policy for this adapter's records: durability + on_conflict. Set only when `streams` is empty (today's single-recipe path; `None` there means today's defaults); refused alongside a non-empty `streams`, which carries its own ingest per stream instead. |
-| `name` | `str` | required |  |
+| `name` | `str` | required | The adapter's identity: stamped as the `source` of every record it stores, and the name of a Singer tap's bookmark file. A plain name (letters, digits, '_' and '-', starting with a letter, digit or '_'), never a path and never containing '.' (a stored source is '<adapter>.<stream>', split on the first '.'). Unique across the bundle, and no two names may differ only by case: on a case-insensitive volume they would share one bookmark file. |
 | `normalize` | `NormalizeSpec \| None` | `null` | Today's single-recipe path; set this or `streams` (never neither, never both). `None` only when `streams` is non-empty, which carries its own normalize per stream instead. |
-| `options` | `dict` | `{}` | Adapter-specific settings; keys the transport's adapter does not read are refused at load (`HONORED_OPTIONS`), and so is a missing required one: 'native' needs `path`, 'singer' a non-empty `command` argv list. A native `format` must be one it reads (`NATIVE_FORMATS`). A `trigger: push` adapter takes none. |
+| `options` | `dict` | `{}` | Per-transport settings, each typed and checked at load; a key the transport's adapter does not read is refused (`HONORED_OPTIONS`). native: `path` (required, a directory), `pattern` (a relative glob, default '*.md'), `recursive` (a real boolean, default false: a quoted "no" is refused, never read as true), `format` ('text' or 'json', default 'text'), `stream_from` (a JSONPath, set exactly when `streams` is). singer: `command` (required, a non-empty argv list of strings), `stream` (one Singer stream to keep; refused beside `streams`), `state_path` (the tap's bookmark file). 'host' and push adapters take none. |
 | `streams` | `dict[str, StreamSpec]` | `{}` | stream name -> its own normalize/ingest recipe, declared instead of the top-level `normalize`/`ingest`, never alongside them. One fetch per adapter per cycle; each record is routed to its stream's recipe by name (Singer's own `RECORD.stream`, native's `options.stream_from` JSONPath, a host adapter's own code) and stored with source '<adapter>.<stream>' -- its own (source, id) space. A record naming an undeclared stream is skipped, never stored: counted per cycle and kept durably with it (ADR 0005 §6), never silently lost. '.' is refused in both adapter and stream names (it is how a stored source is split back apart). Empty (default) keeps today's single-normalize adapter unchanged; a `trigger: push` adapter declares none. |
-| `transport` | `Transport` | `"native"` | How records are fetched; orthogonal to normalization. A `trigger: push` adapter fetches nothing (an app hands it records), so it declares none: leave this out. |
-| `trigger` | `TriggerSpec` | required |  |
+| `transport` | `Transport` | `"native"` | How records are fetched; orthogonal to normalization. 'native' is the built-in directory poller (needs options.path); 'singer' runs a Singer tap as a subprocess (needs options.command); 'host' is an adapter the embedding host supplies, which the command-line entry points refuse (they have no host to supply it); 'mcp' is refused at load. A `trigger: push` adapter fetches nothing (an app hands it records), so it declares none: leave this out. |
+| `trigger` | `TriggerSpec` | required | When the adapter runs: fetched every cycle ('poll'), or handed records by an app ('push'). See TriggerSpec. |
 
 ## AgentsSpec
 
@@ -199,24 +198,24 @@ member is a curated middle, never "keep nothing": `lean` still keeps metadata +
 Auth *method* is declared here; resolved credentials live in the vault.
 
 Secrets storage is separate from auth method: `secret_ref` is a pointer into
-the encrypted secrets store — credentials are never inlined in a bundle.
-See DESIGN.md §3.
+Loom's secret store (v0: files only the owner can read, ADR 0008) — credentials are
+never inlined in a bundle. See DESIGN.md §3.
 
 **Fields:** (named as a bundle spells them)
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `secret_ref` | `str \| None` | `null` | Vault pointer; required for any non-'none' auth. |
-| `type` | `AuthType` | `"none"` | 'none': no credential. 'api_token': the secret_ref's material is passed through unchanged to the adapter (a Singer tap gets it as its --config file). 'basic'/'oauth2' are refused at load until type-specific auth is built. |
+| `secret_ref` | `str \| None` | `null` | Pointer to the stored credential, spelled `vault://<namespace>/<name>` (letters, digits, '_' and '-' in each part) and checked at load. Required when `type` is not 'none' and refused when it is. Resolved at each fetch; a secret that is missing or unreadable makes that adapter yield nothing for the cycle, logged, never a cycle failure. |
+| `type` | `AuthType` | `"none"` | 'none': no credential. 'api_token': at each fetch the secret_ref's stored text is written to a private temporary file and handed to the Singer tap as its `--config` file, unchanged (whatever the tap reads: a token, or a JSON document); it is honored for transport 'singer' only and refused on 'native', 'host' and 'push' adapters, which read no credential. 'basic' and 'oauth2' are refused at load until type-specific auth is built. |
 
 ## AuthType
 
 **Values:**
 
-- `api_token` = `api_token`
-- `basic` = `basic` — **reserved**, refused at load
-- `none` = `none`
-- `oauth2` = `oauth2` — **reserved**, refused at load
+- `api_token` = `api_token` — the stored secret text is handed to a Singer tap unchanged, as its --config file
+- `basic` = `basic` — **reserved**, refused at load; type-specific auth (encoding, refresh) is not built
+- `none` = `none` — no credential: nothing is resolved or handed to the adapter
+- `oauth2` = `oauth2` — **reserved**, refused at load; type-specific auth (encoding, refresh) is not built
 
 ## BehaviorSpec
 
@@ -483,24 +482,22 @@ it joins additively once that capture exists.
 
 ## ExtractorCascade
 
-NER-first, SLM-fallback (grammar-constrained), output constrained to the
-target field schema. SLM also carries the cold-start path. See DESIGN.md §3.
-
-v1 wires exactly one shape: ``slm: inference`` reuses the bundle's own
-``inference`` model (on a host bundle, the host's transport) to fill
-``extract``/``fallback_extract`` fields, checked verbatim against ``from``
-before anything is stored (ADR 0001). Any other `slm` value, and `ner` (no
-trained NER path exists yet), are refused at load with a reason
-(``AdapterConfig._refuse_unhonored``) — the gate itself refuses them too,
-as defence in depth (`NormalizeGate.__init__`).
+The model-assisted fill for `extract` and `fallback_extract` fields. One shape is
+built: ``slm: inference`` sends one prompt per record to the bundle's own ``inference``
+model (whichever provider that names, of any size; on a host bundle, the host's
+transport), carrying a JSON Schema of the fields wanted, and stores a value only when the
+check finds it in the text at ``from`` (ADR 0001 §8). There is no NER stage and no
+grammar-constrained decoding: ``ner`` and any other `slm` are refused at load
+(``AdapterConfig._refuse_unhonored``), and the gate refuses them too, as defence in
+depth (`NormalizeGate.__init__`).
 
 **Fields:** (named as a bundle spells them)
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `from` | `str` | required | Raw-record path (e.g. '$.body_text') holding the free text the model reads; the check (ADR 0001 §8) verifies each extracted value against this same text. Required whenever `extractor` is set. |
-| `ner` | `str \| None` | `null` | Trained NER/token-classifier ref; omitted at cold start. |
-| `slm` | `str` | required | Grammar-constrained SLM ref; the fallback / cold-start path. |
+| `from` | `str` | required | A JSONPath, compiled at load, to the raw-record text the model reads; the check (ADR 0001 §8) verifies each extracted value against this same text. A record where it resolves to no text leaves its extract fields unextracted. Required whenever `extractor` is set. |
+| `ner` | `str \| None` | `null` | Reserved: no NER stage exists, so any value is refused at load. |
+| `slm` | `str` | required | Must be 'inference': the extraction call goes to the bundle's own `inference` model, as a prompt carrying a JSON Schema (not grammar-constrained, and not necessarily a small model). Any other value is refused at load. |
 
 ## FieldSource
 
@@ -512,18 +509,18 @@ Per-field provenance: exactly one PRIMARY of `literal` | `path` | `extract`.
 never extraction-sourced (ADR 0001).
 
 `fallback_extract` is an OPTIONAL model-based fallback that modifies `path`: it
-fires only when the path resolves to nothing (path-else-extract, the live Gmail
-case — prefer the native `IMPORTANT` label, else infer from text). It is not a
-fourth primary provenance, so it is only valid alongside `path`.
+fires only when the path resolves to nothing (path-else-extract: take the source's own
+value, such as a mail connector's priority label, else infer it from the text). It is
+not a fourth primary provenance, so it is only valid alongside `path`.
 
 **Fields:** (named as a bundle spells them)
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `extract` | `str \| None` | `null` |  |
-| `fallback_extract` | `str \| None` | `null` |  |
-| `literal` | `Any \| None` | `null` |  |
-| `path` | `str \| None` | `null` |  |
+| `extract` | `str \| None` | `null` | An instruction (not blank) for the extractor cascade to fill this field from the text at `extractor.from`, checked against that text before anything is stored. Needs `normalize.extractor` and a 'string' or 'number' catalog type for the field. Exactly one of `literal`, `path`, `extract`. |
+| `fallback_extract` | `str \| None` | `null` | An instruction (not blank) used only when `path` resolves to nothing in a record: the cascade then fills the field as `extract` would. Requires `path`, `normalize.extractor` and a 'string' or 'number' catalog type. |
+| `literal` | `Any \| None` | `null` | A constant stored as the field's value in every record. Any JSON value except null: null is how a field says it is unset, so `literal: null` sets no source and is refused like an empty field. Exactly one of `literal`, `path`, `extract`. |
+| `path` | `str \| None` | `null` | A JSONPath, compiled at load, resolved against each raw record; a record it resolves nothing in simply lacks the field (unless `fallback_extract` is set). Exactly one of `literal`, `path`, `extract`. |
 
 ## IdentitySpec
 
@@ -539,8 +536,8 @@ exactly-once streams with no natural key.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `key` | `list[str]` | `[]` | natural_key only: expressions whose combination uniquely identifies a record. Must be genuinely unique — under-specifying silently drops distinct data. |
-| `strategy` | `IdentityStrategy` | `"content"` |  |
+| `key` | `list[str]` | `[]` | natural_key only (refused with any other strategy, and required for it): JSONPath expressions, each checked at load, whose values together identify a record. Must be genuinely unique — under-specifying silently drops distinct data. A record in which any expression resolves to nothing is rejected, never stored under a partial key. |
+| `strategy` | `IdentityStrategy` | `"content"` | How `Envelope.id` is derived: 'content' hashes the whole record, 'natural_key' hashes the `key` expressions' values, 'ephemeral' draws a random id so nothing dedups. 'ephemeral' is refused with `on_conflict: ignore` (no two ids collide) and on a push adapter (a resend would be stored again). Inert in envelope mode, where the tap supplies the id. |
 
 ## IdentityStrategy
 
@@ -549,7 +546,7 @@ exactly-once streams with no natural key.
 **Values:**
 
 - `content` = `content` — hash of the whole canonical payload (collision-safe default)
-- `ephemeral` = `ephemeral` — random uuid; opt-in, breaks idempotency
+- `ephemeral` = `ephemeral` — random uuid per record: nothing dedups, so every poll stores every record again; opt-in
 - `natural_key` = `natural_key` — hash of declared key expressions (incl. a native id)
 
 ## InferenceConfig
@@ -573,16 +570,16 @@ Persistence-facing ingest policy for this adapter's records — a different seam
 from `normalize` (raw record -> Envelope, a *parse* concern) and `auth`/`trigger`
 (how records are fetched). `identity` stays under `normalize` because it decides
 *how the key is computed*; `ingest` decides *what the store does* once records
-with that key arrive — `durability` (is raw retrievable at the source, or must
-Loom persist it) and `on_conflict` (UPSERT vs IGNORE on a key collision). See
+with that key arrive — `durability` (whether Loom keeps a raw copy; only "no copy"
+is built) and `on_conflict` (UPSERT vs IGNORE on a key collision). See
 `docs/decisions/0001-declarative-adapter-normalization.md` and DESIGN.md §7.
 
 **Fields:** (named as a bundle spells them)
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `durability` | `SourceDurability` | `"durable"` | Whether raw must be persisted locally (transient) or a raw_ref suffices. |
-| `on_conflict` | `OnConflict` | `"update"` | Observation-log write policy on an (source, id) collision: 'update' UPSERTs (latest payload wins), 'ignore' keeps the first-seen row. |
+| `durability` | `SourceDurability` | `"durable"` | Whether Loom keeps a raw copy of each record. The only value that loads is 'durable': Loom stores each record as its recipe built it (the whole raw record under passthrough, the declared fields under declarative; an envelope-mode tap's own `raw_ref` is kept as sent) and keeps no separate raw copy. 'transient' (a local raw copy at ingest) is refused at load until it is built. |
+| `on_conflict` | `OnConflict` | `"update"` | Observation-log write policy on an (source, id) collision: 'update' UPSERTs (latest payload wins), 'ignore' keeps the first-seen row, and a record already stored under 'ignore' is not extracted again. 'ignore' is refused under identity strategy 'ephemeral', where no two ids collide. |
 
 ## LedgerOutcome
 
@@ -694,10 +691,10 @@ migration (CLAUDE.md "persist sufficient statistics"). See DESIGN.md §8.
 
 **Values:**
 
-- `custom` = `custom` — **reserved**, refused at load; in-process Python escape hatch
+- `custom` = `custom` — **reserved**, refused at load; an in-process Python handler is not built
 - `declarative` = `declarative` — per-field provenance (literal | path | extract)
 - `envelope` = `envelope` — source already emits Envelopes; the gate validates, never builds
-- `passthrough` = `passthrough` — dump the whole record into fields (discovery/bootstrap)
+- `passthrough` = `passthrough` — the whole raw record becomes the fields; `fields` is refused
 
 ## NormalizeSpec
 
@@ -717,16 +714,16 @@ emits Envelopes, so the gate validates instead of building. Loom still owns
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `extractor` | `ExtractorCascade \| None` | `null` | Required when any field uses `extract` provenance. |
-| `fields` | `dict[str, FieldSource]` | `{}` | Envelope.fields by per-field provenance. Read only under mode 'declarative' (passthrough keeps the whole raw record). |
-| `handler` | `str \| None` | `null` | 'pkg.module:func' escape hatch. |
-| `identity` | `IdentitySpec` | all defaults |  |
-| `mode` | `NormalizeMode` | `"passthrough"` |  |
+| `extractor` | `ExtractorCascade \| None` | `null` | The cascade that fills `extract` and `fallback_extract` fields. Required when any field uses either, and refused when none does, since it would never run. |
+| `fields` | `dict[str, FieldSource]` | `{}` | Envelope.fields by per-field provenance. Read only under mode 'declarative': set under 'passthrough' or 'envelope' it is refused at load, not ignored. |
+| `handler` | `str \| None` | `null` | Reserved: a 'pkg.module:func' escape hatch with no reader. Any value is refused at load. |
+| `identity` | `IdentitySpec` | all defaults | How the Envelope id is derived (see IdentitySpec); it must stay at its default in envelope mode, where the tap supplies the id. |
+| `mode` | `NormalizeMode` | `"passthrough"` | How the gate builds an Envelope: 'passthrough' keeps the whole raw record as the fields (and refuses `fields`); 'declarative' builds them from `fields`; 'envelope' validates a source's own Envelopes and builds nothing (every build-side field is refused, and the adapter needs a non-empty `catalog`); 'custom' is refused at load until it is built. |
 | `source_timezone` | `str \| None` | `null` | IANA tz used only to resolve *naive* source times to UTC; ignored when the source is offset-aware. Requires 'timestamp_from' (the event time it resolves) and a zone key spelled as the tz database spells it ('America/Mexico_City', not 'america/mexico_city': the same bundle must load on every OS). |
-| `tags` | `list[str]` | `[]` |  |
-| `timestamp_from` | `str \| None` | `null` | Expression -> event time. If unresolved the gate imputes ingested_at and flags it (Envelope.timestamp_imputed). |
-| `type` | `str \| None` | `null` | Literal observation type (single-type source). |
-| `type_from` | `str \| None` | `null` | Expression -> per-record type (one source, many types). Mutually exclusive with `type`. |
+| `tags` | `list[str]` | `[]` | Labels copied onto every Envelope this recipe builds and stored with it (`Envelope.tags`). Refused in envelope mode, where the tap supplies its own. |
+| `timestamp_from` | `str \| None` | `null` | A JSONPath, compiled at load, to the event time: an ISO-8601 string, or epoch seconds or milliseconds. When it resolves to nothing readable the gate imputes ingested_at and flags it (Envelope.timestamp_imputed); so it does for a time with no offset when `source_timezone` is unset. |
+| `type` | `str \| None` | `null` | The observation type every record of this recipe gets (a single-type source); not blank. Exactly one of `type` and `type_from` (outside envelope mode). When the adapter declares a `catalog`, it must be one of its types. |
+| `type_from` | `str \| None` | `null` | A JSONPath, compiled at load, to each record's type (one source, many types). A record where it resolves to no non-empty string, or to a type a declared `catalog` lacks, is rejected. Mutually exclusive with `type`. |
 
 ## NotificationChannel
 
@@ -1080,12 +1077,12 @@ no way to typo-check a destination at load. See ADR 0010.
 
 ## SourceDurability
 
-**Enum:** Whether the source keeps the raw payload retrievable.
+**Enum:** Whether Loom keeps a raw copy of each record at ingest.
 
 **Values:**
 
-- `durable` = `durable` — raw stays at the source; a raw_ref pointer suffices
-- `transient` = `transient` — **reserved**, refused at load; raw disappears; persist it locally at ingest
+- `durable` = `durable` — the only value that loads: Loom stores what the recipe builds and keeps no separate raw copy
+- `transient` = `transient` — **reserved**, refused at load; a local raw copy at ingest is not built
 
 ## StorageBackend
 
@@ -1126,8 +1123,8 @@ See `docs/decisions/0001-declarative-adapter-normalization.md` "Streams".
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `ingest` | `IngestSpec` | all defaults |  |
-| `normalize` | `NormalizeSpec` | required |  |
+| `ingest` | `IngestSpec` | all defaults | This stream's own persistence policy; omitted, the defaults. |
+| `normalize` | `NormalizeSpec` | required | This stream's own recipe, read by its own gate; records of the stream are stored with source '<adapter>.<stream>'. |
 
 ## StructuredOutputMode
 
@@ -1179,24 +1176,26 @@ No warm (summarized) tier: summarization is `summary_buffer`'s. Cold embeddings
 **Values:**
 
 - `host` = `host` — the embedding host supplies the running Adapter (ADR 0012)
-- `mcp` = `mcp` — **reserved**, refused at load; an MCP server subprocess
-- `native` = `native` — built-in, in-process Adapter
-- `singer` = `singer` — a Singer-compatible tap subprocess
+- `mcp` = `mcp` — **reserved**, refused at load; an MCP server subprocess is not built
+- `native` = `native` — the built-in directory poller: one record per file under options.path
+- `singer` = `singer` — a Singer-compatible tap run as a subprocess, once per cycle
 
 ## TriggerMode
 
 **Values:**
 
-- `poll` = `poll`
+- `poll` = `poll` — Loom fetches the adapter once per cycle, so goal.evaluate_every sets how often
 - `push` = `push` — an app hands records to POST /observations naming the adapter; Loom fetches nothing
-- `stream` = `stream` — **reserved**, refused at load
+- `stream` = `stream` — **reserved**, refused at load; a long-running source is not built
 
 ## TriggerSpec
+
+When an adapter runs. There is no per-adapter cadence: a heartbeat cycle fetches
+every `poll` adapter once, so `goal.evaluate_every` alone sets how often.
 
 **Fields:** (named as a bundle spells them)
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `interval` | `Duration \| None` | `null` | poll mode: cadence hint for the external scheduler (e.g. '5m', '1h'); one heartbeat cycle polls each adapter once, so an interval other than goal.evaluate_every (shorter or longer) is refused at load. |
-| `mode` | `TriggerMode` | required |  |
-| `options` | `dict` | `{}` | stream/other config. |
+| `mode` | `TriggerMode` | required | 'poll': Loom fetches this adapter once per cycle. 'push': an app hands records in (`POST /observations`, `Commands.add_observations`) and Loom fetches nothing, so the adapter sets no transport, options, streams or credential. 'stream' is refused at load until it is built. |
+| `options` | `dict` | `{}` | Reserved, with no reader: a non-empty value is refused at load; `{}` is the only value that loads and does nothing. |

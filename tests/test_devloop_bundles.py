@@ -174,7 +174,7 @@ def test_bundle_and_handlers_agree():
     assert [name for name, a in adapters.items() if a["trigger"]["mode"] == "push"] == [records.EVENTS]  # one push adapter takes it all
     assert adapters["git"]["options"]["command"] == publish.GIT_TAP  # the tap publish runs again to find the commit
     assert adapters["suite"]["options"]["command"][-1] == str(publish.RESULTS)  # the folder publish writes its JUnit files in
-    assert {a["trigger"]["interval"] for a in adapters.values() if "interval" in a["trigger"]} == {config(PARENT)["goal"]["evaluate_every"]}
+    assert all(set(a["trigger"]) == {"mode"} for a in adapters.values())  # no adapter cadence: goal.evaluate_every alone sets it
     assert adapters["github"]["auth"]["type"] == "api_token" and adapters["github"]["auth"]["secret_ref"].startswith("vault://")
     for path in (WORKER, REVIEWER):  # each child takes a task on exactly one push adapter
         assert [a["trigger"]["mode"] for a in config(path)["adapters"]] == ["push"]

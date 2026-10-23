@@ -44,7 +44,6 @@ adapters:
       type: none
     trigger:
       mode: poll
-      interval: 5m
     normalize:
       mode: passthrough
       timestamp_from: "$.ts"

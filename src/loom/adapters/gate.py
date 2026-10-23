@@ -24,11 +24,15 @@ from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from jsonpath_ng import parse as _compile_jsonpath
-from jsonpath_ng.exceptions import JSONPathError
 from pydantic import ValidationError
 
-from ..contracts.adapter import AdapterConfig, IdentityStrategy, NormalizeMode, NormalizeSpec
+from ..contracts.adapter import (
+    AdapterConfig,
+    IdentityStrategy,
+    NormalizeMode,
+    NormalizeSpec,
+    compile_jsonpath as _compile_jsonpath,
+)
 from ..contracts.envelope import Envelope, PendingExtraction
 from ..util.time import now_utc, to_utc
 
@@ -66,8 +70,8 @@ class _Path:
     def __init__(self, expression: str, *, context: str) -> None:
         try:
             self._compiled = _compile_jsonpath(expression)
-        except JSONPathError as exc:  # fail at construction, not per record
-            raise ValueError(f"invalid JSONPath in {context}: {expression!r} ({exc})") from exc
+        except ValueError as exc:  # the contract refuses it at load; a spec built past it fails here, not per record
+            raise ValueError(f"invalid JSONPath in {context}: {exc}") from exc
         self.expression = expression
 
     def resolve(self, record: Any) -> Any:

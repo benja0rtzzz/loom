@@ -36,7 +36,7 @@ def _bundle(**overrides) -> Bundle:
 def _fs_adapter(name: str, path: str, **options) -> AdapterConfig:
     return AdapterConfig(
         name=name,
-        trigger=TriggerSpec(mode=TriggerMode.poll, interval="1d"),
+        trigger=TriggerSpec(mode=TriggerMode.poll),
         normalize=NormalizeSpec(type="note"),
         options={"path": path, **options},
     )
@@ -213,7 +213,7 @@ def test_adapter_no_options_path_no_probe():
         AdapterConfig(
             name="noopts",
             transport=Transport.singer,
-            trigger=TriggerSpec(mode=TriggerMode.poll, interval="1d"),
+            trigger=TriggerSpec(mode=TriggerMode.poll),
             normalize=NormalizeSpec(type="note"),
             options={"command": ["tap-notes"]},
         )
@@ -267,7 +267,7 @@ def test_adapter_watched_unreadable_fails(tmp_path, monkeypatch):
 def _zoned_adapter(tmp_path, key: str) -> AdapterConfig:
     return AdapterConfig(
         name="inbox",
-        trigger=TriggerSpec(mode=TriggerMode.poll, interval="1d"),
+        trigger=TriggerSpec(mode=TriggerMode.poll),
         normalize=NormalizeSpec(type="note", timestamp_from="$.mtime", source_timezone=key),
         options={"path": str(tmp_path)},
     )
@@ -291,7 +291,7 @@ def test_streams_only_adapter_timezones(tmp_path):
     zoned = NormalizeSpec(type="note", timestamp_from="$.ts", source_timezone="America/Mexico_City")
     adapter = AdapterConfig(
         name="inbox",
-        trigger=TriggerSpec(mode=TriggerMode.poll, interval="1d"),
+        trigger=TriggerSpec(mode=TriggerMode.poll),
         streams={
             "dated": StreamSpec(normalize=zoned),
             "plain": StreamSpec(normalize=NormalizeSpec(type="note")),

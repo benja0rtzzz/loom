@@ -41,7 +41,7 @@ from ..audit.ledger import (
 )
 from . import process_probe
 from .action import ApprovalMode, Principal, RiskTier
-from .adapter import AdapterConfig, _zone_problem
+from .adapter import _PATH_SEGMENT_RE, AdapterConfig, _zone_problem
 from .cel import compile_cel, measure_refs
 from .duration import Duration, parse_duration
 
@@ -1148,12 +1148,6 @@ class ExportProjection(BaseModel):
     )
 
 
-# One path segment: starts with a letter, digit or '_' (so never '.' or '..'), no separators.
-# Holds every name that becomes a folder or file name: a bundle's (its store file, and its
-# workspace folder), and the method of a `workspace: true` capability (ADR 0008 §1).
-_PATH_SEGMENT_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
-
-
 class Capability(BaseModel):
     """A registered action — the agent-specific method surface. The model may
     *propose* it and a consumer may *invoke* it on-demand; either way it goes
@@ -1901,6 +1895,16 @@ class Bundle(BaseModel):
         dup_adapters = _dupes([a.name for a in self.adapters])
         if dup_adapters:
             raise ValueError(f"duplicate adapter name(s): {dup_adapters}")
+        # A name is a file name (a Singer tap's bookmark): on a case-insensitive volume two names
+        # that differ only by case would share one file, so the bundle must not load on one OS only.
+        folded = _dupes([a.name.casefold() for a in self.adapters])
+        if folded:
+            names = sorted(a.name for a in self.adapters if a.name.casefold() in folded)
+            raise ValueError(
+                f"adapter names {names} differ only by case: on a case-insensitive volume they "
+                "share one bookmark file (ADR 0012: the same bundle, the same answer on every OS) "
+                "-- rename one"
+            )
         dup_caps = _dupes([c.method for c in self.capabilities])
         if dup_caps:
             raise ValueError(f"duplicate capability method(s): {dup_caps}")
@@ -2171,20 +2175,6 @@ class Bundle(BaseModel):
                 f"inference.structured_output {self.inference.structured_output.value!r} "
                 "has no runtime reader yet"
             )
-        # One launchd job turns the whole cycle, so an adapter polls exactly once per
-        # evaluate_every: a finer interval would be silently coarsened, a coarser one
-        # silently ignored (fetched every cycle). Only an equal interval validates.
-        every = parse_duration(self.goal.evaluate_every)
-        for adapter in self.adapters:
-            interval = adapter.trigger.interval
-            if interval is not None and parse_duration(interval) != every:
-                refused.append(
-                    f"adapter {adapter.name!r} trigger.interval {interval!r} differs from "
-                    f"goal.evaluate_every {self.goal.evaluate_every!r} -- one heartbeat job "
-                    "polls each adapter exactly once per evaluate_every (DESIGN.md §5), so "
-                    "a shorter interval would be coarsened and a longer one ignored -- set "
-                    "interval equal to evaluate_every"
-                )
         if refused:
             raise ValueError(
                 "refused at load -- declared but not honored by the runtime: "

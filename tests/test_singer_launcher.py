@@ -194,7 +194,7 @@ def _adapter_config(command: list[str], *, normalize: NormalizeSpec, **overrides
     kwargs = dict(
         name="widgets",
         transport=Transport.singer,
-        trigger=TriggerSpec(mode=TriggerMode.poll, interval="1d"),
+        trigger=TriggerSpec(mode=TriggerMode.poll),
         normalize=normalize,
         options={"command": command},
     )
@@ -336,6 +336,34 @@ async def test_state_persists_fetch_resumes(tmp_path):
     second = await _collect(SingerAdapter(config, state_dir=state_dir))
     assert second == []
     assert json.loads(state_path.read_text()) == {"last_id": "3"}
+
+
+async def test_state_path_option_is_the_bookmark(tmp_path):
+    bookmark = tmp_path / "elsewhere" / "bookmark.json"
+    command = _write_fixture_tap(tmp_path)
+    config = _adapter_config(
+        command, normalize=_declarative_normalize(), options={"command": command, "state_path": str(bookmark)}
+    )
+    state_dir = tmp_path / "state"
+
+    assert len(await _collect(SingerAdapter(config, state_dir=state_dir))) == 3
+    assert json.loads(bookmark.read_text()) == {"last_id": "3"}  # the option names the file...
+    assert not state_dir.exists()  # ...and the adapter's default one is not written
+    assert await _collect(SingerAdapter(config, state_dir=state_dir)) == []  # the tap resumes from it
+
+
+async def test_stream_option_keeps_one_stream(tmp_path):
+    command = _write_multi_stream_tap(tmp_path)
+
+    def decks(**options):
+        return _adapter_config(
+            command, normalize=_stream_normalize("deck", "name"), options={"command": command, **options}
+        )
+
+    everything = await _collect(SingerAdapter(decks(), state_dir=tmp_path / "state"))
+    only_decks = await _collect(SingerAdapter(decks(stream="decks"), state_dir=tmp_path / "state"))
+    assert len(everything) == 4  # every RECORD of the tap
+    assert [e.fields["name"] for e in only_decks] == ["Japanese"]
 
 
 # --- subprocess failure is a trust boundary: tolerate + log, never crash --------

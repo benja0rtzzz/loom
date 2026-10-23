@@ -64,7 +64,6 @@ adapters:
       secret_ref: "vault://ops/jira-token"
     trigger:
       mode: poll
-      interval: 5m
     normalize:
       mode: declarative
       identity:

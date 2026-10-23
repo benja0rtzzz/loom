@@ -38,7 +38,7 @@ def _config(**overrides) -> AdapterConfig:
     fields = dict(
         name="gmail",
         transport=Transport.host,
-        trigger=TriggerSpec(mode=TriggerMode.poll, interval="5m"),
+        trigger=TriggerSpec(mode=TriggerMode.poll),
         normalize=NormalizeSpec(
             mode=NormalizeMode.passthrough,
             type="email",

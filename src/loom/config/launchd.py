@@ -5,8 +5,8 @@ cadence. This derives it from ``goal.evaluate_every`` so the bundle, not a hand-
 integer, owns the cadence. The tracked sample ``deploy/launchd/com.loom.core.plist``
 is the template (one source of truth for the job's shape); only bundle-derived values
 are filled — the machine-derived placeholders stay for ``deploy/launchd/README.md``.
-``adapters[].trigger.interval`` needs no plist key: one job runs the whole cycle, and an
-interval other than ``evaluate_every`` is refused at load (``Bundle._refuse_unhonored``).
+No adapter has a cadence of its own: one job runs the whole cycle and polls each adapter once,
+so ``evaluate_every`` alone sets how often (``adapters[].trigger.interval`` is refused at load).
 """
 
 from __future__ import annotations

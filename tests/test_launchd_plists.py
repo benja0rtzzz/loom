@@ -152,14 +152,11 @@ def test_finance_render_interval_matches(capsys):
 def test_render_follows_every_not_sample(tmp_path, capsys):
     """Breaks-when-broken: finance's 5m equals the sample's 300s, so a renderer that
     ignored the field would pass the DoD test above. A cadence the sample never
-    carries must come through (3m; each adapter interval moves with it, since
-    `Bundle._refuse_unhonored` requires them equal)."""
+    carries must come through (3m)."""
     import yaml
 
     raw = yaml.safe_load(_FINANCE.read_text())
     raw["goal"]["evaluate_every"] = "3m"
-    for adapter in raw["adapters"]:
-        adapter["trigger"]["interval"] = "3m"
     bundle = tmp_path / "bundle.yaml"
     bundle.write_text(yaml.safe_dump(raw))
     data, out = _render(bundle, capsys)

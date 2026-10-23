@@ -467,7 +467,7 @@ class _OneShotAdapter:
         self._sent = False
         self.config = AdapterConfig(
             name="fixture",
-            trigger=TriggerSpec(mode=TriggerMode.poll, interval="5m"),
+            trigger=TriggerSpec(mode=TriggerMode.poll),
             normalize=NormalizeSpec(mode=NormalizeMode.passthrough, type="note"),
             options={"path": "unused"},
         )
@@ -629,7 +629,7 @@ def test_list_detail_no_fastapi(tmp_path):
                 from loom.contracts import AdapterConfig, NormalizeMode, NormalizeSpec, TriggerMode, TriggerSpec
                 self.config = AdapterConfig(
                     name="fixture",
-                    trigger=TriggerSpec(mode=TriggerMode.poll, interval="5m"),
+                    trigger=TriggerSpec(mode=TriggerMode.poll),
                     normalize=NormalizeSpec(mode=NormalizeMode.passthrough, type="note"),
                     options={{"path": "unused"}},
                 )

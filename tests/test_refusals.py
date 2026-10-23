@@ -50,19 +50,7 @@ def _mode(structured_output: str) -> dict[str, Any]:
     return {"inference": {**inference, "structured_output": structured_output}}
 
 
-def _polled(interval: str, evaluate_every: str = "5m") -> dict[str, Any]:
-    adapter = {"name": "feed", "transport": "native",
-               "trigger": {"mode": "poll", "interval": interval},
-               "normalize": {"mode": "passthrough", "type": "tick"},
-               "options": {"path": "inbox"}}
-    return {
-        "goal": {"objectives": {"quiet": "m.count_x == 0"}, "evaluate_every": evaluate_every},
-        "adapters": [adapter],
-    }
-
-
 _UNREAD = "no runtime reader yet"
-_INTERVAL_FIX = "set interval equal to evaluate_every"
 _AUTH_FIX = "declare api_token to pass the secret through"
 
 # (case id, bundle overrides, spelling the reason must name, what it says next)
@@ -104,24 +92,6 @@ _REFUSED = [
     ),
     ("structured_output_grammar", _mode("grammar"), "structured_output 'grammar'", _UNREAD),
     ("structured_output_native", _mode("native"), "structured_output 'native'", _UNREAD),
-    (
-        "interval_shorter_than_evaluate_every",
-        _polled("1m", evaluate_every="5m"),
-        "'feed' trigger.interval '1m' differs from goal.evaluate_every '5m'",
-        _INTERVAL_FIX,
-    ),
-    (
-        "interval_shorter_than_default_evaluate_every",
-        {"adapters": _polled("23h")["adapters"]},
-        "trigger.interval '23h' differs from goal.evaluate_every '1d'",
-        _INTERVAL_FIX,
-    ),
-    (
-        "interval_longer_than_evaluate_every",
-        _polled("1h", evaluate_every="5m"),
-        "'feed' trigger.interval '1h' differs from goal.evaluate_every '5m'",
-        _INTERVAL_FIX,
-    ),
 ]
 
 
@@ -157,8 +127,6 @@ def test_unhonored_spelling_refused(overrides, spelling, tail):
         {"audit": {"archive_after": None, "erasure": "none"}},
         {"capabilities": [_cap(reference=None, secret_ref=None)]},
         {"storage": {"secret_ref": None, "options": {"path": "a.db"}}},
-        _polled("5m", evaluate_every="5m"),
-        _polled("300s", evaluate_every="5m"),
     ],
     ids=[
         "defaults",
@@ -175,8 +143,6 @@ def test_unhonored_spelling_refused(overrides, spelling, tail):
         "audit_explicit_default",
         "capability_no_refs",
         "storage_options_path",
-        "interval_equals_evaluate_every",
-        "interval_equals_evaluate_every_other_spelling",
     ],
 )
 def test_honored_neighbours_still_load(overrides):
@@ -203,7 +169,7 @@ def _adapter(**overrides: Any) -> dict[str, Any]:
     adapter: dict[str, Any] = {
         "name": "feed",
         "transport": "singer",
-        "trigger": {"mode": "poll", "interval": "1d"},
+        "trigger": {"mode": "poll"},
         "normalize": {"mode": "passthrough", "type": "obs"},
         "options": {"command": ["tap-feed"]},
     }
@@ -223,7 +189,7 @@ _ADAPTER_REFUSED = [
     ("trigger_stream", {"trigger": {"mode": "stream"}}, "trigger.mode 'stream'", _UNREAD),
     (
         "trigger_options_on_poll",
-        {"trigger": {"mode": "poll", "interval": "5m", "options": {"topic": "t"}}},
+        {"trigger": {"mode": "poll", "options": {"topic": "t"}}},
         "trigger.options",
         _UNREAD,
     ),

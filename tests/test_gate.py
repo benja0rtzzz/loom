@@ -35,7 +35,7 @@ NOW = datetime(2026, 7, 18, 12, 0, tzinfo=timezone.utc)
 def _adapter(normalize: NormalizeSpec, *, catalog: dict | None = None, name="test") -> AdapterConfig:
     return AdapterConfig(
         name=name,
-        trigger=TriggerSpec(mode=TriggerMode.poll, interval="1d"),
+        trigger=TriggerSpec(mode=TriggerMode.poll),
         normalize=normalize,
         catalog=catalog or {},
         options={"path": "inbox"},  # native's required option; the gate never reads it
@@ -52,7 +52,7 @@ def _gate_bypassing_load(normalize: NormalizeSpec) -> NormalizeGate:
     return NormalizeGate(
         AdapterConfig.model_construct(
             name="test",
-            trigger=TriggerSpec(mode=TriggerMode.poll, interval="5m"),
+            trigger=TriggerSpec(mode=TriggerMode.poll),
             normalize=normalize,
         )
     )
@@ -316,9 +316,10 @@ def test_custom_mode_never_reaches_the_gate():
 
 
 def test_invalid_jsonpath_at_construction():
-    spec = NormalizeSpec(mode=NormalizeMode.passthrough, type="obs", timestamp_from="$..[")
+    # Refused at load too; the unvalidated spec reaches the gate's own check.
+    spec = NormalizeSpec.model_construct(mode=NormalizeMode.passthrough, type="obs", timestamp_from="$..[")
     with pytest.raises(ValueError, match="JSONPath"):
-        _gate(spec)
+        _gate_bypassing_load(spec)
 
 
 # --- envelope mode: validate, never build ----------------------------------------

@@ -71,7 +71,6 @@ adapters:
       type: none
     trigger:
       mode: poll
-      interval: 5m
     normalize:
       mode: declarative
       identity:
@@ -85,7 +84,7 @@ adapters:
         cpu_pct: { path: "$.cpu.pct" }
       tags: ["fleet"]
     catalog:                        # discovered field-schema snapshot, pinned to revision
-      host_metric: { hostname: string, disk_pct_used: float, cpu_pct: float }
+      host_metric: { hostname: string, disk_pct_used: number, cpu_pct: number }
     options:
       command: ["tap-host-metrics"]
 
@@ -98,7 +97,6 @@ adapters:
       secret_ref: "vault://fleet/liveness-token"
     trigger:
       mode: poll
-      interval: 5m
     normalize:
       mode: passthrough
       timestamp_from: "$.ts"

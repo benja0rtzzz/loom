@@ -1,8 +1,9 @@
 """Adapter contract — the input seam.
 
-Native (in-process) adapters implement `Adapter`. External adapters may be any
-Singer-compatible tap or MCP server run as a subprocess; a thin shim maps their
-records into Envelopes. We depend on the *protocol*, not any vendor codebase.
+Native (in-process) adapters implement `Adapter`. An external adapter is a
+Singer-compatible tap run as a subprocess (an MCP server is reserved and refused at
+load); a thin shim maps its records into Envelopes. We depend on the *protocol*, not any
+vendor codebase.
 
 Normalization is declarative and read by one generic gate (ADR 0001). The gate
 guarantees the Envelope **keystone** — `id`, `timestamp`, `type` — deterministically
@@ -16,40 +17,67 @@ See DESIGN.md §3.
 
 from __future__ import annotations
 
+import functools
+import re
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 from enum import Enum
-from typing import Any
+from pathlib import PurePath
+from typing import Any, Literal, get_args
 from zoneinfo import available_timezones
 
-from pydantic import BaseModel, ConfigDict, Field, SerializerFunctionWrapHandler, model_serializer, model_validator
+from jsonpath_ng import parse as _parse_jsonpath
+from jsonpath_ng.exceptions import JSONPathError
+from jsonpath_ng.jsonpath import JSONPath
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    ValidationError,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from . import process_probe
-from .duration import Duration
 from .envelope import Envelope
 
 
+@functools.lru_cache(maxsize=4096)
+def compile_jsonpath(expression: str) -> JSONPath:
+    """The compiled JSONPath for `expression`, or a `ValueError` saying it is not one.
+    The one parse behind every path a recipe names: the contract checks each at load, so
+    a spelling the gate could not compile is refused before any adapter is built, and the
+    gate reads the same compiled object. Only a success is kept (a failure raises each
+    time); a compiled path is read-only, so sharing it is safe."""
+    try:
+        return _parse_jsonpath(expression)
+    except JSONPathError as exc:
+        raise ValueError(f"{expression!r} is not a JSONPath ({exc})") from exc
+
+
 class AuthType(str, Enum):
-    none = "none"
-    basic = "basic"
-    api_token = "api_token"
-    oauth2 = "oauth2"
+    none = "none"  # no credential: nothing is resolved or handed to the adapter
+    basic = "basic"  # type-specific auth (encoding, refresh) is not built
+    api_token = "api_token"  # the stored secret text is handed to a Singer tap unchanged, as its --config file
+    oauth2 = "oauth2"  # type-specific auth (encoding, refresh) is not built
 
 
 class Transport(str, Enum):
     """How records are *fetched* — orthogonal to how they're normalized."""
 
-    native = "native"  # built-in, in-process Adapter
-    singer = "singer"  # a Singer-compatible tap subprocess
-    mcp = "mcp"  # an MCP server subprocess
+    native = "native"  # the built-in directory poller: one record per file under options.path
+    singer = "singer"  # a Singer-compatible tap run as a subprocess, once per cycle
+    mcp = "mcp"  # an MCP server subprocess is not built
     host = "host"  # the embedding host supplies the running Adapter (ADR 0012)
 
 
 class SourceDurability(str, Enum):
-    """Whether the source keeps the raw payload retrievable."""
+    """Whether Loom keeps a raw copy of each record at ingest."""
 
-    durable = "durable"  # raw stays at the source; a raw_ref pointer suffices
-    transient = "transient"  # raw disappears; persist it locally at ingest
+    durable = "durable"  # the only value that loads: Loom stores what the recipe builds and keeps no separate raw copy
+    transient = "transient"  # a local raw copy at ingest is not built
 
 
 class OnConflict(str, Enum):
@@ -65,67 +93,89 @@ class OnConflict(str, Enum):
 
 
 class TriggerMode(str, Enum):
-    poll = "poll"
+    poll = "poll"  # Loom fetches the adapter once per cycle, so goal.evaluate_every sets how often
     push = "push"  # an app hands records to POST /observations naming the adapter; Loom fetches nothing
-    stream = "stream"
+    stream = "stream"  # a long-running source is not built
+
+
+_REMOVED_TRIGGER_KEYS = {
+    "route": "trigger.route is removed: an app hands records to one shared write, "
+    "POST /observations (Commands.add_observations in-process), naming the "
+    "adapter -- set trigger mode 'push' and remove route",
+    "interval": "trigger.interval is removed: one heartbeat job runs every cycle and polls each "
+    "adapter once, so goal.evaluate_every alone sets the cadence -- remove interval",
+}
 
 
 class TriggerSpec(BaseModel):
+    """When an adapter runs. There is no per-adapter cadence: a heartbeat cycle fetches
+    every `poll` adapter once, so `goal.evaluate_every` alone sets how often."""
+
     model_config = ConfigDict(extra="forbid")
 
-    mode: TriggerMode
-    interval: Duration | None = Field(
-        default=None,
-        description="poll mode: cadence hint for the external scheduler (e.g. '5m', '1h'); "
-        "one heartbeat cycle polls each adapter once, so an interval other than "
-        "goal.evaluate_every (shorter or longer) is refused at load.",
+    mode: TriggerMode = Field(
+        description="'poll': Loom fetches this adapter once per cycle. 'push': an app hands "
+        "records in (`POST /observations`, `Commands.add_observations`) and Loom fetches nothing, "
+        "so the adapter sets no transport, options, streams or credential. 'stream' is "
+        "refused at load until it is built."
     )
-    options: dict = Field(default_factory=dict, description="stream/other config.")
+    options: dict = Field(
+        default_factory=dict,
+        description="Reserved, with no reader: a non-empty value is refused at load; `{}` is "
+        "the only value that loads and does nothing.",
+    )
 
     @model_validator(mode="before")
     @classmethod
-    def _route_is_gone(cls, data: Any) -> Any:
+    def _removed_keys(cls, data: Any) -> Any:
         # A removed field is refused with what replaced it, not left to `extra="forbid"`'s
-        # bare "extra inputs are not permitted": a bundle written for a webhook path learns
-        # where its records go now (ADR 0007 §7).
-        if isinstance(data, dict) and "route" in data:
-            raise ValueError(
-                "trigger.route is removed: an app hands records to one shared write, "
-                "POST /observations (Commands.add_observations in-process), naming the "
-                "adapter -- set trigger mode 'push' and remove route"
-            )
+        # bare "extra inputs are not permitted": a bundle written for a webhook path or a
+        # per-adapter cadence learns what governs now (ADR 0007 §7).
+        if isinstance(data, dict):
+            gone = [reason for key, reason in _REMOVED_TRIGGER_KEYS.items() if key in data]
+            if gone:
+                raise ValueError("; ".join(gone))
         return data
 
-    @model_validator(mode="after")
-    def _mode_requirements(self) -> TriggerSpec:
-        if self.mode is TriggerMode.poll and self.interval is None:
-            raise ValueError("trigger mode 'poll' requires an interval")
-        if self.mode is TriggerMode.push and self.interval is not None:
-            raise ValueError(
-                "trigger mode 'push' has no cadence (records arrive when an app posts them): "
-                "remove interval"
-            )
-        return self
+
+# One secret reference: `vault://<namespace>/<name>`, each part letters, digits, '_' or '-'.
+# No '.' in the charset, so '..' has no spelling. `secrets/file_backend.py` resolves the same
+# spelling; `tests/test_adapter_load.py` pins that everything accepted here resolves there.
+_VAULT_REF_RE = re.compile(r"vault://[A-Za-z0-9_-]+/[A-Za-z0-9_-]+")
+
+# One path segment: starts with a letter, digit or '_' (so never '.' or '..'), no separators.
+# Holds every name that becomes a folder or file name: a bundle's (its store file, and its
+# workspace folder), the method of a `workspace: true` capability (ADR 0008 §1), and an
+# adapter's (the stored `source`, and a Singer tap's bookmark file).
+_PATH_SEGMENT_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 
 
 class AuthSpec(BaseModel):
     """Auth *method* is declared here; resolved credentials live in the vault.
 
     Secrets storage is separate from auth method: `secret_ref` is a pointer into
-    the encrypted secrets store — credentials are never inlined in a bundle.
-    See DESIGN.md §3.
+    Loom's secret store (v0: files only the owner can read, ADR 0008) — credentials are
+    never inlined in a bundle. See DESIGN.md §3.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     type: AuthType = Field(
         default=AuthType.none,
-        description="'none': no credential. 'api_token': the secret_ref's material is passed "
-        "through unchanged to the adapter (a Singer tap gets it as its --config file). "
-        "'basic'/'oauth2' are refused at load until type-specific auth is built.",
+        description="'none': no credential. 'api_token': at each fetch the secret_ref's stored "
+        "text is written to a private temporary file and handed to the Singer tap as its "
+        "`--config` file, unchanged (whatever the tap reads: a token, or a JSON document); it is "
+        "honored for transport 'singer' only and refused on 'native', 'host' and 'push' "
+        "adapters, which read no credential. 'basic' and 'oauth2' are refused at load until "
+        "type-specific auth is built.",
     )
     secret_ref: str | None = Field(
-        default=None, description="Vault pointer; required for any non-'none' auth."
+        default=None,
+        description="Pointer to the stored credential, spelled `vault://<namespace>/<name>` "
+        "(letters, digits, '_' and '-' in each part) and checked at load. Required when `type` "
+        "is not 'none' and refused when it is. Resolved at each fetch; a secret that is missing "
+        "or unreadable makes that adapter yield nothing for the cycle, logged, never a "
+        "cycle failure.",
     )
 
     @model_validator(mode="after")
@@ -134,6 +184,12 @@ class AuthSpec(BaseModel):
             raise ValueError(f"auth type '{self.type.value}' requires a secret_ref")
         if self.type is AuthType.none and self.secret_ref:
             raise ValueError("auth type 'none' must not set a secret_ref (there is no credential)")
+        if self.secret_ref is not None and not _VAULT_REF_RE.fullmatch(self.secret_ref):
+            raise ValueError(
+                f"secret_ref {self.secret_ref!r} must be spelled 'vault://<namespace>/<name>' "
+                "(letters, digits, '_' and '-' in each part): the secret store resolves no other "
+                "spelling, so every fetch would fail"
+            )
         return self
 
 
@@ -142,7 +198,7 @@ class IdentityStrategy(str, Enum):
 
     content = "content"  # hash of the whole canonical payload (collision-safe default)
     natural_key = "natural_key"  # hash of declared key expressions (incl. a native id)
-    ephemeral = "ephemeral"  # random uuid; opt-in, breaks idempotency
+    ephemeral = "ephemeral"  # random uuid per record: nothing dedups, so every poll stores every record again; opt-in
 
 
 class IdentitySpec(BaseModel):
@@ -157,12 +213,28 @@ class IdentitySpec(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    strategy: IdentityStrategy = IdentityStrategy.content
+    strategy: IdentityStrategy = Field(
+        default=IdentityStrategy.content,
+        description="How `Envelope.id` is derived: 'content' hashes the whole record, "
+        "'natural_key' hashes the `key` expressions' values, 'ephemeral' draws a random id so "
+        "nothing dedups. 'ephemeral' is refused with `on_conflict: ignore` (no two ids collide) "
+        "and on a push adapter (a resend would be stored again). Inert in envelope mode, where "
+        "the tap supplies the id.",
+    )
     key: list[str] = Field(
         default_factory=list,
-        description="natural_key only: expressions whose combination uniquely identifies a "
-        "record. Must be genuinely unique — under-specifying silently drops distinct data.",
+        description="natural_key only (refused with any other strategy, and required for it): "
+        "JSONPath expressions, each checked at load, whose values together identify a record. "
+        "Must be genuinely unique — under-specifying silently drops distinct data. A record in "
+        "which any expression resolves to nothing is rejected, never stored under a partial key.",
     )
+
+    @field_validator("key")
+    @classmethod
+    def _key_paths_compile(cls, key: list[str]) -> list[str]:
+        for expression in key:
+            compile_jsonpath(expression)
+        return key
 
     @model_validator(mode="after")
     def _key_matches_strategy(self) -> IdentitySpec:
@@ -185,17 +257,55 @@ class FieldSource(BaseModel):
     never extraction-sourced (ADR 0001).
 
     `fallback_extract` is an OPTIONAL model-based fallback that modifies `path`: it
-    fires only when the path resolves to nothing (path-else-extract, the live Gmail
-    case — prefer the native `IMPORTANT` label, else infer from text). It is not a
-    fourth primary provenance, so it is only valid alongside `path`.
+    fires only when the path resolves to nothing (path-else-extract: take the source's own
+    value, such as a mail connector's priority label, else infer it from the text). It is
+    not a fourth primary provenance, so it is only valid alongside `path`.
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    literal: Any | None = None
-    path: str | None = None
-    extract: str | None = None
-    fallback_extract: str | None = None
+    literal: Any | None = Field(
+        default=None,
+        description="A constant stored as the field's value in every record. Any JSON value "
+        "except null: null is how a field says it is unset, so `literal: null` sets no source "
+        "and is refused like an empty field. Exactly one of `literal`, `path`, `extract`.",
+    )
+    path: str | None = Field(
+        default=None,
+        description="A JSONPath, compiled at load, resolved against each raw record; a record "
+        "it resolves nothing in simply lacks the field (unless `fallback_extract` is set). "
+        "Exactly one of `literal`, `path`, `extract`.",
+    )
+    extract: str | None = Field(
+        default=None,
+        description="An instruction (not blank) for the extractor cascade to fill this field from the "
+        "text at `extractor.from`, checked against that text before anything is stored. "
+        "Needs `normalize.extractor` and a 'string' or 'number' catalog type for the field. "
+        "Exactly one of `literal`, `path`, `extract`.",
+    )
+    fallback_extract: str | None = Field(
+        default=None,
+        description="An instruction (not blank) used only when `path` resolves to nothing in a "
+        "record: the cascade then fills the field as `extract` would. Requires `path`, "
+        "`normalize.extractor` and a 'string' or 'number' catalog type.",
+    )
+
+    @field_validator("path")
+    @classmethod
+    def _path_compiles(cls, path: str | None) -> str | None:
+        if path is not None:
+            compile_jsonpath(path)
+        return path
+
+    @field_validator("extract", "fallback_extract")
+    @classmethod
+    def _instruction_not_blank(cls, instruction: str | None) -> str | None:
+        if instruction is not None and not instruction.strip():
+            raise ValueError(
+                "the instruction is blank, so the model would be asked for nothing and every "
+                "record would end unextracted: say what to extract, or remove the field"
+            )
+        return instruction
 
     @model_validator(mode="after")
     def _exactly_one(self) -> FieldSource:
@@ -204,7 +314,8 @@ class FieldSource(BaseModel):
         ]
         if len(set_provenances) != 1:
             raise ValueError(
-                "a field source must set exactly one of literal | path | extract"
+                "a field source must set exactly one of literal | path | extract "
+                "(`literal: null` sets none: null is not a value)"
             )
         if self.fallback_extract is not None and self.path is None:
             raise ValueError(
@@ -215,37 +326,47 @@ class FieldSource(BaseModel):
 
 
 class NormalizeMode(str, Enum):
-    passthrough = "passthrough"  # dump the whole record into fields (discovery/bootstrap)
+    passthrough = "passthrough"  # the whole raw record becomes the fields; `fields` is refused
     declarative = "declarative"  # per-field provenance (literal | path | extract)
-    custom = "custom"  # in-process Python escape hatch
+    custom = "custom"  # an in-process Python handler is not built
     envelope = "envelope"  # source already emits Envelopes; the gate validates, never builds
 
 
 class ExtractorCascade(BaseModel):
-    """NER-first, SLM-fallback (grammar-constrained), output constrained to the
-    target field schema. SLM also carries the cold-start path. See DESIGN.md §3.
-
-    v1 wires exactly one shape: ``slm: inference`` reuses the bundle's own
-    ``inference`` model (on a host bundle, the host's transport) to fill
-    ``extract``/``fallback_extract`` fields, checked verbatim against ``from``
-    before anything is stored (ADR 0001). Any other `slm` value, and `ner` (no
-    trained NER path exists yet), are refused at load with a reason
-    (``AdapterConfig._refuse_unhonored``) — the gate itself refuses them too,
-    as defence in depth (`NormalizeGate.__init__`).
+    """The model-assisted fill for `extract` and `fallback_extract` fields. One shape is
+    built: ``slm: inference`` sends one prompt per record to the bundle's own ``inference``
+    model (whichever provider that names, of any size; on a host bundle, the host's
+    transport), carrying a JSON Schema of the fields wanted, and stores a value only when the
+    check finds it in the text at ``from`` (ADR 0001 §8). There is no NER stage and no
+    grammar-constrained decoding: ``ner`` and any other `slm` are refused at load
+    (``AdapterConfig._refuse_unhonored``), and the gate refuses them too, as defence in
+    depth (`NormalizeGate.__init__`).
     """
 
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     ner: str | None = Field(
-        default=None, description="Trained NER/token-classifier ref; omitted at cold start."
+        default=None,
+        description="Reserved: no NER stage exists, so any value is refused at load.",
     )
-    slm: str = Field(description="Grammar-constrained SLM ref; the fallback / cold-start path.")
+    slm: str = Field(
+        description="Must be 'inference': the extraction call goes to the bundle's own "
+        "`inference` model, as a prompt carrying a JSON Schema (not grammar-constrained, and "
+        "not necessarily a small model). Any other value is refused at load."
+    )
     from_: str = Field(
         alias="from",
-        description="Raw-record path (e.g. '$.body_text') holding the free text the model "
-        "reads; the check (ADR 0001 §8) verifies each extracted value against this same "
-        "text. Required whenever `extractor` is set.",
+        description="A JSONPath, compiled at load, to the raw-record text the model reads; the "
+        "check (ADR 0001 §8) verifies each extracted value against this same text. A record "
+        "where it resolves to no text leaves its extract fields unextracted. Required "
+        "whenever `extractor` is set.",
     )
+
+    @field_validator("from_")
+    @classmethod
+    def _from_compiles(cls, expression: str) -> str:
+        compile_jsonpath(expression)
+        return expression
 
 
 _ZONE_UNKNOWN = "is not a zone in the IANA tz database"
@@ -295,14 +416,27 @@ class NormalizeSpec(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    mode: NormalizeMode = NormalizeMode.passthrough
+    mode: NormalizeMode = Field(
+        default=NormalizeMode.passthrough,
+        description="How the gate builds an Envelope: 'passthrough' keeps the whole raw record "
+        "as the fields (and refuses `fields`); 'declarative' builds them from `fields`; "
+        "'envelope' validates a source's own Envelopes and builds nothing (every build-side "
+        "field is refused, and the adapter needs a non-empty `catalog`); 'custom' is refused "
+        "at load until it is built.",
+    )
 
     # --- keystone: deterministic, never model-sourced ---
-    identity: IdentitySpec = Field(default_factory=IdentitySpec)
+    identity: IdentitySpec = Field(
+        default_factory=IdentitySpec,
+        description="How the Envelope id is derived (see IdentitySpec); it must stay at its "
+        "default in envelope mode, where the tap supplies the id.",
+    )
     timestamp_from: str | None = Field(
         default=None,
-        description="Expression -> event time. If unresolved the gate imputes ingested_at "
-        "and flags it (Envelope.timestamp_imputed).",
+        description="A JSONPath, compiled at load, to the event time: an ISO-8601 string, or "
+        "epoch seconds or milliseconds. When it resolves to nothing readable the gate imputes "
+        "ingested_at and flags it (Envelope.timestamp_imputed); so it does for a time with no "
+        "offset when `source_timezone` is unset.",
     )
     source_timezone: str | None = Field(
         default=None,
@@ -312,29 +446,58 @@ class NormalizeSpec(BaseModel):
         "'america/mexico_city': the same bundle must load on every OS).",
     )
     type: str | None = Field(
-        default=None, description="Literal observation type (single-type source)."
+        default=None,
+        description="The observation type every record of this recipe gets (a single-type "
+        "source); not blank. Exactly one of `type` and `type_from` (outside envelope mode). "
+        "When the adapter declares a `catalog`, it must be one of its types.",
     )
     type_from: str | None = Field(
         default=None,
-        description="Expression -> per-record type (one source, many types). Mutually "
-        "exclusive with `type`.",
+        description="A JSONPath, compiled at load, to each record's type (one source, many "
+        "types). A record where it resolves to no non-empty string, or to a type a declared "
+        "`catalog` lacks, is rejected. Mutually exclusive with `type`.",
     )
 
     # --- declarative payload ---
     fields: dict[str, FieldSource] = Field(
         default_factory=dict,
         description="Envelope.fields by per-field provenance. Read only under mode "
-        "'declarative' (passthrough keeps the whole raw record).",
+        "'declarative': set under 'passthrough' or 'envelope' it is refused at load, not "
+        "ignored.",
     )
-    tags: list[str] = Field(default_factory=list)
+    tags: list[str] = Field(
+        default_factory=list,
+        description="Labels copied onto every Envelope this recipe builds and stored with it "
+        "(`Envelope.tags`). Refused in envelope mode, where the tap supplies its own.",
+    )
     extractor: ExtractorCascade | None = Field(
-        default=None, description="Required when any field uses `extract` provenance."
+        default=None,
+        description="The cascade that fills `extract` and `fallback_extract` fields. Required "
+        "when any field uses either, and refused when none does, since it would never run.",
     )
 
     # --- custom only ---
     handler: str | None = Field(
-        default=None, description="'pkg.module:func' escape hatch."
+        default=None,
+        description="Reserved: a 'pkg.module:func' escape hatch with no reader. Any value is "
+        "refused at load.",
     )
+
+    @field_validator("timestamp_from", "type_from")
+    @classmethod
+    def _paths_compile(cls, expression: str | None) -> str | None:
+        if expression is not None:
+            compile_jsonpath(expression)
+        return expression
+
+    @field_validator("type")
+    @classmethod
+    def _type_not_blank(cls, type_: str | None) -> str | None:
+        if type_ == "":
+            raise ValueError(
+                "normalize.type is empty, which the gate treats as unset: set a type, or remove it"
+            )
+        return type_
 
     @model_validator(mode="after")
     def _requirements(self) -> NormalizeSpec:
@@ -417,8 +580,8 @@ class IngestSpec(BaseModel):
     from `normalize` (raw record -> Envelope, a *parse* concern) and `auth`/`trigger`
     (how records are fetched). `identity` stays under `normalize` because it decides
     *how the key is computed*; `ingest` decides *what the store does* once records
-    with that key arrive — `durability` (is raw retrievable at the source, or must
-    Loom persist it) and `on_conflict` (UPSERT vs IGNORE on a key collision). See
+    with that key arrive — `durability` (whether Loom keeps a raw copy; only "no copy"
+    is built) and `on_conflict` (UPSERT vs IGNORE on a key collision). See
     `docs/decisions/0001-declarative-adapter-normalization.md` and DESIGN.md §7.
     """
 
@@ -426,12 +589,18 @@ class IngestSpec(BaseModel):
 
     durability: SourceDurability = Field(
         default=SourceDurability.durable,
-        description="Whether raw must be persisted locally (transient) or a raw_ref suffices.",
+        description="Whether Loom keeps a raw copy of each record. The only value that loads "
+        "is 'durable': Loom stores each record as its recipe built it (the whole raw record "
+        "under passthrough, the declared fields under declarative; an envelope-mode tap's own "
+        "`raw_ref` is kept as sent) and keeps no separate raw copy. 'transient' (a local raw "
+        "copy at ingest) is refused at load until it is built.",
     )
     on_conflict: OnConflict = Field(
         default=OnConflict.update,
         description="Observation-log write policy on an (source, id) collision: "
-        "'update' UPSERTs (latest payload wins), 'ignore' keeps the first-seen row.",
+        "'update' UPSERTs (latest payload wins), 'ignore' keeps the first-seen row, and a "
+        "record already stored under 'ignore' is not extracted again. 'ignore' is refused "
+        "under identity strategy 'ephemeral', where no two ids collide.",
     )
 
 
@@ -446,42 +615,157 @@ class StreamSpec(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    normalize: NormalizeSpec
-    ingest: IngestSpec = Field(default_factory=IngestSpec)
+    normalize: NormalizeSpec = Field(
+        description="This stream's own recipe, read by its own gate; records of the stream "
+        "are stored with source '<adapter>.<stream>'."
+    )
+    ingest: IngestSpec = Field(
+        default_factory=IngestSpec,
+        description="This stream's own persistence policy; omitted, the defaults.",
+    )
 
 
-# The `options` keys each constructable transport's adapter reads -- the one
-# declaration of them (`FilesystemPollAdapter` for `native`, `SingerAdapter` for
-# `singer`); any other key would validate and be dropped, so it is refused at
-# load. The adapters live above this contract (they import it), so the set lives
-# here and `tests/test_refusals.py` pins it against the keys each adapter reads.
-# `mcp` has no entry: the transport itself is refused. `host` reads none either --
-# the host supplies the running adapter, so Loom never constructs anything from
-# `options` for it (ADR 0012); any key set there is as unhonored as a typo.
-# `stream_from` (native only): a JSONPath selecting each record's stream
-# name, read only when `streams` is declared -- Singer routes by its own
-# `RECORD.stream` instead, and a `host` adapter names its stream in code, so
-# neither transport needs a bundle option for it.
+# The `options` keys each constructable transport's adapter reads, as one typed model per
+# transport (`FilesystemPollAdapter` for `native`, `SingerAdapter` for `singer`): the one
+# declaration of them. Any other key would validate and be dropped, so it is refused at
+# load, and so is a value of the wrong type (strict, because YAML reads a quoted "no" as a
+# string, and `bool("no")` is true). The adapters live above this contract (they import
+# it), so the declaration lives here and `tests/test_refusals.py` pins it against the keys
+# each adapter reads. `mcp` has no model: the transport itself is refused. `host` reads
+# none -- the host supplies the running adapter, so Loom never constructs anything from
+# `options` for it (ADR 0012); any key set there is as unhonored as a typo. A model is
+# not a field type: `AdapterConfig.options` stays a plain map in the bundle.
+NativeFormat = Literal["text", "json"]
+
+
+def _without_nul(text: str) -> str:
+    # A NUL cannot be part of a file name or a program argument: the operating system call
+    # raises `ValueError` (outside the errors a fetch tolerates) the first time it is made.
+    if "\0" in text:
+        raise ValueError(f"{text!r} holds a NUL byte, which no file name or program argument can carry")
+    return text
+
+
+class NativeOptions(BaseModel):
+    """The `options` a `native` adapter (`FilesystemPollAdapter`) reads."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    path: str = Field(
+        min_length=1, description="The directory to poll ('~' expands); no NUL byte. Required."
+    )
+    pattern: str = Field(
+        default="*.md",
+        min_length=1,
+        description="A glob, relative to `path`, selecting the files to read; no NUL byte.",
+    )
+    recursive: bool = Field(
+        default=False, description="Search sub-directories too. A real boolean, never a string."
+    )
+    format: NativeFormat = Field(
+        default="text",
+        description="'text' keeps `content` as the file's text; 'json' also parses it into `data`.",
+    )
+    stream_from: str | None = Field(
+        default=None,
+        description="A JSONPath, compiled at load, naming each record's stream; set exactly "
+        "when the adapter declares `streams`.",
+    )
+
+    @field_validator("path", "pattern")
+    @classmethod
+    def _no_nul(cls, text: str) -> str:
+        return _without_nul(text)
+
+    @field_validator("pattern")
+    @classmethod
+    def _pattern_is_relative(cls, pattern: str) -> str:
+        if PurePath(pattern).is_absolute():
+            raise ValueError(f"{pattern!r} is absolute, and a glob is relative to options.path")
+        return pattern
+
+    @field_validator("stream_from")
+    @classmethod
+    def _stream_from_compiles(cls, expression: str | None) -> str | None:
+        if expression is not None:
+            compile_jsonpath(expression)
+        return expression
+
+
+class SingerOptions(BaseModel):
+    """The `options` a `singer` adapter (`SingerAdapter`) reads."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    command: list[str] = Field(
+        min_length=1,
+        description="The tap's argv; its first item names the program. Required; no item may "
+        "hold a NUL byte.",
+    )
+    stream: str | None = Field(
+        default=None,
+        min_length=1,
+        description="Keep only this Singer stream's records. Refused beside `streams`.",
+    )
+    state_path: str | None = Field(
+        default=None,
+        min_length=1,
+        description="The file holding the tap's bookmark, no NUL byte; omitted, one named for "
+        "the adapter under `.loom/singer-state`.",
+    )
+
+    @field_validator("command")
+    @classmethod
+    def _program_is_named(cls, command: list[str]) -> list[str]:
+        if not command[0]:
+            raise ValueError("the first item, the program, is empty")
+        for item in command:
+            _without_nul(item)
+        return command
+
+    @field_validator("state_path")
+    @classmethod
+    def _state_path_no_nul(cls, state_path: str | None) -> str | None:
+        return None if state_path is None else _without_nul(state_path)
+
+
 HONORED_OPTIONS: dict[Transport, frozenset[str]] = {
-    Transport.native: frozenset({"path", "pattern", "recursive", "format", "stream_from"}),
-    Transport.singer: frozenset({"command", "stream", "state_path"}),
+    Transport.native: frozenset(NativeOptions.model_fields),
+    Transport.singer: frozenset(SingerOptions.model_fields),
     Transport.host: frozenset(),
 }
 
 # The `options.format` values `FilesystemPollAdapter` reads; any other fails its
 # constructor, so it is refused at load. Declared here for the same reason as
 # `HONORED_OPTIONS`, and pinned the same way (`tests/test_refusals.py`).
-NATIVE_FORMATS: frozenset[str] = frozenset({"text", "json"})
+NATIVE_FORMATS: frozenset[str] = frozenset(get_args(NativeFormat))
+
+# What a catalog field's type may be: JSON Schema's type names, the vocabulary a capability's
+# `params_schema` already speaks. Extraction reads two of them ('string' and 'number': the
+# check can verify only those, `core/loop.py`); the rest are declared and unread, so a
+# spelling like 'float' or 'int', which names nothing, is refused rather than ignored.
+CATALOG_TYPES: tuple[str, ...] = ("string", "number", "integer", "boolean", "array")
 
 
 class AdapterConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    name: str
+    name: str = Field(
+        description="The adapter's identity: stamped as the `source` of every record it "
+        "stores, and the name of a Singer tap's bookmark file. A plain name (letters, digits, "
+        "'_' and '-', starting with a letter, digit or '_'), never a path and never containing "
+        "'.' (a stored source is '<adapter>.<stream>', split on the first '.'). Unique across "
+        "the bundle, and no two names may differ only by case: on a case-insensitive volume "
+        "they would share one bookmark file."
+    )
     transport: Transport = Field(
         default=Transport.native,
-        description="How records are fetched; orthogonal to normalization. A `trigger: push` "
-        "adapter fetches nothing (an app hands it records), so it declares none: leave this out.",
+        description="How records are fetched; orthogonal to normalization. 'native' is the "
+        "built-in directory poller (needs options.path); 'singer' runs a Singer tap as a "
+        "subprocess (needs options.command); 'host' is an adapter the embedding host supplies, "
+        "which the command-line entry points refuse (they have no host to supply it); 'mcp' is "
+        "refused at load. A `trigger: push` adapter fetches nothing (an app hands it records), "
+        "so it declares none: leave this out.",
     )
     ingest: IngestSpec | None = Field(
         default=None,
@@ -490,8 +774,16 @@ class AdapterConfig(BaseModel):
         "today's defaults); refused alongside a non-empty `streams`, which carries its own "
         "ingest per stream instead.",
     )
-    auth: AuthSpec = Field(default_factory=AuthSpec)
-    trigger: TriggerSpec
+    auth: AuthSpec = Field(
+        default_factory=AuthSpec,
+        description="The credential handed to the adapter's tap (see AuthSpec). Only a "
+        "'singer' adapter reads one: 'native', 'host' and push adapters refuse any auth type "
+        "but 'none'.",
+    )
+    trigger: TriggerSpec = Field(
+        description="When the adapter runs: fetched every cycle ('poll'), or handed records by "
+        "an app ('push'). See TriggerSpec."
+    )
     normalize: NormalizeSpec | None = Field(
         default=None,
         description="Today's single-recipe path; set this or `streams` (never neither, never "
@@ -513,19 +805,26 @@ class AdapterConfig(BaseModel):
     )
     catalog: dict[str, dict[str, Any]] = Field(
         default_factory=dict,
-        description="Declared field schema per type: each value is a field map ({field "
-        "name: type}). The keys are the type vocabulary the gate enforces, so a literal "
-        "`normalize.type` must be one of them. The top-level field names across every "
-        "adapter's entries are the field vocabulary a measure's `field`/`group_by` "
-        "`fields.<name>` must name, refused at load otherwise (checked when every "
-        "adapter declares one).",
+        description="Declared field schema per observation type: each value is a field map "
+        "({field name: type}), the type one of 'string', 'number', 'integer', 'boolean' or "
+        "'array' (any other spelling, 'float' or 'int' included, is refused at load). The "
+        "keys are the type vocabulary the gate enforces on every record, so a literal "
+        "`normalize.type` must be one of them, and envelope mode needs a non-empty catalog. The "
+        "top-level field names across every adapter's entries are the field vocabulary a "
+        "measure's `field`/`group_by` `fields.<name>` must name, refused at load otherwise "
+        "(checked when every adapter declares one). A field's type is read only by extraction, "
+        "which needs 'string' or 'number' for an `extract` field.",
     )
     options: dict = Field(
         default_factory=dict,
-        description="Adapter-specific settings; keys the transport's adapter does not "
-        "read are refused at load (`HONORED_OPTIONS`), and so is a missing required one: "
-        "'native' needs `path`, 'singer' a non-empty `command` argv list. A native "
-        "`format` must be one it reads (`NATIVE_FORMATS`). A `trigger: push` adapter takes none.",
+        description="Per-transport settings, each typed and checked at load; a key the "
+        "transport's adapter does not read is refused (`HONORED_OPTIONS`). native: `path` "
+        "(required, a directory), `pattern` (a relative glob, default '*.md'), `recursive` "
+        "(a real boolean, default false: a quoted \"no\" is refused, never read as true), "
+        "`format` ('text' or 'json', default 'text'), `stream_from` (a JSONPath, set exactly "
+        "when `streams` is). singer: `command` (required, a non-empty argv list of strings), "
+        "`stream` (one Singer stream to keep; refused beside `streams`), `state_path` (the "
+        "tap's bookmark file). 'host' and push adapters take none.",
     )
 
     @model_serializer(mode="wrap")
@@ -548,6 +847,20 @@ class AdapterConfig(BaseModel):
             return [(name, s.normalize, s.ingest) for name, s in self.streams.items()]
         assert self.normalize is not None  # `_streams_exclusive` refuses the alternative
         return [("", self.normalize, self.ingest if self.ingest is not None else IngestSpec())]
+
+    @model_validator(mode="after")
+    def _name_is_a_plain_name(self) -> AdapterConfig:
+        # The name is stamped on every stored record and is a file name too (a Singer tap's
+        # bookmark, `<state folder>/<name>.json`): a path like `/tmp/evil` or `../x` would
+        # point Loom at files it never created, so it is refused as a bundle's own name is
+        # (`Bundle._name_is_a_plain_path_segment`).
+        if not _PATH_SEGMENT_RE.fullmatch(self.name):
+            raise ValueError(
+                f"adapter name {self.name!r} must be a plain name (letters, digits, '_' and '-', "
+                "starting with a letter, digit or '_'), never a path: it is the source stamped "
+                "on every record and names a Singer tap's bookmark file"
+            )
+        return self
 
     @model_validator(mode="after")
     def _streams_exclusive(self) -> AdapterConfig:
@@ -749,6 +1062,21 @@ class AdapterConfig(BaseModel):
                 )
         return self
 
+    def _refuse_mistyped_options(self, model: type[BaseModel]) -> None:
+        # What a constructor would choke on or misread -- a number for a path, the string "no"
+        # for a flag, a JSONPath that does not parse -- is refused here, naming each key.
+        try:
+            model.model_validate(self.options)
+        except ValidationError as exc:
+            problems = "; ".join(
+                f"options.{'.'.join(map(str, e['loc']))} {e['msg']} (got {e['input']!r})"
+                for e in exc.errors()
+            )
+            raise ValueError(
+                f"adapter '{self.name}': transport '{self.transport.value}' cannot honor "
+                f"its options: {problems}: fix the value"
+            ) from None
+
     @model_validator(mode="after")
     def _constructor_parity(self) -> AdapterConfig:
         # What each adapter constructor refuses (`FilesystemPollAdapter`,
@@ -810,6 +1138,7 @@ class AdapterConfig(BaseModel):
                     f"adapter '{self.name}': options.stream_from only applies when the "
                     "adapter declares streams: declare streams, or remove stream_from"
                 )
+            self._refuse_mistyped_options(NativeOptions)
         if self.transport is Transport.singer:
             command = self.options.get("command")
             if not (
@@ -819,6 +1148,7 @@ class AdapterConfig(BaseModel):
                     f"adapter '{self.name}': transport 'singer' requires options.command, a "
                     "non-empty list of argv strings launching the tap: set it"
                 )
+            self._refuse_mistyped_options(SingerOptions)
             # Validates and then crashes on this Python's first real `fetch()`
             # (iOS, PEP 730) unless refused here instead (process_probe.py
             # explains the probe).
@@ -865,6 +1195,25 @@ class AdapterConfig(BaseModel):
                     f"catalog declares {sorted(self.catalog)}, so the gate rejects every "
                     "record: add it to catalog, or set type to one catalog declares"
                 )
+        return self
+
+    @model_validator(mode="after")
+    def _catalog_types_are_closed(self) -> AdapterConfig:
+        # A field type outside `CATALOG_TYPES` names nothing any reader knows: loaded and
+        # ignored. Defined after the extraction check, which keeps its own, more specific
+        # reason for an `extract` field whose type the check cannot apply to.
+        unknown = [
+            f"{type_}.{name}: {kind!r}"
+            for type_, field_map in self.catalog.items()
+            for name, kind in field_map.items()
+            if not (isinstance(kind, str) and kind in CATALOG_TYPES)
+        ]
+        if unknown:
+            raise ValueError(
+                f"adapter '{self.name}': catalog field types must be one of "
+                f"{list(CATALOG_TYPES)}, but {unknown} are not: spell a decimal as 'number' "
+                "and a whole number as 'integer'"
+            )
         return self
 
 

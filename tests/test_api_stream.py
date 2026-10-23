@@ -669,7 +669,7 @@ class _OneShotAdapter:
         self._sent = False
         self.config = AdapterConfig(
             name="fixture",
-            trigger=TriggerSpec(mode=TriggerMode.poll, interval="5m"),
+            trigger=TriggerSpec(mode=TriggerMode.poll),
             normalize=NormalizeSpec(mode=NormalizeMode.passthrough, type="note"),
             options={"path": "unused"},  # native's required option; never polled
         )
