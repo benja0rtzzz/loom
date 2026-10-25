@@ -20,7 +20,8 @@ from pathlib import Path
 import pytest
 
 from . import budget
-from .test_citation_check import check, with_goals  # `.githooks/check-citations`, which holds the one definition of an index line
+from .test_citation_check import check  # `.githooks/check-citations`, which holds the one definition of an index line
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT / "scripts"))
@@ -265,7 +266,7 @@ def test_the_index_form_is_the_hooks():
     README, with goals listed on its index lines, passes both, and the form this file matches is the hook's own object
     (`re` shares an equal pattern, so a copy that differs by a character is a different object: the two forms disagreed
     once, and the hook refused the `#N (open)` the index must hold)."""
-    readme = with_goals(_README.read_text(encoding="utf-8"))
+    readme = _README.read_text(encoding="utf-8")
     assert _ROOT / check.INDEX_FILE == _README
     assert _INDEX_LINE is check.INDEX_LINE
     assert _milestones(readme)[1] and check.scan(check.INDEX_FILE, readme) == []
@@ -384,6 +385,16 @@ def test_the_loop_text_has_the_numbers():
         assert needle in text, f"goal-loop.md no longer says '{needle}'"
     assert "module-routine.md" in text and "goal-loop.md" in " ".join(_ROUTINE.read_text(encoding="utf-8").split())
     assert not hasattr(govloop, "AUTO_RESUMES"), "a run resumes until its goal is ready to demo: no cap on resumes"
+
+
+def test_the_loop_text_keeps_no_pace_cap():
+    """A run spends the plan to its hard limit (the maintainer): goal-loop.md names no pause below a plan window's
+    100%, and no cap on workers for being ahead of the weekly pace."""
+    text = " ".join(_LOOP.read_text(encoding="utf-8").split())
+    assert "spends the plan to its hard limit" in text
+    assert [govloop.LIMITS[window] for window in ("five-hour", "weekly")] == [100, 100]
+    for old in ("85%", "90%", "pace", "one worker", "one running worker"):
+        assert old not in text, f"goal-loop.md still says '{old}'"
 
 
 def test_the_judge_unit_command_runs(tmp_path, monkeypatch, capsys):
@@ -527,9 +538,10 @@ def test_routine_names_the_read_paths():
 
 def test_one_pr_per_goal_squash_merged():
     """ADR 0015 rule 1: a goal has one branch and one PR; each unit is one commit on the branch, its lines ticked as it
-    lands there; the PR opens when every line is ticked and is squash-merged at demo acceptance into one commit whose message is
-    its description (the PR body as the landing leaves it), pinned to its head, the goal's branch kept. A hold merges nothing: the
-    maintainer runs the ready command. The routine, the worker's file, CLAUDE.md and the ADR say it."""
+    lands there; the PR opens when every line is ticked, folding the branch into one commit with the goal's description, which a
+    fix amends with lease (a second commit or a lost lease is refused), and is squash-merged at demo acceptance into one commit whose
+    message is its description (the PR body as the landing leaves it), pinned to its head, the goal's branch kept. A hold merges nothing:
+    the maintainer runs the ready command. The routine, the worker's file, CLAUDE.md and the ADR say it."""
     routine = " ".join(_ROUTINE.read_text(encoding="utf-8").split())
     flow = _section(_ROUTINE.read_text(encoding="utf-8"), "The unit flow")
     for needle in ("A goal has one branch and one PR: each unit is **one commit** on it",
@@ -538,8 +550,10 @@ def test_one_pr_per_goal_squash_merged():
     for needle in ("branched from the goal branch's tip", "(`goal/<N>-<slug>`, the title in kebab case, made from main by the goal's "
                    "first publish; a conflict refuses and the unit bounces)", "ticks the covered lines (a box-only edit, exempt from the edit cap)",
                    "prints the unit's verdict, `review: none` or `review: needed — <reasons>`",
-                   "`pr-open.sh <N> --amend` (the unit's commit is replaced, the later ones stay)",
-                   "`scripts/pr-open.sh <N> --open` opens the goal PR (refused while a line is unticked); it always says `Refs #N`",
+                   "`pr-open.sh <N> --amend` (the unit's commit is replaced, the later ones stay; after the PR opens, its one commit takes the fix)",
+                   "`scripts/pr-open.sh <N> --open` opens the goal PR (refused while a line is unticked); it always says `Refs #N`, "
+                   "folds the branch into one commit with the goal's description",
+                   "After that a fix is amended into it, with lease; a second commit or a lost lease is refused",
                    "squash-merges the body under the PR's title, pinned to the head SHA; the goal's branch stays",
                    "A hold merges nothing: its description goes to a file beside the governor log, with the maintainer's ready `gh pr merge` printed"):
         assert needle in flow, f"the unit flow no longer says '{needle}'"
@@ -555,10 +569,17 @@ def test_one_pr_per_goal_squash_merged():
     claude = " ".join((_ROOT / "CLAUDE.md").read_text(encoding="utf-8").split())
     assert "one commit per unit on a goal branch, one PR per goal, squash-merged at demo acceptance" in claude
     adr = " ".join(_ADR.read_text(encoding="utf-8").split())
-    assert ("1. **One PR per goal, squash-merged.** It opens when every line is ticked, and lands as one commit carrying its "
-            "description (`docs/protocols/module-routine.md`).") in adr
-    assert "A goal lands as one squash-merged PR of single-commit units" in adr and "rebase" not in adr.lower()
+    assert ("1. **One PR per goal, one commit.** Opening folds units into one commit carrying the goal's description; a fix amends it "
+            "with lease; a second commit or a lost lease is refused (`docs/protocols/module-routine.md`).") in adr
+    assert "A goal lands as one squash-merged PR showing one commit" in adr and "rebase" not in adr.lower()
     assert "rebase" not in claude.lower() and "rebase" not in routine.lower(), "no text keeps the rebase merge"
+
+
+def test_findings_are_checklist_lines():
+    """A finding or follow-up is a checklist line on the goal issue, never an issue; the governor amends a small fix itself."""
+    routine = " ".join(_ROUTINE.read_text(encoding="utf-8").split())
+    assert "- **Findings and follow-ups are checklist lines on the goal issue**, never issues." in routine
+    assert "and `unit close` ends it. The governor amends itself, from the unit's worktree, only when the fix is about 15 lines" in routine
 
 
 def test_review_runs_on_a_trigger_once():
@@ -808,7 +829,7 @@ def test_claude_md_points_at_the_flow():
 _RETIRED_FLOW = re.compile(r"(?i)review-later|governor-decided|--resolve|\blands? flagged\b|flagged for review|"
                            r"\bLand and flag\b|one commit per PR|every PR it publishes|a PR covers|\bPR per unit\b|"
                            r"runs blind on every|for \*\*every\*\* unit it reviews|pr-open\.sh <\w+>\s+--refs|--closes\b|"
-                           r"\bunit review\b|rebase-merged|--rebase\b|--ruling\b")
+                           r"\bunit review\b|rebase-merged|--rebase\b|--ruling\b|unit commits stay\b")
 _FLOW_FILES = ("CLAUDE.md", "docs/protocols/module-routine.md", "docs/protocols/judge-protocol.md",
                "docs/protocols/goal-loop.md", "docs/modules/README.md", "docs/modules/schema.md", "docs/modules/safety.md",
                "docs/modules/persistence.md", "docs/modules/connectors.md", ".claude/agents/loom-judge.md",
@@ -820,7 +841,7 @@ _FLOW_FILES = ("CLAUDE.md", "docs/protocols/module-routine.md", "docs/protocols/
                                   "pr-open.sh 7 --closes", "`loom-judge` runs blind on every unit",
                                   "The governor spawns the judge for **every** unit it reviews", "`govlog.py unit review <unit> --outcome clean`",
                                   "one PR per goal, rebase-merged at demo acceptance", "merges with `--rebase`, so every unit commit stays",
-                                  "plus `--ruling \"<line>\"` for each ruling"])
+                                  "plus `--ruling \"<line>\"` for each ruling", "a goal is one PR whose unit commits stay on its branch"])
 def test_the_retired_flow_pin_bites(text):
     assert _RETIRED_FLOW.search(text), text
 
@@ -919,7 +940,7 @@ def _lane(text: str) -> tuple[list[str], list[str]]:
     restriction = re.search(r"\*\*Restriction:\*\*(.*?)(?=\n\*\*|\Z)", text, re.DOTALL).group(1)
     scopes, parent = [], ""
     for token in re.findall(r"`([^`]+)`", scope):
-        if token.startswith(("src/", "connectors/")):
+        if token.startswith(("src/", "connectors/")) or token in danger.CLASSES["how we work"]:
             scopes.append(token)
             parent = token.rsplit("/", 2)[0] + "/"
         elif token.endswith("/") and token.count("/") == 1 and "." not in token and parent:
@@ -941,7 +962,7 @@ def _lane_problems(text: str) -> list[str]:
     """What a lane file gets wrong about its paths: each path of its Scope and each path the class table names inside it
     is reviewed, asks the maintainer or is open as `danger.touches` classes it, and its Restriction says so clause by clause."""
     scopes, clauses = _lane(text)
-    expected = {s: _verb(s) for s in scopes if s.startswith("src/loom/")}
+    expected = {s: _verb(s) for s in scopes if s.startswith("src/loom/") or s in danger.CLASSES["how we work"]}
     for patterns in danger.CLASSES.values():
         for pattern in patterns:
             if "*" not in pattern and any(pattern.startswith(s) and pattern != s for s in scopes):
@@ -978,6 +999,40 @@ def test_the_lane_check_bites(lane, old, new):
     text = (_ROOT / "docs" / "modules" / f"{lane}.md").read_text(encoding="utf-8")
     assert _lane_problems(text) == [] and old in text
     assert _lane_problems(text.replace(old, new)), f"{lane}: '{old}' -> '{new}' passes"
+
+
+_GATES = _ROOT / "docs" / "modules" / "gates.md"
+
+
+@pytest.mark.parametrize("old, new", [
+    ("`.gitattributes` are reviewed", "`.gitattributes` are open"), ("`setup.cfg` and `.gitattributes` are reviewed", "`setup.cfg` are reviewed"),
+    ("`CLAUDE.md` ask the maintainer", "`CLAUDE.md` are reviewed"), ("; `docs/protocols/` and `CLAUDE.md` ask the maintainer", ""),
+])
+def test_the_gates_lane_check_bites(old, new):
+    """The gates lane names the how-we-work paths, which the lane check reads as it reads a lane of `src/`."""
+    text = _GATES.read_text(encoding="utf-8")
+    assert _lane_problems(text) == [] and old in text
+    assert _lane_problems(text.replace(old, new)), f"gates: '{old}' -> '{new}' passes"
+
+
+_NAMED = sorted({p.removeprefix("*/") for p in danger.CLASSES["how we work"] if not p.startswith("tests/test_")})  # `*/name` is `name` anywhere
+
+
+def _gaps(text: str) -> list[str]:
+    """What the gates lane's Scope leaves out of the how-we-work class: a path of the table, or the gate tests (the files `GATE_TESTS` lists)."""
+    named = set(_lane(text)[0])
+    return [p for p in _NAMED if p not in named] + ([] if "gate tests" in text.split("**Scope:**")[1].split("**Restriction:**")[0] else ["gate tests"])
+
+
+def test_the_gates_scope_is_the_class():
+    """The lane names every path of the table, so a path added to the class fails here until the lane says it."""
+    assert _gaps(_GATES.read_text(encoding="utf-8")) == [] and {".mcp.json", ".github/", "conftest.py", "tests/doors.py"} <= set(_NAMED)
+
+
+@pytest.mark.parametrize("left_out", [*_NAMED, "gate tests"])
+def test_the_gates_scope_check_bites(left_out):
+    text = _GATES.read_text(encoding="utf-8")
+    assert _gaps(text.replace(f"`{left_out}`, " if left_out != "gate tests" else ", gate tests", "", 1)) == [left_out]
 
 
 def test_the_readme_restates_no_restriction():

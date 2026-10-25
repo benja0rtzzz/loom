@@ -8,10 +8,6 @@ a brief, a journal, a session — disposed by design, a reference becomes a
 dangling pointer). `Watch:`/`Tests:` lines warn, not block. A commit that
 stages docs/decisions/ states its reason in an `ADR:` line (grammar below).
 
-Composes with, does not replace, the Claude-level guard in
-.claude/settings.json that denies the `git commit` Bash invocation for
-agents outright — this hook enforces message shape at the git layer.
-
 Python, not bash: runs under the system `python3` on PATH (a git hook fires
 outside any `uv run` virtualenv), so it is deliberately stdlib-only,
 Python 3.9+. Merge commits are exempt.

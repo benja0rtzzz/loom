@@ -88,6 +88,9 @@ from loom.storage import LimitsCap, ObjectiveStatus, SkipRecord, SqliteStorageBa
 from loom.storage.records import MeasureSample, ObjectiveOutcome
 
 from .support import make_bundle, mlx_lm_importable, wire
+from .parse_cache import parsed_once  # noqa: F401  (a fixture)
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
+from .one_certificate import one_certificate  # noqa: F401  (a fixture)
 
 _NOW = datetime(2026, 7, 26, 12, 0, 0, tzinfo=timezone.utc)
 

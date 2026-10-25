@@ -27,6 +27,7 @@ import pytest
 from . import budget, support
 from .support import GIT_REPO_VARS, copy_tree, suite_git_config
 from .tooling import tooling_triggers
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT / "scripts"))
@@ -229,12 +230,16 @@ def test_a_partial_run_is_reported_if_asked(monkeypatch, capsys, report, spent, 
     assert all(part in err for part in named) and ("suite:" in err) is bool(named), err
 
 
-# Two small suites under this suite's own budget hooks, with half-second budgets.
-_INNER_CONFTEST = """\
+# The small suites below are run as processes with the plugins of the environment (hypothesis, anyio and the like) left unloaded: a
+# plugin's import is most of what starting pytest costs, and the hooks under test are this repository's own, loaded by the inner conftest.
+_NO_PLUGINS = "PYTEST_DISABLE_PLUGIN_AUTOLOAD"
+# Two small suites under this suite's own budget hooks, with budgets of a fifth of a second.
+_BUDGET = 0.2
+_INNER_CONFTEST = f"""\
 from tests import budget
 from tests.budget import pytest_runtest_protocol, pytest_sessionfinish, pytest_sessionstart
 
-budget.CPU_SECONDS = dict.fromkeys(budget.GROUPS, 0.5)
+budget.CPU_SECONDS = dict.fromkeys(budget.GROUPS, {_BUDGET})
 budget.MIN_ITEMS = 1
 
 
@@ -250,6 +255,7 @@ def _inner_suite(
     (tmp_path / "test_inner.py").write_text("import time\n\n\n" + test)
     env = {k: v for k, v in os.environ.items() if k != "COVERAGE_RUN"}
     env["PYTHONPATH"] = str(_ROOT)
+    env[_NO_PLUGINS] = "1"
     return subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(tmp_path)],
         cwd=tmp_path, capture_output=True, text=True, env=env, timeout=120,
@@ -277,56 +283,58 @@ def test_budget_ignores_a_busy_machine(tmp_path):
 
     assert result.returncode == 0, result.stdout + result.stderr
     wall = float(re.search(r"([\d.]+)s wall", result.stderr).group(1))
-    assert wall > 0.5  # a wall-clock budget would have failed this run
+    assert wall > _BUDGET  # a wall-clock budget would have failed this run
 
 
-# A second's CPU over a half-second budget, spent by the test itself or by a
-# child it waits for (most of the suite's CPU is git, bash and servers).
-_IN_PROCESS = """\
-def test_spins():
-    end = time.process_time() + 1.0
-    while time.process_time() < end:
-        pass
-"""
-_IN_A_CHILD = """\
+# Twice the budget in CPU, spent by the test itself or by a child it waits for (most of the suite's CPU is git, bash and servers).
+_SPIN = 2 * _BUDGET
+# A test that spins in its own process and a test that waits for a child that spins, each for under the budget and both for over it: the run
+# trips only if the CPU of the test itself and the CPU of the child it reaped are both counted, so one run proves both.
+_HALF = 0.65 * _BUDGET
+_HOGS = f"""\
 import subprocess, sys
 
-SPIN = "import time\\nend = time.process_time() + 1.0\\nwhile time.process_time() < end: pass"
+SPIN = "import time\\nend = time.process_time() + {_HALF}\\nwhile time.process_time() < end: pass"
 
 
-def test_spins():
+def test_spins_in_process():
+    end = time.process_time() + {_HALF}
+    while time.process_time() < end:
+        pass
+
+
+def test_spins_in_a_child():
     subprocess.run([sys.executable, "-c", SPIN], check=True)
 """
 
 
-@pytest.mark.parametrize("hog", [_IN_PROCESS, _IN_A_CHILD], ids=["in_process", "in_a_child"])
-def test_budget_trips_on_a_cpu_hog(tmp_path, hog):
-    result = _inner_suite(tmp_path, hog)
+def test_budget_trips_on_a_cpu_hog(tmp_path):
+    result = _inner_suite(tmp_path, _HOGS)
 
     assert result.returncode == 1, result.stdout + result.stderr
-    assert "1 passed" in result.stdout  # the budget failed the run, not the test
+    assert "2 passed" in result.stdout  # the budget failed the run, not a test
     assert "CPU BUDGET EXCEEDED" in result.stderr
 
 
-# One test per group, the second spinning a second over the half-second budgets: only
+# One test per group, the second spinning twice the budgets: only
 # the group whose test spent the CPU trips, whichever way the marker falls.
-_ONE_PER_GROUP = """\
+_ONE_PER_GROUP = f"""\
 import pytest
 
 
 def spin():
-    end = time.process_time() + 1.0
+    end = time.process_time() + {_SPIN}
     while time.process_time() < end:
         pass
 
 
 @pytest.mark.tooling
 def test_tooling_side():
-    {tooling}
+    {{tooling}}
 
 
 def test_product_side():
-    {product}
+    {{product}}
 """
 
 
@@ -437,7 +445,7 @@ def test_the_marks_split_the_suite(tmp_path, name, expected):
     listed = subprocess.run(
         [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", "-m", spelled,
          str(tmp_path)],
-        cwd=tmp_path, capture_output=True, text=True, timeout=120,
+        cwd=tmp_path, capture_output=True, text=True, timeout=120, env={**os.environ, _NO_PLUGINS: "1"},
     ).stdout
     assert [ln.split("::")[1] for ln in listed.splitlines() if "::" in ln] == [expected]
 
@@ -460,7 +468,8 @@ budget.CPU_SECONDS = dict.fromkeys(budget.GROUPS, 600.0)
 
 def _lock_env(lock: Path, held: bool = False) -> dict:
     env = {k: v for k, v in os.environ.items() if k not in ("COVERAGE_RUN", budget.HELD_ENV)}
-    return {**env, "PYTHONPATH": str(_ROOT), budget.LOCK_ENV: str(lock), **({budget.HELD_ENV: str(os.getpid())} if held else {})}
+    return {**env, "PYTHONPATH": str(_ROOT), budget.LOCK_ENV: str(lock), _NO_PLUGINS: "1",
+            **({budget.HELD_ENV: str(os.getpid())} if held else {})}
 
 
 def _lock_suite(tmp_path: Path, lock: Path, min_items: int = 1, held: bool = False, out=None, wait: bool = True,

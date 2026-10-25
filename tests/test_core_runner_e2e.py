@@ -36,6 +36,8 @@ from loom.storage import ChildExit, SqliteStorageBackend, workspace_dir
 
 from .children_support import CRASH, REPORT, child_bundle, model_app, parent_bundle, serving, write_json, until
 from .test_core_loop import _ScriptedTransport
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
+from .one_certificate import one_certificate  # noqa: F401  (a fixture)
 
 ACTOR = Principal(id="test", kind=PrincipalKind.service)
 T0 = datetime(2026, 3, 1, 9, 0, tzinfo=timezone.utc)

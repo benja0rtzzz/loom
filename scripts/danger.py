@@ -62,7 +62,7 @@ CLASSES = {
         "docs/protocols/", ".githooks/", ".claude/", ".mcp.json", ".github/", "scripts/", "CLAUDE.md", "kinds.toml", "tests/budget.py",
         "tests/doors.py", "tests/tooling.py", "conftest.py", "*/conftest.py", "pytest.ini", "*/pytest.ini", "tox.ini", "*/tox.ini", "setup.cfg",
         "*/setup.cfg", ".gitattributes", "*/.gitattributes", "tests/test_agent_hooks.py", "tests/test_citation_check.py", "tests/test_danger.py",
-        "tests/test_danger_calibrate.py", "tests/test_deploy_doc.py", "tests/test_gh_shim.py", "tests/test_goal_docs.py", "tests/test_goal_stop.py",
+        "tests/test_danger_calibrate.py", "tests/test_deploy_doc.py", "tests/test_devloop_handlers.py", "tests/test_gh_shim.py", "tests/test_goal_docs.py", "tests/test_goal_stop.py",
         "tests/test_govlog.py", "tests/test_govlog_record.py", "tests/test_govloop.py", "tests/test_hooks.py", "tests/test_kinds.py",
         "tests/test_path_guard.py", "tests/test_pr_doors.py", "tests/test_pr_land.py", "tests/test_pr_land_suite.py",
         "tests/test_pr_open.py", "tests/test_schema_doc.py", "tests/test_setup_hooks.py", "tests/test_suite_gates.py", "tests/test_test_names.py",

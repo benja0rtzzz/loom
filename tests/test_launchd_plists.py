@@ -25,6 +25,8 @@ from pathlib import Path
 
 import pytest
 
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
+
 _LAUNCHD_DIR = Path(__file__).resolve().parent.parent / "deploy" / "launchd"
 _README = _LAUNCHD_DIR / "README.md"
 _SAMPLES = sorted(_LAUNCHD_DIR.glob("*.plist"))

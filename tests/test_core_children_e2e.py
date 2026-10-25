@@ -34,6 +34,9 @@ from .children_support import (
     QUIET, REPORT, Host, child_bundle, children_settled, eventually, free_port, model_app, parent_bundle, serving, write_json,  # noqa: F401  (a fixture)
 )
 from .test_core_loop import _ScriptedTransport
+from .parse_cache import parsed_once  # noqa: F401  (a fixture)
+from .one_certificate import one_certificate  # noqa: F401  (a fixture)
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 pytestmark = pytest.mark.usefixtures("children_settled")  # every child these tests start is gone, with its work, when each ends
 ACTOR = Principal(id="test", kind=PrincipalKind.service)

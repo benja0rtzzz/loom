@@ -27,6 +27,7 @@ from loom.contracts import (
 )
 
 from .support import make_bundle
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 
 def _bundle(**overrides) -> Bundle:

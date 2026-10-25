@@ -523,6 +523,23 @@ def test_gitignore_is_the_allowlist():
     assert sorted(line for line in lines if line and not line.startswith("#")) == sorted(_REAL.allow)
 
 
+@pytest.mark.parametrize(("held", "clean"), [
+    (".claude/scheduled_tasks.lock", True), (".claude/other.lock", False), (".claude/scheduled_tasks.json", False),
+    (".claude/scheduled_tasks.lock.bak", False), (".claude/sub/scheduled_tasks.lock", False), ("docs/scheduled_tasks.lock", False),
+], ids=["the lock", "a stray", "a sibling", "a backup", "a subfolder", "another folder"])
+def test_the_scheduler_lock_is_clean(repo, held, clean):
+    """Claude Code's session scheduler holds `.claude/scheduled_tasks.lock` while a session's task is pending: a checkout
+    holding only that is clean under the real allowlist, and no other file is, not even a sibling of the same stem, the same
+    name in another folder or a backup of it."""
+    (repo / ".gitignore").write_text((_ROOT / ".gitignore").read_text())
+    git(repo, "add", ".gitignore")
+    git(repo, "commit", "-q", "-m", "ignore")
+    (repo / held).parent.mkdir(parents=True)
+    (repo / held).write_text("x\n")
+    result = run(repo, "untracked", str(repo))
+    assert (result.returncode, result.stdout) == ((0, "") if clean else (1, held + "\n"))
+
+
 @pytest.mark.parametrize("held", [None, "log"], ids=["empty", "with a file"])
 def test_the_sandbox_directory_is_clean(repo, held):
     """Claude Code's OS sandbox creates `.claude/.cc-writes/` in a checkout (empty, write-protected): a checkout

@@ -8,9 +8,10 @@ in the worktree and two folders made for the run. Loom copies what pytest wrote 
 (`RESULTS`), where they cannot write. A run passes only when pytest exited 0, its file is whole, nothing failed and at least one test
 passed. The publish door is then run from the worktree, and its answer is recorded as a `verdict` record, tied to the unit's commit,
 found by its `Unit:` trailer in the git tap's `commits` stream. A door that exits non-zero is never clean: `refused`, `pushed` only if
-it had pushed (it fails after, when it cannot tick the boxes), so the retry amends. A unit whose tests or door refuse goes back to its
-worker through `bounce`. A unit already reviewed whose amended publish is still `review: needed` is `fixed`: one review per unit
-(ADR 0015 rule 2).
+it had pushed (it fails after, when it cannot tick the boxes), so the retry amends. Once the goal's PR is open (the log's pull request
+observations say so) every unit is published with `--amend`, the only way the door takes one then (ADR 0015 rule 1). A unit whose tests or
+door refuse goes back to its worker through `bounce`. A unit already reviewed whose amended publish is still `review: needed` is `fixed`:
+one review per unit (ADR 0015 rule 2).
 """
 
 from __future__ import annotations
@@ -153,13 +154,20 @@ class Ran(NamedTuple):
     skipped: int
 
 
-async def run_suites(root: Path, worktree: Path, name: str, runs: list[Suite], scratch: Path) -> Ran:
-    """Run each suite confined and copy what pytest wrote to `RESULTS` (stale files of this unit gone first, so an earlier result is
-    never read as this run's)."""
-    results = root / RESULTS
-    results.mkdir(parents=True, exist_ok=True)
-    for stale in (*results.glob(f"{name}.xml"), *results.glob(f"{name}--*.xml")):
-        stale.unlink()
+async def run_suites(
+    root: Path | None, worktree: Path, name: str, runs: list[Suite], scratch: Path, *, timeout: float | None = None, sealed: bool = False,
+) -> Ran:
+    """Run each suite confined and copy what pytest wrote to `RESULTS` of the checkout `root` (stale files of this unit gone first,
+    so an earlier result is never read as this run's). A `root` of None copies nothing: a check no one publishes from (a native
+    worker's own, `loom_devloop.native`) must not write where the suite-results tap reads. `timeout` bounds each suite, `TESTS_TIMEOUT`
+    by default. `sealed` is for tests a model wrote itself: an environment of what a test run needs (`proc.sealed_env`), the worktree's
+    git read-only, Loom's secret store and the user's login files unreadable (`sandbox.credential_places`) and no other process
+    inspectable (its environment would hold Loom's keys)."""
+    results = root / RESULTS if root is not None else None
+    if results is not None:
+        results.mkdir(parents=True, exist_ok=True)
+        for stale in (*results.glob(f"{name}.xml"), *results.glob(f"{name}--*.xml")):
+            stale.unlink()
     tmp, junit = scratch / "tmp", scratch / "junit"
     tmp.mkdir()
     junit.mkdir()
@@ -170,9 +178,12 @@ async def run_suites(root: Path, worktree: Path, name: str, runs: list[Suite], s
         xml = junit / run.file
         pytest = ["pytest", "-q", "-p", "no:cacheprovider", *run.files, f"--junitxml={xml}"]
         argv = ["uv", "run", "--offline", *(["--package", run.package] if run.package else []), *pytest]
-        ran = await proc.run(await sandbox.confine(argv, writable=writable), cwd=worktree, env=proc.tests_env(tmp), timeout=TESTS_TIMEOUT)
+        bound = {"read_only": [worktree / ".git"], "unreadable": sandbox.credential_places(), "private_processes": True} if sealed else {}
+        confined = await sandbox.confine(argv, writable=writable, **bound)
+        env = proc.sealed_env(tmp) if sealed else proc.tests_env(tmp)
+        ran = await proc.run(confined, cwd=worktree, env=env, timeout=timeout or TESTS_TIMEOUT)
         counts = read_suite(xml)
-        if counts is not None:
+        if counts is not None and results is not None:
             shutil.copyfile(xml, results / run.file)  # Loom's copy lands where the tests cannot write
         if not passed(counts, ran.code):
             what = f"member suite {run.package}" if run.package else "covering tests"
@@ -193,7 +204,7 @@ async def publish(goal: int) -> dict[str, Any]:
     if not worktree.is_dir():
         raise DevloopError(f"the worktree of {unit} is gone ({worktree})")
     history = await log.history(own, unit)
-    amend = any(r["kind"] == records.VERDICT and r.get("pushed") for r in history)
+    amend = any(r["kind"] == records.VERDICT and r.get("pushed") for r in history) or await log.pr_open(own, goal)
     reviewed = any(r["kind"] == records.REVIEW and r["state"] in (records.REVIEWED_CLEAN, records.REVIEWED_FINDINGS) for r in history)
 
     runs = suites(worktree, name, report["paths"])

@@ -1,9 +1,9 @@
 """The dev loop's reads and writes of the parent's log, through the parent's Agent API (DESIGN.md §12), never its store.
 
-A handler reaches Loom's data only as ADR 0008 §1 says; this is the loop's own client for the two things it needs: the
-newest lifecycle record of each unit (`records`), and a record added to the parent's push adapter. A child reaches its parent
-as the `Parent` the engine passes it (`loom.tools.children`); the parent's own handlers reach the Loom they run in by
-`LOOM_URL` (the same variable the plugin reads), which the command that starts it names (`own`).
+A handler reaches Loom's data only as ADR 0008 §1 says; this is the loop's own client for the three things it needs: the
+newest lifecycle record of each unit (`records`), whether the GitHub tap shows a goal's PR open, and a record added to the
+parent's push adapter. A child reaches its parent as the `Parent` the engine passes it (`loom.tools.children`); the parent's own
+handlers reach the Loom they run in by `LOOM_URL` (the same variable the plugin reads), which the command that starts it names (`own`).
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from loom.tools.children import Parent
 from . import records
 from .proc import DevloopError
 
-__all__ = ["history", "newest", "own", "post", "states"]
+__all__ = ["history", "newest", "own", "post", "pr_open", "states"]
 
 _PAGE = 1000
 
@@ -35,7 +35,17 @@ async def history(parent: Parent, unit: str | None = None) -> list[dict[str, Any
     """The lifecycle records of `unit` (of every unit when none is named), newest first: each is its fields."""
     if unit is not None:
         records.parse_unit(unit)  # it goes into the filter below
-    where = f"type in {list(records.LIFECYCLE)}" + (f" && fields.unit == '{unit}'" if unit is not None else "")
+    return await _read(parent, f"type in {list(records.LIFECYCLE)}" + (f" && fields.unit == '{unit}'" if unit is not None else ""))
+
+
+async def pr_open(parent: Parent, goal: int) -> bool:
+    """Whether the GitHub tap's last read shows a PR of goal N's branch open: the head ref `held_prs` of the bundle reads, `goal/<N>-`. As old
+    as the tap's poll, so the door still decides; what the log cannot say is an error, never `not open`."""
+    return bool(await _read(parent, f"type == 'pull_request' && fields.state == 'open' && fields.head_ref.startsWith('goal/{goal}-')"))
+
+
+async def _read(parent: Parent, where: str) -> list[dict[str, Any]]:
+    """The `fields` of every observation `where` selects, newest first."""
     found: list[dict[str, Any]] = []
     cursor = None
     async with parent.open() as client:
@@ -47,9 +57,12 @@ async def history(parent: Parent, unit: str | None = None) -> list[dict[str, Any
                 raise DevloopError(f"the log at {parent.api} did not answer: {type(exc).__name__}") from exc
             if response.status_code != 200:
                 raise DevloopError(f"the log at {parent.api} refused the read: {response.status_code} {response.text[:200]}")
-            page = response.json()
-            found += [row["fields"] for row in page["rows"]]
-            cursor = page["next_cursor"]
+            try:
+                page = response.json()
+                found += [row["fields"] for row in page["rows"]]
+                cursor = page["next_cursor"]
+            except (ValueError, KeyError, TypeError) as exc:
+                raise DevloopError(f"the log at {parent.api} answered something that is not a page of rows") from exc
             if cursor is None:
                 return found
 

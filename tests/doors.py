@@ -362,6 +362,8 @@ class Memory(pr_door.Shell):
             return pr_door.Proc(0, s.issue.read_text()) if s.issue.exists() else pr_door.Proc(1, "", "cat: no issue\n")
         if verb == "pr list":
             return pr_door.Proc(0, s.prs.read_text() + "\n")
+        if verb == "pr create" and (fail := self.env.get("STUB_FAIL_CREATE")):  # gh refused (a revoked token) or never answered
+            return pr_door.Proc(124, "", "gh: no answer in 120 s, stopped\n") if fail == "timeout" else pr_door.Proc(1, "", "HTTP 401: Bad credentials\n")
         if verb in ("pr create", "pr edit"):
             if "--body" in args:  # like GitHub: the PR keeps the body it was given, so a later `pr view` reads it
                 try:
@@ -718,6 +720,7 @@ class Unit:
         self.resets: list[list[str]] = []
         self.calls: list[list[str]] = []
         self.amending, self.amended, self.wt_head, self.pending = False, "", "", ""
+        self.made: dict[str, str] = {}  # the commits `git commit-tree` made here (a goal's branch folded into one), by sha
         self.beyond: list[str] = []  # the pyproject.toml files the unit moves beyond their dependency entries
 
     def sha(self) -> str:
@@ -758,6 +761,12 @@ class Unit:
             return ok(0, f"{self.ahead}\n")
         if args[:2] == ["rev-parse", "HEAD"]:
             return ok(0, (self.wt_head if inside else self.head) + "\n")
+        if verb == "rev-parse" and args[-1].endswith("^{tree}"):
+            return ok(0, "7" * 40 + "\n")
+        if verb == "commit-tree":
+            sha = self.sha()
+            self.made[sha] = args[args.index("-m") + 1] + "\n"
+            return ok(0, sha + "\n")
         if verb == "commit" and "--amend" in args:
             self.amending, self.amended = True, self.sha()
             self.wt_head, self.pending = self.amended, self.messages[-1]
@@ -779,6 +788,9 @@ class Unit:
             if self.push_fails or lease != (self.tip(goal) if goal in self.goals else ""):
                 return ok(1, "", "! [rejected] (stale info)\n")
             units = self.goals.setdefault(goal, [])
+            if (folded := args[-1].partition(":")[0]) in self.made:  # the branch folded into one commit
+                self.goals[goal] = [(folded, self.made[folded])]
+                return ok(0)
             mine = next((i for i, (_, message) in enumerate(units) if pr_open.unit_commit("", message).unit == pr_open.unit_commit("", self.pending).unit), None)
             if self.amending and mine is not None:
                 units[mine] = (self.amended, self.pending)

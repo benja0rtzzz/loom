@@ -18,6 +18,7 @@ from loom.contracts import (
 from loom.signals import Signal, SignalKind, to_envelope
 
 from .support import make_bundle, read_only_storage, reader_client
+from .parse_cache import parsed_once  # noqa: F401  (a fixture)
 
 _T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
 

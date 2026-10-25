@@ -40,6 +40,8 @@ from loom.storage import workspace_dir
 from loom_example.actions import append_note
 
 from .support import make_bundle, wire
+from .parse_cache import parsed_once  # noqa: F401  (a fixture)
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 _BUNDLE_YAML = "tests/bundles/bundle.reference.yaml"
 

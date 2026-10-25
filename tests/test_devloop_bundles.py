@@ -34,8 +34,10 @@ from .devloop_support import (
     BUNDLES, GOAL_BRANCH, PARENT, ROOT, UNIT, GitHub, Loop, QUIET, install_standins, lines_body, proposal, pull_item, review_request,
     start_worker,
 )
+
 from .parse_cache import parsed_once  # noqa: F401  (a fixture)
 from .test_handler_import_boundary import _scan
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 # The measures that show the model what to hand back (`unit_lines`, `findings`, `reasons`) are read in its prompt, not by a condition.
 pytestmark = pytest.mark.filterwarnings("ignore::loom.contracts.UnusedMeasureWarning")
@@ -112,7 +114,7 @@ def test_handlers_are_the_ones_named():
 
 _FORBIDDEN = {"merge", "approve", "--merge", "--squash", "--rebase", "--admin", "--delete-branch", "label"}
 #: Every git subcommand the package runs. `push` is not among them: the loop reaches origin through the publish door alone.
-_GIT = {"fetch", "for-each-ref", "rev-parse", "worktree", "symbolic-ref", "status", "add", "apply", "reset", "diff", "show", "merge-base"}
+_GIT = {"fetch", "for-each-ref", "rev-parse", "worktree", "symbolic-ref", "status", "add", "apply", "reset", "diff", "show", "merge-base", "log"}
 
 
 def _calls(tree):

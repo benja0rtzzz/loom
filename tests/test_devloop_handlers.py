@@ -29,9 +29,12 @@ from loom_devloop.proc import DevloopError, Done
 from loom.tools.children import Parent, ParentUnreachable
 
 from .children_support import Host
-from .devloop_support import DEMO_EDITS, UNIT, WORKTREE, Claude, Log, copy_repo, gh_stub, git, make_repo, the_report, verdict_of
-from .doors import CHECKLIST
+from .devloop_support import DEMO_EDITS, UNIT, WORKTREE, Claude, Log, copy_repo, gh_stub, git, make_repo, pull_record, the_report, verdict_of
+from .doors import CHECKLIST, GOAL, ISSUE_TITLE, Lane, Memory, clean_env, issue_body, lane_template_for, pr_open, run_door
 from .parse_cache import parsed_once  # noqa: F401  (a fixture)
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
+from .one_certificate import one_certificate  # noqa: F401  (a fixture)
+from .cheap_spawns import spawn_without_fork  # noqa: F401  (a fixture)
 
 LANE = "harness"
 
@@ -56,6 +59,11 @@ def repo_template(tmp_path_factory):
     root = tmp_path_factory.mktemp("repo-template")
     make_repo(root)
     return root
+
+
+@pytest.fixture(scope="module")
+def lane_template(tmp_path_factory):
+    return lane_template_for(tmp_path_factory)
 
 
 @pytest.fixture(scope="module")
@@ -646,8 +654,10 @@ class Fake:
     unwrapped, its profile apart (`profiles`) and its environment (`envs`). A test run writes the JUnit file the caller named, and
     exits `code` (0 or 1 by what it wrote, unless a test says); the door answers with `door`; the git tap with `tap`."""
 
-    def __init__(self, repo: Path, *, junit=(3, 0, 0, 0), door=Done(0, DOOR_CLEAN, ""), commits=None, land=Done(0, "", ""), opened=Done(0, "https://github.com/o/r/pull/7\n", ""), code=None):
+    def __init__(self, repo: Path, *, junit=(3, 0, 0, 0), door=Done(0, DOOR_CLEAN, ""), commits=None, land=Done(0, "", ""), opened=Done(0, "https://github.com/o/r/pull/7\n", ""), code=None,
+                 branches=Done(0, "refs/remotes/origin/goal/2-demo\n", ""), folded=Done(0, f"{FULL} {UNIT}\n", "")):
         self.repo, self.junit, self.door, self.land, self.opened, self.code = repo, junit, door, land, opened, code
+        self.branches, self.folded = branches, folded  # what git says of origin's goal branches, and of the commits on the one it names
         self.commits = tap((FULL, [UNIT])) if commits is None else commits
         self.calls: list[tuple[list[str], Path]] = []
         self.profiles: list[str] = []
@@ -680,6 +690,10 @@ class Fake:
             return self.land
         if program == "loom-tap-git":
             return Done(0, self.commits, "")
+        if program == "git" and argv[1] == "for-each-ref":
+            return self.branches
+        if program == "git" and argv[1] == "log":
+            return self.folded
         raise AssertionError(f"unexpected call {argv}")
 
     def of(self, program: str) -> list[list[str]]:
@@ -830,6 +844,60 @@ async def test_a_refused_unit_is_published_as_new(parent, monkeypatch):
     monkeypatch.setattr(proc, "run", fake)
     result = await publish.publish(2)
     assert "--amend" not in fake.of(proc.OPEN_DOOR)[0] and result["amended"] is False
+
+
+@pytest.mark.parametrize("head_ref, state, amends", [
+    ("goal/2-demo", "open", True), ("goal/2-demo", "closed", False), ("goal/20-big", "open", False), ("goal/3-other", "open", False),
+], ids=["open", "finished", "number prefix", "another goal"])
+async def test_a_fix_amends_once_the_pr_is_open(parent, monkeypatch, head_ref, state, amends):
+    """Once the goal's PR is open the door takes a fix only as `--amend` (ADR 0015 rule 1), so a unit built after that is published as one;
+    the log's pull request observations say it is open, and only a PR of this goal's branch (`goal/2-`, not `goal/20-`) counts."""
+    made, repo = parent
+    await reported(made)
+    await log.post(made.parent, pull_record(head_ref, state))
+    fake = Fake(repo, door=Done(0, DOOR_CLEAN.replace("published", "amended" if amends else "published"), ""))
+    monkeypatch.setattr(proc, "run", fake)
+
+    result = await publish.publish(2)
+
+    [door] = fake.of(proc.OPEN_DOOR)
+    assert ("--amend" in door) is amends and result["amended"] is amends and door[door.index("--covers") + 1] == CHECKLIST[0]
+
+
+async def test_no_door_when_the_pr_is_unread(parent, monkeypatch):
+    """A log that cannot say whether the PR is open is no `not open`: nothing runs, so nothing is pushed on a guess."""
+    made, repo = parent
+    await reported(made)
+    fake = Fake(repo)
+    monkeypatch.setattr(proc, "run", fake)
+
+    async def silent(*args):
+        raise DevloopError("the log did not answer")
+    monkeypatch.setattr(log, "pr_open", silent)
+
+    with pytest.raises(DevloopError, match="did not answer"):
+        await publish.publish(2)
+    assert fake.calls == [] and verdicts(made) == []
+
+
+@pytest.mark.parametrize("answer, why", [
+    (httpx.Response(500, text="boom"), "refused the read: 500"),
+    (httpx.Response(403, text="the token was revoked"), "refused the read: 403 the token was revoked"),
+    (httpx.ReadTimeout("slow"), "did not answer: ReadTimeout"),
+    (httpx.ConnectError("down"), "did not answer: ConnectError"),
+    (httpx.Response(200, text="<html>not json</html>"), "not a page of rows"),
+    (httpx.Response(200, json={"rows": [{"unit": "x"}], "next_cursor": None}), "not a page of rows"),
+], ids=["error", "revoked", "timeout", "down", "malformed", "no fields"])
+async def test_the_pr_read_says_why_it_failed(answer, why):
+    """The read goes to the parent's Agent API: its refusal, a timeout, a revoked credential and an answer that is no page of rows are each
+    a loop error, never a quiet `no PR`."""
+    def serve(request: httpx.Request) -> httpx.Response:
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+    asking = Parent("http://log", "events", client=lambda: httpx.AsyncClient(transport=httpx.MockTransport(serve), base_url="http://log"))
+    with pytest.raises(DevloopError, match=re.escape(why)):
+        await log.pr_open(asking, 2)
 
 
 async def test_tests_run_confined_and_blind(parent, monkeypatch):
@@ -1039,7 +1107,7 @@ async def test_hold_opens_records_and_merges_none(parent, monkeypatch):
 
     result = await hold.hold(2)
 
-    [opened, land] = [argv for argv, _ in fake.calls]
+    [opened, land] = [argv for argv, _ in fake.calls if Path(argv[0]).name != "git"]
     assert Path(opened[0]) == repo / "scripts" / proc.OPEN_DOOR and opened[1:] == ["2", "--open"]
     assert Path(land[0]) == repo / "scripts" / proc.LAND_DOOR and land[1] == "7"  # the PR the first door opened
     outcome = land[land.index("--outcome") + 1]
@@ -1087,6 +1155,80 @@ async def test_a_closed_door_stops_the_hold(parent, monkeypatch):
     assert fake.of(proc.LAND_DOOR) == []  # nothing to record when nothing opened
 
 
+async def test_hold_reads_units_from_the_commit(parent, monkeypatch):
+    """After the open door folded the branch, the units come from the PR's one commit: origin's goal branch over main, the `Unit:` lines of
+    its commit. The land door runs after the read and not before."""
+    made, repo = parent
+    await log.post(made.parent, records.record(records.VERDICT, UNIT, records.CLEAN))
+    fake = Fake(repo)
+    monkeypatch.setattr(proc, "run", fake)
+    await hold.hold(2)
+    assert [Path(a[0]).name if Path(a[0]).name != "git" else a[1] for a, _ in fake.calls] == [proc.OPEN_DOOR, "for-each-ref", "log", proc.LAND_DOOR]
+    [(branches, _), (commits, where)] = [call for call in fake.calls if Path(call[0][0]).name == "git"]
+    assert branches[2:] == ["--format=%(refname)", "refs/remotes/origin/goal/2-*"] and where == repo
+    assert commits[2:] == ["--format=%H %(trailers:key=Unit,valueonly,separator=%x20)", "origin/main..refs/remotes/origin/goal/2-demo"]
+
+
+async def test_hold_names_only_this_goals_units(parent, monkeypatch):
+    """The loop's log may hold the units of other goals, a goal whose number starts with this one's, and a name with no lane in it (`2-bare`):
+    the PR's commit need not name them, and the hold goes on. Only a unit `<lane>/2-...` of goal 2 must be named."""
+    made, repo = parent
+    for unit in (UNIT, "harness/3-other", "harness/20-big", "2-bare"):
+        await log.post(made.parent, records.record(records.VERDICT, unit, records.CLEAN))
+    fake = Fake(repo)
+    monkeypatch.setattr(proc, "run", fake)
+    assert (await hold.hold(2))["held"] is True
+    assert len(fake.of(proc.LAND_DOOR)) == 1
+
+
+@pytest.mark.parametrize("folded, why", [
+    (Done(0, f"{FULL} harness/2-other\n", ""), "does not name harness/2-demo, which the loop closed"),
+    (Done(0, f"{FULL}\n", ""), "does not name harness/2-demo, which the loop closed"),
+    (Done(0, "garbage with no commit in it\n", ""), "does not name harness/2-demo"),
+    (Done(0, f"{FULL} {UNIT}\n{'1' * 40} {UNIT}\n", ""), "shows 2 commits, not one"),
+    (Done(0, "", ""), "shows 0 commits, not one"),
+], ids=["another unit", "no unit", "malformed", "two commits", "no commit"])
+async def test_no_hold_if_the_commit_lacks_a_unit(parent, monkeypatch, folded, why):
+    """The PR is read before it is recorded: a unit the loop closed that its one commit does not name, or a branch of any other number
+    of commits, is no PR to hold. The land door never runs."""
+    made, repo = parent
+    await log.post(made.parent, records.record(records.VERDICT, UNIT, records.CLEAN))
+    fake = Fake(repo, folded=folded)
+    monkeypatch.setattr(proc, "run", fake)
+    with pytest.raises(DevloopError, match=re.escape(why)):
+        await hold.hold(2)
+    assert fake.of(proc.LAND_DOOR) == []
+
+
+@pytest.mark.parametrize("branches, why", [
+    (Done(0, "", ""), "origin holds 0 branches for goal #2"),
+    (Done(0, "refs/remotes/origin/goal/2-a\nrefs/remotes/origin/goal/2-b\n", ""), "origin holds 2 branches for goal #2"),
+    (Done(128, "", "fatal: not a git repository"), "git for-each-ref failed"),
+], ids=["no branch", "two branches", "git fails"])
+async def test_no_hold_without_one_goal_branch(parent, monkeypatch, branches, why):
+    made, repo = parent
+    fake = Fake(repo, branches=branches)
+    monkeypatch.setattr(proc, "run", fake)
+    with pytest.raises(DevloopError, match=why):
+        await hold.hold(2)
+    assert fake.of(proc.LAND_DOOR) == []
+
+
+async def test_no_hold_when_git_never_answers(parent, monkeypatch):
+    """`proc.run` kills a command that runs over its bound and raises: the hold passes that on and records nothing."""
+    made, repo = parent
+    fake = Fake(repo)
+
+    async def stalled(argv, **more):
+        if argv[:2] == ["git", "log"]:
+            raise DevloopError("git log ... ran over 300s and was killed")
+        return await fake(argv, **more)
+    monkeypatch.setattr(proc, "run", stalled)
+    with pytest.raises(DevloopError, match="ran over 300s"):
+        await hold.hold(2)
+    assert fake.of(proc.LAND_DOOR) == []
+
+
 async def test_an_unrecorded_pr_says_it_is_open(parent, monkeypatch):
     made, repo = parent
     monkeypatch.setattr(proc, "run", Fake(repo, land=Done(1, "", "pr-land: main moved during the run; re-run pr-land.\n")))
@@ -1106,6 +1248,65 @@ def test_outcome_counts_come_from_the_log():
     now = datetime(2026, 3, 1, 11, 30, tzinfo=timezone.utc)
     assert hold.outcome_line(history, now) == "Outcome: findings=3 bounces=1 mutation=none fixes=- minutes=150"
     assert hold.outcome_line([], now) == "Outcome: findings=0 bounces=0 mutation=none fixes=- minutes=0"
+
+
+LATE = "harness/38-late"
+
+
+class Doors(Fake):
+    """`Fake` over a `Lane` (tests/doors.py): the open door is the real one, in this process over the lane's `gh` stub, and git is real;
+    the git tap shows the late unit on the goal branch's tip, and the tests and the land door are `Fake`'s."""
+
+    def __init__(self, lane: Lane) -> None:
+        super().__init__(lane.work, land=Done(0, "", ""))
+        self.lane, self.real = lane, proc.run
+
+    async def __call__(self, argv, *, cwd, env=None, stdin=None, timeout=1800.0):
+        program = Path(str(argv[0])).name
+        if program == "git":
+            return await self.real(argv, cwd=cwd, env=env, stdin=stdin, timeout=timeout)
+        if program == "loom-tap-git":
+            return Done(0, tap((self.lane.remote(GOAL), [LATE])), "")
+        if program != proc.OPEN_DOOR:
+            return await super().__call__(argv, cwd=cwd, env=env, stdin=stdin, timeout=timeout)
+        self.calls.append(([str(a) for a in argv], Path(cwd)))
+        door = Memory(self.lane.stub, clean_env({**self.lane.stub.env(), "TMPDIR": str(self.lane.tmpdir)}), cwd=Path(cwd))
+        done = run_door(pr_open, [str(a) for a in argv[1:]], door)
+        return Done(done.returncode, done.stdout, done.stderr)
+
+
+async def test_a_late_line_joins_the_one_commit(parent, monkeypatch, lane_template, tmp_path):
+    """The loop's unit for a line added after the goal's PR opened, over the real open door: it is published as a fix, which keeps the PR one
+    commit with the unit named in it and ticks the line, and the hold then reads that commit's units."""
+    made, _ = parent
+    (tmp_path / "lane").mkdir()
+    lane = Lane(tmp_path / "lane", lane_template, inproc=True)
+    lane.stub.set_issue(body=issue_body(lines=CHECKLIST[:1]))
+    lane.start("harness/38-first")
+    lane.stage("first.txt")
+    assert lane.publish("--covers", CHECKLIST[0]).returncode == 0
+    assert lane.run("38", "--open").returncode == 0  # every line ticked: the PR is open
+    lane.stub.set_issue(body=issue_body((True, False), [CHECKLIST[0], "a late line"]))  # and the demo wants one more
+    worktree = lane.work / ".claude" / "worktrees" / LATE.replace("/", "-")
+    git(lane.work, "fetch", "-q", "origin")
+    git(lane.work, "worktree", "add", "-q", "-b", LATE, str(worktree), f"origin/{GOAL}")
+    (worktree / "tests").mkdir()
+    (worktree / "tests" / "test_demo.py").write_text("def test_demo():\n    pass\n")
+    git(worktree, "add", "tests")
+    monkeypatch.chdir(lane.work)
+    await reported(made, LATE, paths=("tests/test_demo.py",), covers=["a late line"], commit_message="feat(#38): a late line\n\nWhy: the demo.\nRisk: a guard.")
+    await log.post(made.parent, pull_record(GOAL))
+    fake = Doors(lane)
+    monkeypatch.setattr(proc, "run", fake)
+
+    result = await publish.publish(38)
+
+    [door] = fake.of(proc.OPEN_DOOR)
+    assert result["state"] == "clean" and result["amended"] is True and "--amend" in door and door[door.index("--covers") + 1] == "a late line"
+    assert lane.goal_log() == [f"goal(#38): {ISSUE_TITLE}"] and "tests/test_demo.py" in lane.goal_files()  # still one commit, with the fix in it
+    assert f"Unit: {LATE}" in lane.goal_log("%B")[0] and lane.stub.boxes() == [True, True]
+    assert lane.stub.verbs().count(("pr", "create")) == 1 and ("pr", "edit") not in lane.stub.verbs()
+    assert (await hold.hold(38))["held"] is True and fake.of(proc.LAND_DOOR)[0][1] == "1"  # the PR the first door opened, held as it is
 
 
 # --- a handler that is stopped (its child reaped) gives its unit back ------------------------------------------------------------------

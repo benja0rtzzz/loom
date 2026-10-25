@@ -192,6 +192,26 @@ def test_an_amended_unit_goes_by_its_trailer(repo, trailer):
         assert report.removed == [] and report.kept == [why("a", worktrees.UNPUBLISHED)] and path.is_dir()
 
 
+def test_a_folded_goal_keeps_its_named_units(repo):
+    """The goal's one commit names each unit in a `Unit:` line, and a unit cut from another's tip holds that one's commit too, whose
+    patch is on no ref: both go. A unit the commit does not name stays, though it holds the two commits it names."""
+    a, b, d = (repo / ".claude" / "worktrees" / n for n in "abd")
+    git(repo, "worktree", "add", "-q", "-b", "gates/214-a", str(a))
+    commit(a, "a", unit="gates/214-a")
+    for path, base in ((b, "a"), (d, "b")):
+        git(repo, "worktree", "add", "-q", "-b", f"gates/214-{path.name}", str(path), f"gates/214-{base}")
+        commit(path, path.name, unit=f"gates/214-{path.name}")
+    git(repo, "checkout", "-q", "-B", "landing", "origin/main")
+    commit(repo, "everything")
+    git(repo, "commit", "-q", "--amend", "-m", "goal(#214): x\n\nUnit: gates/214-a\nUnit: gates/214-b\nUnit: gates/214-c\nGoal: 214")
+    git(repo, "push", "-q", "origin", "landing:goal/214-x")
+    git(repo, "checkout", "-q", "main")
+    git(repo, "branch", "-D", "landing")
+    report = sweep(repo)
+    assert sorted(report.removed) == ["worktree a and branch gates/214-a", "worktree b and branch gates/214-b"]
+    assert report.kept == [why("d", worktrees.UNPUBLISHED)] and d.is_dir() and not a.exists() and not b.exists()
+
+
 def test_anothers_trailer_counts_for_nothing(repo):
     """Only a commit on the unit's own goal's branch (`<lane>/<N>-<slug>` is goal N's) names it."""
     path = tree(repo, "b", "gates/214-b")
@@ -396,6 +416,8 @@ _GH_FAILS = {
     "malformed JSON": "echo '[{\"state\": \"MERGED\", \"headRefName\"'",
     "not a list": "echo '{\"message\": \"Bad credentials\"}'",
     "a list of numbers": "echo '[1, 2]'",
+    "a list of nulls": "echo '[null]'",
+    "a branch that is no name": "echo '[{\"state\": \"MERGED\", \"headRefName\": [\"g\"], \"headRefOid\": \"a\"}]'",
 }
 
 

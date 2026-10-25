@@ -25,6 +25,8 @@ import pytest
 from loom.config import load_bundle
 from loom.storage import SqliteStorageBackend
 
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
+
 _EMISSION = {
     "proposals": [],
     "output": {"recommendation": "flag", "rationale": "standing off-target condition"},

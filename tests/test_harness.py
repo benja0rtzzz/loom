@@ -39,6 +39,8 @@ from loom.inference.types import TokenUsage
 from loom.tools import NESTED_SESSION_ENV_KEYS, CodexCliTimeout, NotAWorktree, run_codex
 
 from .support import copy_tree
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
+from .cheap_spawns import spawn_without_fork  # noqa: F401  (a fixture)
 
 FAKE_CLAUDE = """#!/usr/bin/env python3
 import json, os, sys, time
@@ -256,11 +258,12 @@ def _loom_imports(path: Path) -> set[str]:
 
 def test_harnesses_share_no_code():
     package = Path(harness_package.__file__).parent
-    assert {p.name for p in package.glob("*.py")} == {"__init__.py", "types.py", "claude_code.py", "codex.py"}
-    for name in ("claude_code", "codex"):
+    assert {p.name for p in package.glob("*.py")} == {"__init__.py", "types.py", "claude_code.py", "codex.py", "native.py"}
+    for name in ("claude_code", "codex", "native"):
         imports = _loom_imports(package / f"{name}.py")
-        assert {m for m in imports if m.startswith("loom.harness")} == {"loom.harness.types"}
-        assert not {m for m in imports if m.startswith("loom.inference")}, "a harness imports no inference module"
+        assert {m for m in imports if m.startswith("loom.harness")} == {"loom.harness.types"}  # neither sibling, nor this one's
+        if name != "native":  # (the native harness drives a bundle's own model: that is its work)
+            assert not {m for m in imports if m.startswith("loom.inference")}, "a CLI harness imports no inference module"
 
 
 # --- the change comes from git --------------------------------------------------------------------

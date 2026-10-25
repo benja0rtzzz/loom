@@ -64,8 +64,8 @@ _DENIED = [
     "gh api graphql -Fnumber=7",
     "gh api repos/o/r/issues --field=title=x",
     "gh api repos/o/r/issues --raw-field=title=x",
-    # The guard reads command words, not quoting, and keeps doing so (a maintainer ruling, 2026-10-15): a boundary
-    # character inside quotes starts a call, so an example that carries one is refused.
+    # Outside a reader's arguments and file-editing Python (the spec of 2026-10-21) the guard still reads command words, not
+    # quoting: a boundary character inside quotes starts a call, so an example that carries one is refused.
     'echo "x; gh issue close 5"',
     # A quoted word of the command is no way past the rule: the same write, refused with the same reason.
     '"gh" issue create --title x --body y',
@@ -376,8 +376,8 @@ _NOT_PUSHES = [
     'echo "git" push',
     'grep "git" push docs/',
 ]
-# A door named inside quotes, probed on the guard as it stands and pinned either way (a maintainer ruling, 2026-10-15:
-# it reads command words, not quoting, and keeps doing so). A quoted door is a call for a worker exactly when
+# A door named inside quotes, probed on the guard as it stands and pinned either way (the spec of 2026-10-21 lets it read a
+# reader's arguments and file-editing Python as text; everything else is read as command words). A quoted door is a call for a worker exactly when
 # something puts it where a call starts: a boundary character inside the quotes (`;` `&&` `|` `(`), the start of a
 # line of the quoted text or of a heredoc, a `-c` value the quote is read as, or a pipe into a shell. A door after
 # plain words, a `#` or a quote that opens the text is only text.
@@ -688,6 +688,181 @@ def test_empty_agent_id_is_main_session():
 @pytest.mark.parametrize("command", _DOOR_READS)
 def test_a_worker_may_read_around_the_doors(command):
     assert _decide(command, agent="a-worker") is None, f"guard denied a worker a command that runs no door: {command}"
+
+
+# The guard refuses what reaches GitHub or main. Text that runs nothing is no call: a reader's arguments (a grep's alternation put a door's name
+# after a `|`) and the program a python is given (a read of a door, rows that name the verbs the rules refuse). The first row is the command a
+# worker was refused for; every row is permitted to a worker and to the main session.
+_TEXT_ONLY = [
+    'grep -n "commit-msg\\|pr_open.py" tests/test_devloop_handlers.py',
+    "grep -n 'a\\|scripts/pr-open.sh' docs/protocols/module-routine.md",
+    'grep -rn -E "tracker.py|pr_land.py" scripts/ | head -5',
+    "fgrep -c 'x; scripts/tracker.sh' f",
+    "grep -rn 'git push' docs/ | wc -l",
+    "python3 -c \"print(open('scripts/tracker.py').read()[:40])\"",
+    "uv run --offline python -c \"import pathlib; (pathlib.Path('scripts/tracker.sh').exists())\"",
+    "FOO=1 python3 -u -c 'print(1); (\"scripts/pr-land.sh\")'",
+    "python3 - <<'EOF'\nrows = [\n    \"git push origin HEAD\",\n    \"git commit -m x\",\n    \"gh issue create --title x\",\n    \"gh pr merge 7\",\n    \"scripts/pr-open.sh 1\",\n]\nEOF",
+    "python3 <<'EOF'\n\"gh pr create --fill\"\nEOF",
+    "python3 - <<EOF\n\"git push\"\nEOF",
+    "python3 - <<-'EOF'\n\t\"git push\"\n\tEOF",
+    "cd sub && python3 - <<'EOF'\n\"git push\"\nEOF\nuv run --offline pytest -q",
+    "python3 - <<'A' && python3 - <<'B'\n\"git push\"\nA\n\"gh pr merge 7\"\nB",
+    # plain Python that only edits files, in each spelling that reaches the guard
+    "python3 -c \"import pathlib; p = pathlib.Path('f'); p.write_text(p.read_text() + 'git push')\"",
+    "python3 - <<'EOF'\nimport json, pathlib, re\np = pathlib.Path('docs/x.md')\np.write_text(re.sub('a', 'gh pr merge 7', p.read_text()))\nEOF",
+    "uv run --offline python -c \"open('f', 'w').write('scripts/pr-open.sh 1')\"",
+    # readers: rg, git grep and git log, bare or behind env, command, timeout N
+    'rg -n "commit-msg|pr_open.py" tests/',
+    "rg -e 'a|git push' docs/ | head -3",
+    "git grep -n 'a|scripts/pr-open.sh' -- docs",
+    "git --no-pager grep -n 'x; git push' docs",
+    "git log --oneline --grep='x; git push'",
+    "git -C sub log -S 'a|scripts/tracker.sh'",
+    "timeout 5 grep -rn 'a|scripts/pr-open.sh' docs",
+    "env LC_ALL=C grep -rn 'a|scripts/pr-open.sh' docs",
+    "command grep -n 'x; git push' f",
+    "uv run --offline timeout 9 rg 'a|scripts/pr-land.sh' docs",
+]
+_DOORS_REFUSED = "Workers write no GitHub"
+_PUSH, _MERGE = "Agents never push raw", "pr-land.sh"
+# Python that can start a process runs what it names: every spelling is read whole, so a refused verb inside stays refused. One row per
+# alternative of RUNS, each the only one in its row.
+_STARTERS = ["o.system('git push')", "o.popen('git push')", "p.Popen('git push')", "o.execv('git push', [])", "o.spawnl('git push', 0)",
+             "subprocess.check_output('git push')", "run('git push', shell=True)", "eval(a('git push'))", "__import__('os').x('git push')",
+             "importlib.import_module('os').x('git push')", "runpy.run_path('git push')", "ctypes.CDLL(None).x('git push')",
+             "getattr(o, 'x')('git push')"]
+# Text beside a call is still a call, and anything the guard cannot read as a shell does is read whole: (command, agent, reason).
+_CALLS_BESIDE_TEXT = [
+    ("grep x f; scripts/pr-open.sh 1", "a-worker", _DOORS_REFUSED),
+    ("grep x f && gh issue create --title x", None, "scripts/tracker.sh"),
+    ("grep -n x f; git push", None, "Agents never push raw"),
+    ("grep x f |\nscripts/pr-open.sh 1", "a-worker", _DOORS_REFUSED),
+    ("grep x f |& bash scripts/pr-open.sh", "a-worker", _DOORS_REFUSED),
+    ('grep "scripts/pr-open.sh" f | bash', "a-worker", _DOORS_REFUSED),
+    ('python3 -c "print(1)"; scripts/tracker.sh create', "a-worker", _DOORS_REFUSED),
+    ("python3 -c \"print('scripts/pr-open.sh 1')\" | bash", "a-worker", _DOORS_REFUSED),
+    ('python3 -c "$(scripts/pr-open.sh 1)"', "a-worker", _DOORS_REFUSED),
+    ('python3 -c "`scripts/pr-open.sh 1`"', "a-worker", _DOORS_REFUSED),
+    ("python3 - <<EOF\n$(scripts/pr-open.sh 1)\nEOF", "a-worker", _DOORS_REFUSED),
+    ("python3 - <<'EOF'\nx = 1\nEOF\nscripts/pr-open.sh 1", "a-worker", _DOORS_REFUSED),
+    ("python3 - <<'EOF'\nx = 1\nEOF\ngit push", None, "Agents never push raw"),
+    ('python3 -c "x"\ngh pr merge 7', None, "pr-land.sh"),
+    ("grep 'unclosed f; scripts/pr-open.sh 1", "a-worker", _DOORS_REFUSED),
+    ("cat scripts/tracker.py | python3 - create", "a-worker", _DOORS_REFUSED),
+    ("python3 -u - create < ./scripts/tracker.py", "a-worker", _DOORS_REFUSED),
+    ("python3 -m pr_open 1 <<'EOF'\nx\nEOF", "a-worker", _DOORS_REFUSED),
+    # Python that starts a process, in each spelling a program reaches the guard
+    ("python3 -c \"import os; os.system('git push origin main')\"", None, _PUSH),
+    ("python3 -c \"import subprocess; subprocess.run('gh pr merge 7', shell=True)\"", None, _MERGE),
+    ("python3 - <<'EOF'\nimport os\nos.system('git push origin main')\nEOF", None, _PUSH),
+    ("python3 - <<'EOF'\nimport subprocess\nsubprocess.run('gh pr merge 7', shell=True)\nEOF", None, _MERGE),
+    ("uv run --offline python -c \"import os; os.system('scripts/pr-open.sh 1')\"", "a-worker", _DOORS_REFUSED),
+    ("A=1 python3 -u -c \"import os; os.popen('scripts/tracker.sh create')\"", "a-worker", _DOORS_REFUSED),
+    ("python3 -c \"import pty; pty.spawn('git push')\"", None, _PUSH),
+    ("python3 -c \"print('git push')\" | python3 -c \"import os; os.system(input())\"", None, _PUSH),
+    # a pipe into a subshell is a pipe into a shell, whatever the spacing
+    ("python3 -c \"print('git push')\" | (bash)", None, _PUSH),
+    ("python3 -c \"print('git push')\" | ( sh )", None, _PUSH),
+    ("python3 -c \"print('git push')\" |& ( sh )", None, _PUSH),
+    ("python3 -c \"print('git push')\" |\n( ( sh ) )", None, _PUSH),
+    ("python3 - <<'EOF' | (sh)\nprint('git push')\nEOF", None, _PUSH),
+    ("cat <<'EOF' | (sh)\ngit push\nEOF", None, _PUSH),
+    ("python3 -c \"print('git push')\" | ( cd d; sh )", None, _PUSH),
+    # what can write or run is no reader, and an option that runs a command makes a reader none
+    ("sed 'a|git push' f", None, _PUSH),
+    ("awk '{print}; git push' f", None, _PUSH),
+    ("rg --pre 'x;git push' a docs", None, _PUSH),
+    ("rg --hostname-bin='x;git push' a docs", None, _PUSH),
+    ("git grep -Osh 'x;git push'", None, _PUSH),
+    ("git grep --open-files-in-pager='x;git push' a", None, _PUSH),
+    ("env -u grep sh -c 'a;git push'", None, _PUSH),
+    ("timeout -k 1 5 grep -n 'a|git push' f", None, _PUSH),
+    ("git -c core.pager=x log --grep 'a|git push'", None, _PUSH),
+]
+
+
+@pytest.mark.parametrize("starter", _STARTERS)
+@pytest.mark.parametrize("form", ["python3 -c \"{}\"", "python3 - <<'EOF'\n{}\nEOF"], ids=["-c", "heredoc"])
+def test_a_process_starting_python_is_read(starter, form):
+    decision = _decide(form.format(starter))
+    assert decision is not None and _PUSH in decision["hookSpecificOutput"]["permissionDecisionReason"], f"guard blanked a program that can run a command: {starter}"
+
+
+@pytest.mark.parametrize("command", _TEXT_ONLY)
+def test_text_that_runs_nothing_is_no_call(command):
+    for agent in (None, "a-worker"):
+        assert _decide(command, agent=agent) is None, f"guard refused text that runs nothing ({agent or 'main session'}): {command!r}"
+
+
+@pytest.mark.parametrize(("command", "agent", "reason"), _CALLS_BESIDE_TEXT)
+def test_a_call_beside_text_is_still_a_call(command, agent, reason):
+    decision = _decide(command, agent=agent)
+    assert decision is not None, f"guard permitted a call beside text: {command!r}"
+    assert reason in decision["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+@pytest.mark.parametrize(("command", "bare"), [
+    ('grep -n "a\\|b" f', "grep x x x"),
+    ("uv run --offline python -c 'print(1)'", "uv run --offline python -c x"),
+    ("A=1 python3 -W error -c \"print(1)\" 2>&1 | head -3", "A=1 python3 -W error -c x 2>&1 | head x"),
+    ("python3 - <<'EOF'\nA\nB\nEOF", "python3 - <<'EOF'\nx\nEOF"),
+    ("python3 - <<-EOF\n\tA\n\tEOF\nls d", "python3 - <<-EOF\nx\n\tEOF\nls x"),
+    ("cat f | head -2 # a | b", "cat f | head x # a | b"),
+    ("python3 -m pytest -k 'a|b'", "python3 -m pytest -k 'a|b'"),
+    ("python3 scripts/govlog.py list", "python3 scripts/govlog.py list"),
+    ("cat <<EOF\nA\nEOF", "cat <<EOF\nA\nEOF"),
+    ('echo "a | b"', 'echo "a | b"'),
+    ("rg -n 'a|b' d", "rg x x x"),
+    ("git -C d log --grep 'a|b'", "git -C d log x x"),
+    ("git --no-pager grep -n 'a' -- d", "git --no-pager grep x x x x"),
+    ("timeout 5 grep -n 'a|b' f", "timeout 5 grep x x x"),
+    ("env A=1 grep -n 'a|b' f", "env A=1 grep x x x"),
+    ("command grep 'a|b' f", "command grep x x"),
+    ("python3 -c 'print(1)' | head -2", "python3 -c x | head x"),
+], ids=lambda value: value[:24] if isinstance(value, str) else None)
+def test_bare_text_blanks_what_runs_none(command, bare):
+    assert tracker_guard.bare_text(command) == bare
+
+
+@pytest.mark.parametrize("command", [
+    'grep "$(ls)" f', 'grep "`ls`" f', "grep 'unclosed f", 'grep "unclosed f', "grep $'a\\'b' f", "grep a <(ls)",
+    "python3 -c 'print(1)' | bash", "grep a f | xargs rm", "grep a f |& sh", "python3 - <<EOF\n`ls`\nEOF",
+    "cat f | python3 -", "python3 -c 'print(1)' | (bash)", "python3 -c 'print(1)' |& ( sh )", "python3 - <<'EOF' | (sh)\nx\nEOF",
+    "python3 -c 'import os; os.system(1)'", "python3 - <<'EOF'\nimport subprocess\nEOF", "python3 -c 'print(1)' | python3 -c 'import os; os.system(input())'",
+    "rg --pre x a f", "git grep -O x a", "env -u grep sh -c x",
+], ids=lambda value: value[:24])
+def test_what_it_cannot_read_is_read_whole(command):
+    assert tracker_guard.bare_text(command) == command
+
+
+def test_the_lexer_never_raises_or_grows():
+    """Whatever shell text it is given the lexer answers (a guard that raises refuses every command that trips it), and blanking only shortens."""
+    import random
+
+    rng = random.Random(7)
+    pieces = ["grep", "python3", "-c", "-", "<<", "'", '"', "$(", "`", "|", "&", ";", "\n", " ", "\\", "#", "EOF", "x", "<", ">", "(", ")", "2", "<<<", "&>", "{", "}", "uv run", "rg", "git log", "timeout 5", "env", "os.system", "|&"]
+    for _ in range(3000):
+        command = "".join(rng.choice(pieces) for _ in range(rng.randint(1, 14)))
+        assert len(tracker_guard.bare_text(command)) <= len(command) + 1, command
+
+
+# Raw `git commit` is refused to every agent, as a raw push is: the doors commit inside their own process.
+_COMMITS = ["git commit -m x", "git commit", "git -C . commit --amend", "cd x && git commit -m y", "git -c user.name=x commit -m y", 'echo done; "git" commit']
+_NOT_COMMITS = ["git commit-tree HEAD^{tree}", "git commit-graph write", "git log --grep commit", "echo git commit", 'grep -n "x; git commit" f',
+                "python3 - <<'EOF'\ngit commit -m x\nEOF", "git status"]
+
+
+@pytest.mark.parametrize("command", _COMMITS)
+def test_a_raw_commit_is_denied(command):
+    for agent in (None, "a-worker"):
+        decision = _decide(command, agent=agent)
+        assert decision is not None and "git commit is refused for every agent" in decision["hookSpecificOutput"]["permissionDecisionReason"], command
+
+
+@pytest.mark.parametrize("command", _NOT_COMMITS)
+def test_what_is_not_a_commit_passes(command):
+    assert _decide(command) is None and _decide(command, agent="a-worker") is None, command
 
 
 # One command per pattern test in the guard, the agent that makes it a denial and the reason it must give:

@@ -17,6 +17,8 @@ import pytest
 
 from loom.storage import add_lock, cycle_lock
 
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
+
 _HOLDER = """
 import asyncio, sys
 from pathlib import Path

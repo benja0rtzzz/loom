@@ -719,7 +719,7 @@ def cmd_unit_set(args: argparse.Namespace) -> int:
         current = conn.execute("SELECT * FROM units WHERE unit = ?", (unit,)).fetchone()
         row = _merge_unit(unit, current, changes)
         if current is None and row["master_issue"]:  # a spawn: the run for its goal may forbid it
-            why = govloop.admit(conn, govloop.issue_number(row["master_issue"]), datetime.now(timezone.utc))
+            why = govloop.admit(conn, govloop.issue_number(row["master_issue"]))
             if why:
                 raise Refused(f"new unit {unit!r}: {why}")
         try:

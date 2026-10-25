@@ -2,20 +2,17 @@
 
 Run through scripts/pr-land.sh (the name scripts/tracker-guard.sh denies raw `gh pr merge` for). Land: no hold, and the PR squash-merges
 into one commit: its subject the PR's title, its message the PR body exactly as this door leaves it (one text, written to the PR too). The
-goal's branch stays on origin: no branch is deleted. Hold: a decision question scripts/danger.py reads; nothing merges, the PR gets
-`needs-maintainer`, its Decision gives one plain sentence per question, the same description is written to a file beside the governor log,
-and the maintainer's ready `gh pr merge` command prints: the governor resolves no hold. The signals (authority, harm), what danger.py flags
-and a test group run whole over CPU_FLAG_PERCENT of its budget (tests/budget.py, as main has it) print to the governor and reach no body
-or label: a review they trigger happens before landing. `--record` holds a PR the governor distrusts. The suite is the gate (Actions
-stays off): it runs on origin/main's tip with the goal's commits cherry-picked on, in a throwaway worktree: the product group always, the
-tooling group's mapped test files (scripts/tooling_map.py) for what the PR changed and what main gained since its merge base, each
-connector member the PR touches. The Outcome the Verified line keeps carries each group's CPU from the suite's own `suite:` line; the product
-figure and a whole tooling run's are kept beside the governor log, so the next landing's sentence names its delta (a mapped subset's CPU
-shows in the Outcome only). It selects the tests by main's pytest settings, never the PR's own (a PR's `testpaths` could hollow the run).
+goal's branch stays on origin. Hold: a decision question scripts/danger.py reads; nothing merges, the PR gets `needs-maintainer`, its Decision
+gives one plain sentence per question, the same description is written to a file beside the governor log, and the maintainer's ready
+`gh pr merge` command prints: the governor resolves no hold. The signals (authority, harm), what danger.py flags and a test group run whole
+over CPU_FLAG_PERCENT of its budget (tests/budget.py, as main has it) print to the governor and reach no body or label. `--record` holds a PR
+the governor distrusts. The suite is the gate (Actions stays off): it runs on origin/main's tip with the goal's commits cherry-picked on, in
+a throwaway worktree, by main's pytest settings and never the PR's own: the product group always, the tooling group's mapped test files
+(scripts/tooling_map.py) for what the PR changed and what main gained since its merge base, each connector member the PR touches. The Outcome
+the Verified line keeps carries each group's CPU; the product figure and a whole tooling run's are kept beside the governor log for the delta.
 """
-# `--dry-run` is the landing preview: every check runs and what it would do prints; nothing is written.
-# Before merging, main must still be the tip it tested, and the merge pins the head with --match-head-commit, so nothing untested lands.
-# The merge goes first and the PR's body after it: a merge gh refuses leaves nothing written, and the edit budget whole for the rerun.
+# `--dry-run` is the landing preview: every check runs, nothing is written. Main must still be the tip tested, and the merge pins the head with
+# --match-head-commit, so nothing untested lands. The merge goes first, the PR's body after: a merge gh refuses leaves the edit budget whole.
 
 from __future__ import annotations
 
@@ -65,8 +62,6 @@ class Args:
     record: bool = False
     dry: bool = False
 
-
-# --- arguments ---------------------------------------------------------------------------------------
 
 
 def parse(argv: list[str]) -> Args:
@@ -121,8 +116,6 @@ def check_decision(path: str, text: str) -> None:
         raise Refusal(f"{path} has a line that is a markdown heading ({heading.strip()!r}): it would open a section of the PR body, so cut its `#`.")
 
 
-# --- the PR body ---------------------------------------------------------------------------------------
-
 
 def _shape(body: str):
     """(lines, d, v): where `## Decision` and `## Verified` sit in a body this door wrote, else None. Such a body starts `Refs #N` (the goal
@@ -163,8 +156,6 @@ def landed_body(body: str, verified: str, decision: str, decided: list[str]) -> 
     ruled = ["## Decided", *decided, ""] if decided else []
     return "\n".join([*kept, "", *ruled, "## Decision", *decision.split("\n"), "", lines[v], verified, *lines[v + 2:]])
 
-
-# --- the PR's shape and checks -------------------------------------------------------------------------
 
 
 @dataclass
@@ -251,8 +242,6 @@ def drift_refusal(checkout: Path | str, drift: str) -> None:
                       + "\n  Hooks and doors run from that checkout: bring it level with origin/main (pull, or drop the change), then rerun.")
 
 
-# --- what danger.py read: holds, flags, the mode ----------------------------------------------------------
-
 
 def read_signals(pr: str, text: str) -> Signals:
     """scripts/danger.py `outcome`, refused when it says the header contradicts the diff."""
@@ -274,8 +263,6 @@ def decide_mode(pr: str, args: Args, holds: list, held: bool) -> str:
                       "the governor does not land it, the maintainer merges it with the command the hold printed once they have answered.")
     return "land"
 
-
-# --- the suite's CPU: the Outcome's figures, the 85% flag, the delta ---------------------------------------
 
 
 def suite_cpu(log: str, group: str) -> float | None:
@@ -362,8 +349,6 @@ def record_figures(path: Path, pr: str, sha: str, base: str, figures: dict[str, 
         handle.write(json.dumps(entry) + "\n")
 
 
-# --- what the landing writes --------------------------------------------------------------------------------
-
 
 def flag_sentence_of(flags: list[str]) -> str:
     return "; ".join(flag for flag in flags if flag.strip())
@@ -398,8 +383,6 @@ def dry_run(pr: str, mode: str, *, verified: str, decision: str, labels: list, m
         return lines + [f"  merge:   {merge_cmd}"]
     return lines + [f"  write:   {described}", f"  record:  the maintainer then runs: {merge_cmd}"]
 
-
-# --- the landing ---------------------------------------------------------------------------------------------
 
 
 def tail(log: str, lines: int = 1) -> str:
@@ -530,10 +513,11 @@ class Landing:
         count = int(need(shell.git("-C", str(self.wt), "rev-list", "--count", f"{base}..HEAD")))
 
         # --- holds and flags over the commits as they land, by this script's own danger.py and fit (never the PR's copy: it cannot
-        # move the line it is measured against). Several commits are one diff under no type, then each header against its own diff.
+        # move the line it is measured against). Several commits, or the one commit a goal folds into, are one diff under no type (the
+        # units' headers met their own diffs when the door took them); several are then each read against their own header.
         mutation = re.search(r"mutation=(killed|survived|none)", args.outcome)[1]
-        answered = shell.danger("--base", f"HEAD~{count}", "--head", "HEAD", "--mutation", mutation,
-                                *(["--subject", NEUTRAL] if count > 1 else []), cwd=self.wt)
+        whole = count > 1 or need(shell.git("-C", str(self.wt), "log", "-1", "--format=%s")).startswith("goal(#")
+        answered = shell.danger("--base", f"HEAD~{count}", "--head", "HEAD", "--mutation", mutation, *(["--subject", NEUTRAL] if whole else []), cwd=self.wt)
         if answered.returncode:
             raise Refusal("could not compute the holds and flags (scripts/danger.py).")
         signals = read_signals(pr, answered.stdout.rstrip("\n"))

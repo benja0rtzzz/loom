@@ -44,6 +44,7 @@ from loom.storage import ObjectiveStatus, SqliteStorageBackend
 from loom.storage.rollup import describe_rollup
 
 from .support import make_bundle
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 UTC = timezone.utc
 MX = "America/Mexico_City"  # UTC-6 year-round since 2022: a fixed-offset zone for plain boundaries

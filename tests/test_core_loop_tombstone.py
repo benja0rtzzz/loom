@@ -24,6 +24,9 @@ from .test_core_loop import (
     _on_target_bundle,
 )
 
+from .parse_cache import parsed_once  # noqa: F401  (a fixture)
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
+
 _MEASURES = {"purchases": {"aggregation": "count", "filter": "type == 'purchase'"}}
 _SECOND_TEXT = "Paid $20.00 to Globex Corp on Friday."
 _SECOND_REPLY = '{"amount": 20.0, "merchant": "Globex Corp"}'

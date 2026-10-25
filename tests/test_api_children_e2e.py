@@ -20,6 +20,8 @@ from loom.core.compose import ChildBundleInvalid
 from loom.storage import SqliteStorageBackend
 
 from .children_support import REPORT, Host, child_bundle, left_running, model_app, parent_bundle, serving, until, write_json
+from .one_certificate import one_certificate  # noqa: F401  (a fixture)
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 SPAWN = {
     "proposals": [{

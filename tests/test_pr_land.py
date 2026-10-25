@@ -1160,6 +1160,32 @@ def test_one_commit_is_read_by_header(land):
     assert _danger_calls(land) == [["--base", "HEAD~1", "--head", "HEAD", "--mutation", "killed"]]
 
 
+def test_a_goal_commit_has_no_type(land):
+    """The commit a goal folds into is typed `goal`, as its PR is: it is one diff under no type, with no header of its own to read."""
+    land.world.subject = "goal(#7): thing"
+    assert land.run("7").returncode == 0
+    assert _danger_calls(land) == [["--base", "HEAD~1", "--head", "HEAD", "--mutation", "killed", "--subject", "the goal branch"]]
+
+
+def test_an_unreadable_subject_lands_nothing(land):
+    """A git that cannot say the commit's subject fails the landing closed: it is not read under a header it was never shown."""
+    shell = Memory(land.stub, clean_env(land.stub.env()), cwd=land.work, world=land.world)
+    answer = shell.run
+    shell.run = lambda argv, **kw: pr_door.Proc(128, "", "fatal: bad revision 'HEAD'\n") if "--format=%s" in argv else answer(argv, **kw)
+    result = run_door(pr_land, ["7", "--outcome", OUTCOME], shell)
+    assert result.returncode == 128 and "fatal: bad revision" in result.stderr
+    assert _writes(land) == [] and not [argv for argv in shell.ran if argv[1:2] == ["outcome"]]
+
+
+def test_a_goal_header_over_code_lands(land, real_git):
+    """The real reader refuses a header whose type its diff contradicts, and `goal` is no type of code: the folded commit is read
+    under none, so a goal that changes code lands, and a unit's `docs` header over code still does not."""
+    land.push_head(subject="goal(#7): thing", extra={"src/new.py": "x = 1\n"})
+    result = land.run("7", env=REAL)
+    assert result.returncode == 0, result.stderr
+    assert "header contradicts" not in result.stderr
+
+
 def test_a_goal_is_read_whole_and_by_commit(land):
     """Several commits are one diff under a subject that is no type, and then each commit against its own header."""
     land.push_goal([(f"feat(#7): {name}", {f"{name}.txt": "x\n"}) for name in ("one", "two", "three")])

@@ -28,6 +28,8 @@ from loom.inference import ChatTransport, Completion, Message, TransportError
 from loom.secrets import FileSecretBackend
 
 from .test_core_loop import _FLAG_EMISSION, _ScriptedTransport, _delivery_bundle
+from .parse_cache import parsed_once  # noqa: F401  (a fixture)
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 BUNDLE = Path(__file__).resolve().parent / "bundles" / "bundle.reference.yaml"
 

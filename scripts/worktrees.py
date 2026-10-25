@@ -29,7 +29,6 @@ from typing import NamedTuple
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import govlog  # noqa: E402
 import govloop  # noqa: E402
-import govrun  # noqa: E402
 import kinds  # noqa: E402
 
 BASE = "main"  # the branch every goal lands on: never removed
@@ -83,7 +82,7 @@ def fetch(repo: Path) -> str:
 def pr_index(repo: Path) -> dict:
     """Every PR by head branch, from one gh call. Raises govloop.Unavailable (gh failed, or its answer is no list of PRs)."""
     index: dict = {}
-    for pr in govrun.gh_list(["pr", "list", "--state", "all", "--limit", "500", "--json", "state,headRefName,headRefOid"], repo):
+    for pr in govloop.gh_json(["pr", "list", "--state", "all", "--limit", "500", "--json", "state,headRefName,headRefOid"], repo):
         index.setdefault(pr.get("headRefName"), []).append(Pr(pr.get("state"), pr.get("headRefOid")))
     return index
 
@@ -91,9 +90,9 @@ def pr_index(repo: Path) -> dict:
 def kept(repo: Path, tip: str, name: str, goals: list) -> bool:
     """Does origin keep the work of branch `name` at `tip`? Each commit it holds has its patch on origin's main or a goal branch
     there (`git cherry` marks `+` one a ref lacks; it skips a merge, so one counts as lacking unless a ref holds it), or the branch
-    is the `Unit:` trailer of a commit on its own goal's branch (`<lane>/<N>-<slug>` is goal N's) and every commit that no ref
-    holds carries that trailer too, as the door writes it on each commit it makes: an amended unit's commits match no patch there,
-    and a squash-merged goal keeps nothing else (ADR 0015: a goal is one PR whose unit commits stay on its branch)."""
+    is named in a `Unit:` line of a commit on its own goal's branch (`<lane>/<N>-<slug>` is goal N's) and every commit that no ref
+    holds carries a `Unit:` line naming a unit that branch names, as the door writes one on each commit it makes: an amended unit's
+    commits match no patch there, nor a unit cut from another's tip once the goal is one commit that names every unit (ADR 0015 rule 1)."""
     lacking = None
     for ref in (MAIN, *goals):
         patches, merges = _git(repo, "cherry", ref, tip), _git(repo, "rev-list", "--merges", f"{ref}..{tip}")
@@ -105,10 +104,10 @@ def kept(repo: Path, tip: str, name: str, goals: list) -> bool:
     own = UNIT_BRANCH.match(name)
     if lacking is None or not own:
         return False
-    published = any(name in _git(repo, "log", "--format=%(trailers:key=Unit,valueonly)", f"{MAIN}..{ref}").stdout.split()
-                    for ref in goals if ref.startswith(f"{GOALS}{own[1]}-"))
+    named = {unit for ref in goals if ref.startswith(f"{GOALS}{own[1]}-")
+             for unit in _git(repo, "log", "--format=%(trailers:key=Unit,valueonly)", f"{MAIN}..{ref}").stdout.split()}
     door_made = _git(repo, "log", "--no-walk", "--no-merges", "--format=%H %(trailers:key=Unit,valueonly,separator=%x20)", *lacking)
-    return published and lacking <= {line.split()[0] for line in door_made.stdout.splitlines() if name in line.split()[1:]}
+    return name in named and lacking <= {line.split()[0] for line in door_made.stdout.splitlines() if named.intersection(line.split()[1:])}
 
 
 def verdict(repo: Path, tip: str, name: str, prs: dict, goals: list) -> tuple:

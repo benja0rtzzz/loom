@@ -29,6 +29,8 @@ from loom.contracts import (
     TriggerSpec,
 )
 
+from .parse_cache import parsed_once  # noqa: F401  (a fixture)
+
 NOW = datetime(2026, 7, 18, 12, 0, tzinfo=timezone.utc)
 
 

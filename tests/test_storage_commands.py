@@ -18,6 +18,7 @@ from loom.storage import ObjectiveStatus, SkipRecord, SqliteStorageBackend, Stat
 from loom.storage import sqlite_backend
 
 from .support import make_bundle
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 _T0 = datetime(2026, 10, 1, 12, 0, tzinfo=timezone.utc)
 

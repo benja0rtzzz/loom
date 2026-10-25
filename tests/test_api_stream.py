@@ -69,6 +69,7 @@ from loom.storage import (
 )
 
 from .support import envelope as _envelope, make_bundle, read_only_storage, status
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 _T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
 _POLL = 0.02  # fast, injected -- never the real-time module default

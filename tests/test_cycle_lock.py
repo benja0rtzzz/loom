@@ -3,14 +3,17 @@ process, is refused while another holds it, and the refusal names the holder.
 
 The cross-process tests use a real second process and no sleeps: the holder
 prints a line once it holds the lock and then blocks reading stdin, so the parent
-reads that line before it asks, and releases the holder by closing its stdin (or
-kills it, for the crash). What the lock guards is `run_cycle` itself, so the
-last tests ask a held store for a cycle by each path that runs one: a command, a
-host calling `run_cycle`, and `python -m loom.core`.
+reads that line before it asks. Importing Loom is most of what a process costs, so
+one such process serves the file (`other_process`: it takes the lock, lets it go and
+asks for it on a line each); the crash, which kills its holder, gets a process of its
+own. What the lock guards is `run_cycle` itself, so the last tests ask a held store for
+a cycle by each path that runs one: a command, a host calling `run_cycle`, and
+`python -m loom.core`.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -27,6 +30,8 @@ from loom.core.commands import CycleRunning
 from loom.storage import CycleLockUnavailable, cycle_lock
 
 from .test_core_commands import ACTOR, _Down, _rig, finance_bundle
+from .parse_cache import parsed_once  # noqa: F401  (a fixture)
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 _HOLDER = """
 import sys
@@ -38,22 +43,83 @@ with cycle_lock.hold(Path(sys.argv[1]), sys.argv[2]):
     sys.stdin.read()  # until the parent closes our stdin
 """
 
-_ASKER = """
-import sys
+_HELPER = """
+import json, sys
 from pathlib import Path
 from loom.storage import CycleRunning, cycle_lock
 
-try:
-    with cycle_lock.hold(Path(sys.argv[1]), sys.argv[2]):
-        print("held")
-except CycleRunning as exc:
-    print("refused", exc.cycle_id)
+held = {}
+for line in sys.stdin:  # until the parent closes our stdin
+    verb, db, cycle = json.loads(line)
+    if verb == "hold":
+        held[db] = cycle_lock.hold(Path(db), cycle)
+        held[db].__enter__()
+        print("held", flush=True)
+    elif verb == "release":
+        held.pop(db).__exit__(None, None, None)
+        print("released", flush=True)
+    else:
+        try:
+            with cycle_lock.hold(Path(db), cycle):
+                print("held", flush=True)
+        except CycleRunning as exc:
+            print("refused", exc.cycle_id, flush=True)
 """
 
 
+class _Hold:
+    """The lock another process holds for the block that made it: `release` lets it go sooner."""
+
+    def __init__(self, helper: _Helper, db_path: Path) -> None:
+        self._helper, self._db, self.held = helper, str(db_path), True
+
+    def release(self) -> None:
+        assert self._helper.say("release", self._db, "-") == "released"
+        self.held = False
+
+
+class _Helper:
+    """One process that holds and asks for the cycle lock when told to, a line each."""
+
+    def __init__(self) -> None:
+        self._proc = subprocess.Popen(
+            [sys.executable, "-c", _HELPER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        )
+
+    def say(self, verb: str, db_path: str, cycle_id: str) -> str:
+        self._proc.stdin.write(json.dumps([verb, db_path, cycle_id]) + "\n")
+        self._proc.stdin.flush()
+        return self._proc.stdout.readline().strip()  # blocks until the process has done it
+
+    @contextmanager
+    def holding(self, db_path: Path, cycle_id: str):
+        """The other process holding the cycle lock on `db_path` until the block ends or the test lets it go."""
+        assert self.say("hold", str(db_path), cycle_id) == "held"
+        hold = _Hold(self, db_path)
+        try:
+            yield hold
+        finally:
+            if hold.held:
+                hold.release()
+
+    def ask(self, db_path: Path, cycle_id: str) -> str:
+        return self.say("ask", str(db_path), cycle_id)
+
+    def close(self) -> None:
+        self._proc.stdin.close()
+        self._proc.wait()
+
+
+@pytest.fixture(scope="module")
+def other_process():
+    helper = _Helper()
+    yield helper
+    helper.close()
+
+
 @contextmanager
-def _other_process_holding(db_path: Path, cycle_id: str):
-    """A second process holding the cycle lock on `db_path` until the block ends or the test kills it."""
+def _doomed_holder(db_path: Path, cycle_id: str):
+    """A process of its own holding the cycle lock on `db_path`, for a test that kills it while it does."""
     proc = subprocess.Popen(
         [sys.executable, "-c", _HOLDER, str(db_path), cycle_id],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
@@ -65,13 +131,6 @@ def _other_process_holding(db_path: Path, cycle_id: str):
         if proc.poll() is None:
             proc.stdin.close()  # the child's read ends and it releases
         proc.wait()
-
-
-def _ask_from_another_process(db_path: Path, cycle_id: str) -> str:
-    done = subprocess.run(
-        [sys.executable, "-c", _ASKER, str(db_path), cycle_id], capture_output=True, text=True, check=True
-    )
-    return done.stdout.strip()
 
 
 def test_a_second_open_is_refused_in_process(tmp_path):
@@ -96,21 +155,20 @@ def test_the_same_cycle_passes_through(tmp_path):
         pass
 
 
-def test_another_process_holds_the_store(tmp_path):
+def test_another_process_holds_the_store(tmp_path, other_process):
     db = tmp_path / "s.sqlite3"
-    with _other_process_holding(db, "cycle-elsewhere") as holder:
+    with other_process.holding(db, "cycle-elsewhere") as holder:
         with pytest.raises(CycleRunning) as refused, cycle_lock.hold(db, "cycle-mine"):
             pass
         assert refused.value.cycle_id == "cycle-elsewhere"
-        holder.stdin.close()
-        holder.wait()
+        holder.release()
     with cycle_lock.hold(db, "cycle-mine"):  # it let go when it finished
         pass
 
 
-def test_a_pid_must_match_the_cycle_id(tmp_path):
+def test_a_pid_must_match_the_cycle_id(tmp_path, other_process):
     db = tmp_path / "s.sqlite3"
-    with _other_process_holding(db, "cycle-1"):
+    with other_process.holding(db, "cycle-1"):
         with pytest.raises(CycleRunning) as refused, cycle_lock.hold(db, "cycle-1"):
             pass  # the pass-through is for the process that holds the id, not for any caller naming it
         assert refused.value.cycle_id == "cycle-1"
@@ -190,23 +248,23 @@ async def test_without_fcntl_no_cycle_starts(tmp_path, monkeypatch):
     assert not any(p.name.endswith((".cycle-lock", ".cycle-id")) for p in storage.path.parent.iterdir())
 
 
-def test_a_crashed_holder_frees_the_store(tmp_path):
+def test_a_crashed_holder_frees_the_store(tmp_path, other_process):
     db = tmp_path / "s.sqlite3"
-    with _other_process_holding(db, "cycle-dead") as holder:
+    with _doomed_holder(db, "cycle-dead") as holder:
         holder.kill()
         holder.wait()
 
     with cycle_lock.hold(db, "cycle-alive"):  # the OS dropped the lock with the process
         # The dead holder's name is still in the file, but never offered: a refused caller
         # is told who holds the lock now.
-        assert _ask_from_another_process(db, "cycle-third") == "refused cycle-alive"
+        assert other_process.ask(db, "cycle-third") == "refused cycle-alive"
 
 
-async def test_command_refused_by_another_process(tmp_path):
+async def test_command_refused_by_another_process(tmp_path, other_process):
     transport = _Down()
     commands, storage, bundle = _rig(tmp_path, transport)
     registry, executor = commands._registry, commands._executor
-    with _other_process_holding(storage.path, "cycle-elsewhere"):
+    with other_process.holding(storage.path, "cycle-elsewhere"):
         with pytest.raises(CycleRunning) as by_command:
             await commands.run_now("k1", actor=ACTOR)
         with pytest.raises(CycleRunning) as by_host:
@@ -218,7 +276,7 @@ async def test_command_refused_by_another_process(tmp_path):
     assert (await commands.run_now("k1", actor=ACTOR)).error is None  # the key was still free
 
 
-async def test_scheduled_cycle_is_refused_too(tmp_path, monkeypatch, capsys):
+async def test_scheduled_cycle_is_refused_too(tmp_path, monkeypatch, capsys, other_process):
     """`python -m loom.core` over a held store exits 1 and names the running cycle."""
     store = tmp_path / "cli.sqlite3"
     bundle = finance_bundle(tmp_path / "inbox").model_copy(
@@ -227,7 +285,7 @@ async def test_scheduled_cycle_is_refused_too(tmp_path, monkeypatch, capsys):
     transport = _Down()
     monkeypatch.setattr("loom.core.__main__.load_bundle", lambda path: bundle)
     monkeypatch.setattr("loom.core.__main__.build_transport", lambda cfg: transport)
-    with _other_process_holding(store, "cycle-elsewhere"):
+    with other_process.holding(store, "cycle-elsewhere"):
         assert await _run("bundle.yaml") == 1
 
     err = capsys.readouterr().err

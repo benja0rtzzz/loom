@@ -24,6 +24,9 @@ from .devloop_support import (
 )
 from .doors import CHECKLIST, GOOD_VIEW, lane_template_for, outcome_text
 from .parse_cache import parsed_once  # noqa: F401  (a fixture)
+from .one_certificate import one_certificate  # noqa: F401  (a fixture)
+from .cheap_spawns import spawn_without_fork  # noqa: F401  (a fixture)
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 
 @pytest.fixture(scope="module")
@@ -281,6 +284,9 @@ def test_the_loop_from_line_to_held_pr(landing_world):
     body = json.loads(stub.view.read_text())["body"]
     assert body.startswith("Refs #2") and "Closes" not in body and "Outcome: findings=1 bounces=2 mutation=none" in body
     assert "Merge goal #2's PR #1, squashed?" in body and "the maintainer merges it squashed" in body.lower()
-    assert world.lane.remote("main") == main_before and world.lane.remote(GOAL_BRANCH) == tip  # no push to anything
+    folded = world.lane.remote(GOAL_BRANCH)  # the open door's one push, with lease: the branch is one commit now, the units' tree under the goal's message
+    assert world.lane.remote("main") == main_before and folded != tip and world.goal_commits() == [f"goal(#2): {GOAL_TITLE}"]
+    read = lambda *a: subprocess.run(["git", *a], cwd=world.lane.origin, capture_output=True, text=True, check=True).stdout.strip()  # noqa: E731
+    assert read("rev-parse", f"{folded}^{{tree}}") == read("rev-parse", f"{tip}^{{tree}}") and read("log", "-1", "--format=%(trailers:key=Unit,valueonly)", folded) == UNIT
     suite = [run for door in world.doors for run in door.suites]
     assert suite and "not tooling and not real_inference" in suite[0]["argv"]  # the land door ran the suite on main plus the goal branch

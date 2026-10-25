@@ -22,6 +22,8 @@ from .claude_code_support import (  # noqa: F401  (the fixtures)
     ADAPTER, PLUGIN, bare, dead_proxy_env, loom, mcp_here, mcp_session, needs_system_python, sink,
 )
 
+from .one_certificate import one_certificate  # noqa: F401  (a fixture)
+
 pytestmark = needs_system_python
 
 # tool: (required, {property: type}); the tools that write are the two with a readOnlyHint of false

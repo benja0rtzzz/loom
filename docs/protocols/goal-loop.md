@@ -9,7 +9,7 @@ progress, the `govlog.py` units table the state, and nothing here changes who la
 
 A sitting begins a run: `govlog.py run start --goal N` (the session is
 `$CLAUDE_CODE_SESSION_ID`). A new unit is refused until `unit verify` has run in this run,
-while it is paused or ended, and past one running worker when it is ahead of the weekly pace.
+and while it is paused or ended.
 `run stop --reason demo-ready|tripped|done` ends it on what the board and GitHub back, never
 on an assertion: demo-ready needs every unit closed and every checklist line ticked, tripped
 needs the efficiency check to have tripped (it logs the urgent escalation), done needs the
@@ -34,8 +34,9 @@ A crash never blocks.
 
 ## Efficiency check
 
-After each worker run, `govlog.py unit run <unit> --outcome landed|bounced|failed --minutes
-N [--signature "<what failed>"]`; `run status` prints the verdict. Stop the run (`run stop
+After each worker run, `govlog.py unit run <unit> --outcome landed|bounced|failed|limit --minutes
+N [--signature "<what failed>"]`; `limit` is a worker the plan's hard limit stopped: it ran, and
+counts against no check. `run status` prints the verdict. Stop the run (`run stop
 --reason tripped`, which logs one batched urgent escalation entry) when a unit bounces 3 times, a failure
 signature repeats 2 times, no checklist line lands in 4 worker runs, or a unit's minutes per
 checklist line pass 3x the goal's median (from 3 landed units). Runs before the sitting's
@@ -47,11 +48,11 @@ same attempt twice.
 Plan limits and context are readable only by the model, through the app: no hook has them.
 At the start of a run, before each spawn and after each worker report, run `govlog.py run
 limits --five-hour P --five-hour-reset T --weekly P --weekly-reset T --context P`. A run
-pauses at 5-hour 85%, weekly 90% or context 80%: spawn nothing, let workers checkpoint
-(`unit set`), and schedule one one-time task at the latest reset plus 5 minutes (a context
-pause: now plus 5) whose prompt is the exact text of `scripts/resume-prompt.md`. The pausing
-session never writes it: the file must be the committed text, and its hash is kept at the
-pause. A weekly reading ahead of the week's elapsed share runs one worker at a time.
+spends the plan to its hard limit and pauses only at 5-hour 100%, weekly 100% or context 80%:
+spawn nothing, let workers checkpoint (`unit set`), and schedule one one-time task at the
+latest reset plus 5 minutes (a context pause: now plus 5) whose prompt is the exact text of
+`scripts/resume-prompt.md`. The pausing session never writes it: the file must be the
+committed text, and its hash is kept at the pause.
 
 ## Resume
 

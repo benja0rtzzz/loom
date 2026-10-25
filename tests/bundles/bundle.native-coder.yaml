@@ -1,0 +1,90 @@
+# Loom bundle -- the NATIVE CODER: a worker that is Loom itself, not a coding CLI. The native harness (src/loom/harness/native.py)
+# hands it a task (a checklist line) as a `task` record on `inbox` and turns its cycles over one git worktree until the tests that cover
+# its change pass. It reads, searches, edits and tests only through the capabilities below, each through validate, approve and execute
+# (src/loom_devloop/native.py: the reference MCP file server's own tools held to the worktree, and `run_tests`). Nothing here commits or
+# pushes and no capability could: the harness stages the change from git when the drive ends. The model is the `inference` block, any
+# OpenAI-compatible service, its key <PROVIDER>_API_KEY in the environment and never in this file.
+name: native-coder
+schema_version: v1
+
+goal:
+  objectives:
+    tested: "m.green == 1"
+
+measures:
+  # The newest run_tests answer, 1 once the covering tests pass. It has a default: a model reasons only while an objective fails.
+  green: {aggregation: latest, field: fields.result.passed, filter: "type == 'action' && fields.method == 'run_tests' && fields.outcome == 'success'", default: 0}
+  # The task, shown in every prompt (no condition reads it): the memory window forgets a task older than its newest observations.
+  task: {aggregation: latest, field: fields.task, filter: "type == 'task'"}
+
+behavior:
+  directive: >-
+    You are a coding worker in one git worktree. Do the newest task with your file tools and make its tests pass. You cannot
+    commit or push: the change is staged when you finish.
+  principles:
+    - "Look before you change: list the folder and read the files you will edit. Paths are relative to the worktree's top folder."
+    - "Make the smallest change that does the task, with a test that fails without it. Edit a file in place; write a whole file only when it is new."
+    - "Run run_tests after each change: it runs the tests that cover your changed files and says what failed. You are done when it passes."
+    - "A refused or failed call says why; change the next call. Never touch .git or leave the worktree."
+    - "Every reply fills message, covers and mutation with where you stand; the last one, after run_tests passes, is your report."
+
+adapters:
+  - name: inbox
+    trigger: {mode: push}
+    normalize: {mode: passthrough, type_from: "$.kind"}
+
+memory: {policy: tiered, token_budget: 24000, hot: 40}
+
+capabilities:
+  - method: list_directory
+    risk: read_only
+    approval: auto
+    workspace: true
+    params_schema: {description: "List a folder of the worktree, a [FILE] or [DIR] line each; path '.' is the top folder.", type: object, properties: {path: {type: string}}, required: [path], additionalProperties: false}
+    handler: loom_devloop.native:files.list_directory
+  - method: search_files
+    risk: read_only
+    approval: auto
+    workspace: true
+    params_schema: {description: "Find files and folders by name under path: pattern is a glob on the path below it, as **/*.py for every Python file; excludePatterns skips globs like **/.venv/**.", type: object, properties: {path: {type: string}, pattern: {type: string}, excludePatterns: {type: array, items: {type: string}}}, required: [path, pattern], additionalProperties: false}
+    handler: loom_devloop.native:files.search_files
+  - method: read_text_file
+    risk: read_only
+    approval: auto
+    workspace: true
+    params_schema: {description: "Read a text file. Past 20000 characters the text is cut, so read a large file by its first or last lines.", type: object, properties: {path: {type: string}, head: {type: integer, minimum: 1}, tail: {type: integer, minimum: 1}}, required: [path], additionalProperties: false}
+    handler: loom_devloop.native:files.read_text_file
+  - method: edit_file
+    risk: mutating
+    approval: auto
+    workspace: true
+    params_schema: {description: "Edit a file in place: the first occurrence of each oldText, which must match the file's text, becomes its newText.", type: object, properties: {path: {type: string}, edits: {type: array, minItems: 1, items: {type: object, properties: {oldText: {type: string}, newText: {type: string}}, required: [oldText, newText], additionalProperties: false}}}, required: [path, edits], additionalProperties: false}
+    handler: loom_devloop.native:files.edit_file
+  - method: write_file
+    risk: mutating
+    approval: auto
+    workspace: true
+    params_schema: {description: "Write a whole file, replacing it if it exists. The folder must exist: create_directory first.", type: object, properties: {path: {type: string}, content: {type: string}}, required: [path, content], additionalProperties: false}
+    handler: loom_devloop.native:files.write_file
+  - method: create_directory
+    risk: mutating
+    approval: auto
+    workspace: true
+    params_schema: {description: "Create a folder, and the folders above it.", type: object, properties: {path: {type: string}}, required: [path], additionalProperties: false}
+    handler: loom_devloop.native:files.create_directory
+  - method: run_tests
+    risk: mutating
+    approval: auto
+    workspace: true
+    params_schema: {description: "Run the tests that cover your changed files, with no network. Takes no parameter.", type: object, properties: {}, additionalProperties: false}
+    handler: loom_devloop.native:run_tests
+
+# The report the dev loop's worker reads from the final reply: exactly these three, all required.
+output_schema:
+  fields:
+    message: {type: string, required: true, description: "What you changed and the test that proves it, in plain sentences."}
+    covers: {type: array, item_type: string, required: true, description: "The checklist lines of the task this change covers, each in the task's own words."}
+    mutation: {type: string, required: true, description: "The one edit that breaks your test, and the test that then fails."}
+
+inference: {provider: openrouter, model: openai/gpt-4o-mini, structured_output: prompt_fallback}
+limits: {max_calls: 60, window: 1d}

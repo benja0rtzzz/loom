@@ -9,7 +9,8 @@ caller today); or a coded capability handler a bundle names by dotted path
 (``files`` and ``children``, resolved at `Registry` build time via `Capability.handler` — see
 `src/loom/safety/registry.py`), which has exactly one caller by design but
 still isn't domain logic. ``git`` reads a harness's staged change for both harnesses
-(:mod:`loom.harness`).
+(:mod:`loom.harness`). ``mcp`` is the one bridge to MCP tool servers: a tool a server
+offers becomes a capability by its ``handler`` path.
 """
 
 from .claude_cli import (
@@ -23,6 +24,17 @@ from .claude_cli import (
 from .codex_cli import CodexCliError, CodexCliNotFound, CodexCliTimeout, CodexResult, run_codex
 from .files import FileAlreadyExists, FileToolError, PathEscapesDirectory, write_text_file
 from .git import GitError, NotAWorktree, require_worktree, staged_change
+from .mcp import (
+    McpError,
+    McpProtocolError,
+    McpRpcError,
+    McpServer,
+    McpServerDied,
+    McpServerNotFound,
+    McpTimeout,
+    McpToolError,
+    McpToolNotOffered,
+)
 
 __all__ = [
     "NESTED_SESSION_ENV_KEYS",
@@ -44,4 +56,13 @@ __all__ = [
     "NotAWorktree",
     "require_worktree",
     "staged_change",
+    "McpError",
+    "McpProtocolError",
+    "McpRpcError",
+    "McpServer",
+    "McpServerDied",
+    "McpServerNotFound",
+    "McpTimeout",
+    "McpToolError",
+    "McpToolNotOffered",
 ]

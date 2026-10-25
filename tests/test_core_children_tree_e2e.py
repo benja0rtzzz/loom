@@ -21,6 +21,9 @@ from loom.safety.registry import Registry
 from loom.storage import SqliteStorageBackend, read_lineage, workspace_dir
 
 from .children_support import REPORT, child_bundle, children_settled, model_app, parent_bundle, serving, spawn_capability, write_json  # noqa: F401  (a fixture)
+from .parse_cache import parsed_once  # noqa: F401  (a fixture)
+from .one_certificate import one_certificate  # noqa: F401  (a fixture)
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 pytestmark = pytest.mark.usefixtures("children_settled")  # every child these tests start is gone, with its work, when each ends
 

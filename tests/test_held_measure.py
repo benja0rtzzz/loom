@@ -25,6 +25,9 @@ from loom.storage import SqliteStorageBackend
 
 from .support import make_bundle, wire
 from .test_core_loop import _FakeEmbedder, _ScriptedTransport
+from .parse_cache import parsed_once  # noqa: F401  (a fixture)
+from .one_certificate import one_certificate  # noqa: F401  (a fixture)
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 FINANCE = Path(__file__).resolve().parent / "bundles" / "bundle.finance.yaml"
 _NOW = datetime(2026, 8, 13, 20, 0, tzinfo=timezone.utc)

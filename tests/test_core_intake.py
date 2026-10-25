@@ -32,6 +32,8 @@ from loom.util.time import now_utc
 from .support import wire
 from .test_core_commands import ACTOR, _Down, _Gated, commands_over, finance_bundle
 from .test_core_loop import _PURCHASE_TEXT, _ScriptedTransport, _FakeEmbedder
+from .parse_cache import parsed_once  # noqa: F401  (a fixture)
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 _AMOUNT_AND_MERCHANT = '{"amount": 45.0, "merchant": "Acme Corp"}'
 _CATALOG = {"transaction": {"id": "string", "amount": "number", "merchant": "string"}}

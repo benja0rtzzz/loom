@@ -23,6 +23,8 @@ from loom.inference import ClaudeCliTransport, CodexCliTransport, Message, Role,
 from loom.inference.codex import MIN_CODEX_SESSION_VERSION, MIN_CODEX_VERSION
 from loom.inference.transport import build_transport
 from loom.tools import CodexCliTimeout
+from .cheap_spawns import spawn_without_fork  # noqa: F401  (a fixture)
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 FAKE_CLAUDE = """#!/usr/bin/env python3
 import json, os, sys, time, uuid

@@ -26,6 +26,9 @@ from pathlib import Path
 
 import pytest
 
+from .cheap_spawns import spawn_without_fork  # noqa: F401  (a fixture)
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
+
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _TRACKER_SH = _REPO_ROOT / "scripts" / "tracker.sh"
 sys.path.insert(0, str(_REPO_ROOT / "scripts"))
@@ -213,10 +216,10 @@ def _fake_gh_env(tmp_path: Path, **extra: str) -> dict:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     gh = bin_dir / "gh"
-    gh.write_text("#!/usr/bin/env bash\nset -euo pipefail\n" + _FAKE_GH_SCRIPT, encoding="utf-8")
+    gh.write_text("#!/bin/bash\nset -euo pipefail\n" + _FAKE_GH_SCRIPT, encoding="utf-8")  # (no `env` in front of it: a second program to start for every call)
     gh.chmod(0o755)
     log = tmp_path / "calls.log"
-    env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_GH_LOG": str(log)}
+    env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_GH_LOG": str(log), "GH": str(gh)}  # (named in full: `spawn_without_fork` starts it without a fork)
     env.update(extra)
     return env
 
@@ -1499,6 +1502,15 @@ def test_gh_binary_follows_GH(tmp_path):
     r = _run(["edits", "7", "--count"], env={"FAKE_GH_LOG": env["FAKE_GH_LOG"], "GH": str(other)})
     assert r.returncode == 0, r.stderr
     assert r.stdout.strip() == "0"
+    assert any(c.startswith("api graphql") for c in _calls(tmp_path))
+
+
+def test_gh_is_found_on_path(tmp_path):
+    """With no GH named, the door runs the `gh` its PATH finds (the other cases name the stub, to be started the cheap way)."""
+    env = _fake_gh_env(tmp_path)
+    del env["GH"]
+    r = _run(["edits", "7", "--count"], env=env)
+    assert r.returncode == 0, r.stderr
     assert any(c.startswith("api graphql") for c in _calls(tmp_path))
 
 

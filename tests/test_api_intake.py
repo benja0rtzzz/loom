@@ -25,6 +25,8 @@ from .test_api_commands import _client
 from .test_core_commands import _Down, _Gated, commands_over
 from .test_core_intake import _AMOUNT_AND_MERCHANT, _rig, _second_connection, push_bundle, sale
 from .test_core_loop import _ScriptedTransport
+from .parse_cache import parsed_once  # noqa: F401  (a fixture)
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 _COLUMNS = ["source", "id", "type", "timestamp", "fields", "tags", "extracted", "unextracted", "cycle_id"]
 

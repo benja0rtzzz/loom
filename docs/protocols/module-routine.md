@@ -3,8 +3,7 @@
 The maintainer approves a goal's spec, ratifies ADRs, watches its demo and reads one plain
 report; tests and mechanical gates sit between, and the maintainer judges direction, never
 code (ADR 0015). Workers code in unit worktrees and stage; only the governor writes GitHub. A
-goal has one branch and one PR: each unit is **one commit** on it covering
-checklist lines of its goal issue, and the PR, opened when every line is ticked, is
+goal has one branch and one PR: each unit is **one commit** on it until the PR folds them into one; the PR, opened when every line is ticked, is
 squash-merged at demo acceptance into one commit. Binding with this file: CLAUDE.md and `judge-protocol.md`.
 
 ## Roles
@@ -47,8 +46,8 @@ keep it. `docs/modules/README.md` indexes them.
   a goal opened for them, and `pr-open.sh` refuses the rest. That goal carries the `gates`
   label, which the governor sets when it files the goal (`tracker.sh create goal … --label gates`)
   and only the maintainer adds later. A goal whose spec changes the schema is filed with it too.
-- **Findings and follow-ups are checklist lines on the goal issue**, never issues; there is no tracker.
-- **Governor docs batch per conversation** into one unit of a goal; trivial doc
+- **Findings and follow-ups are checklist lines on the goal issue**, never issues.
+- **Governor docs batch per conversation** into one unit; trivial doc
   fixes ride along with the next related unit.
 
 ## Issues and bodies
@@ -131,7 +130,7 @@ the governor struck. `review --for maintainer` is the sitting's brief, and `govl
 The same file holds each worker's resume checkpoint, the `units` table: a worker
 runs `govlog.py unit set <unit> ...` after every step, and `unit close`
 ends a row, `unit drop` one never published. A row is disposable: the work
-lives on the branch and worktree. `goal-loop.md` holds the rest of a run.
+lives on the branch and worktree.
 
 ## The unit flow
 
@@ -183,18 +182,18 @@ lives on the branch and worktree. `goal-loop.md` holds the rest of a run.
    shows there): one reviewer per unit, whatever its size, reading the diff and the checklist
    lines it covers. It posts nothing; a finding the governor confirms, or a break, bounces
    to the same worker, which stages the fix, and the governor republishes with `pr-open.sh <N> --amend`
-   (the unit's commit is replaced, the later ones stay). A unit gets one review, never a re-review:
+   (the unit's commit is replaced, the later ones stay; after the PR opens, its one commit takes the fix). A unit gets one review, never a re-review:
    after a bounce the governor checks each fix's named test and mutation. A unit that needs a
    review stays `published` until the governor records its outcome (`unit set <unit> --review clean`,
    or `--review bounced --status bounced`; a republished fix is `--status published --head-sha <the
-   fix>`), and `unit close` ends it. The governor counts the findings it
-   confirmed into the outcome as `findings=`, and breaks something the worker did not. It amends itself,
+   fix>`), and `unit close` ends it. The governor amends itself,
    from the unit's worktree, only when the fix is about 15 lines or fewer, makes no design choice
    and touches no path of a class in `scripts/danger.py`, and `scripts/govlog.py` records it.
 4. **Landing** is decided by code alone, from what the goal's units touch.
    - **Open:** once every checklist line is ticked and every unit closed, `scripts/pr-open.sh <N>
-     --open` opens the goal PR (refused while a line is unticked); it always says `Refs #N`, and the
-     maintainer's demo runs on its branch. `govlog.py unit pr --goal <N> --pr <PR>` records it.
+     --open` opens the goal PR (refused while a line is unticked); it always says `Refs #N`, folds the branch into one commit with the goal's description, and the
+     maintainer's demo runs on its branch. After that a fix is amended into it, with lease; a second commit or a lost lease is refused.
+     `govlog.py unit pr --goal <N> --pr <PR>` records it.
    - **Ask:** a decision question is one plain sentence a non-coder can answer yes or no, like
      "raises the tooling budget from 170 s to 200 s". Code asks one for: decision text, the words of
      `DESIGN.md`, `docs/decisions/`, `connectors/CLAUDE.md` or the charters
@@ -239,7 +238,7 @@ decision question as its one sentence (or a recorded Question, Context as plain 
 Options with cost, Recommendation), what the reviews found, then what the loop learned.
 A critical stop, or every running unit blocked on a question, goes out at once.
 
-Every goal ends with one structured line, which `pr-land.sh` writes into the PR
+Every goal ends with one structured line `pr-land.sh` writes into the PR
 body (`--record` too), so outcomes are queried, not reconstructed from prose:
 
 ```

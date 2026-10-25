@@ -1,14 +1,13 @@
 """pr_open — the one door for a goal's work to reach its branch on origin, and for the goal's PR to open.
 
 Run through scripts/pr-open.sh (the name scripts/tracker-guard.sh denies raw `gh pr create` for) from a unit's worktree. A unit is one
-commit: the staged change, committed with its suite and mutation as trailer lines (`Unit: <its branch>` finds it again), put on
-the tip of the goal's branch `goal/<N>-<slug>` (a goal's first unit makes it from main) and pushed with --force-with-lease; no PR opens.
-The covered checklist lines are ticked on the goal issue through tracker.sh and the unit's review verdict is printed (scripts/danger.py
-over that unit's diff alone). `--amend` replaces the unit's commit and replays the ones above it. `--open` opens the goal's PR once, when
-every line is ticked, with a generated body: `Refs #N`, what Loom now does (the checklist), the goal issue's `## Decided` lines, a
-`## Decision` slot for the landing's lines, one Verified line; nothing per unit, so an amend leaves the body alone. pr-land.sh squash-merges
-that body as main's one commit, the Decided lines read from the issue again.
-A header the diff contradicts is refused, and so is a unit that touches how we work unless the goal carries the `gates` label.
+commit: the staged change, committed with its suite and mutation as trailer lines (`Unit: <its branch>` finds it again), put on the tip of
+the goal's branch `goal/<N>-<slug>` (a goal's first unit makes it from main) and pushed with --force-with-lease; no PR opens. The covered
+checklist lines are ticked through tracker.sh and the unit's review verdict (scripts/danger.py over its diff alone) is printed. `--amend`
+replaces the unit's commit and replays the ones above it. `--open` folds the branch into one commit, the goal's description and a `Unit:` line
+each, and opens the goal's PR once, when every line is ticked, with a generated body that pr-land.sh squash-merges as main's one commit. Then
+an `--amend` folds the fix into that commit; a PR opened with several, or a goal commit with units above it, is folded by the amend and pushed once with the
+fix (ADR 0015 rule 1). A header the diff contradicts is refused, and so is a unit that touches how we work unless the goal carries the `gates` label.
 """
 
 from __future__ import annotations
@@ -42,9 +41,9 @@ USAGE = """usage:
     --suite:       the result of the tests run on the change (the landing runs the full suite), e.g. "212 passed".
     --mutation:    the one change that made your main test fail, and the test.
     --covers:      a checklist line of the goal issue this unit finishes (up to 8), whole or its start; an --amend needs none.
-    --amend:       rework a bounced unit: replace its commit on the goal branch, keep the commits above it.
+    --amend:       rework a bounced unit: replace its commit, keep the ones above it (once the PR is open: fold the fix into its one commit).
     The written parts (--covers, the commit body) are capped together in words (MAX_WRITTEN_WORDS, above).
-  pr-open.sh <issue-number> --open     open the goal's PR, once, when every checklist line is ticked; its body is generated.
+  pr-open.sh <issue-number> --open     fold the goal's branch into one commit and open its PR, once, when every line is ticked.
 """
 
 
@@ -172,12 +171,16 @@ class UnitCommit:
     unit: str = ""
     suite: str = ""
     mutation: str = ""
+    goal: str = ""  # the goal's one commit has `Goal:` and a `Unit:` line each, not Suite and Mutation
+    names: tuple[str, ...] = field(default=(), compare=False)
+    message: str = field(default="", compare=False, repr=False)
 
 
 def unit_commit(sha: str, message: str) -> UnitCommit:
     trailers = trailers_of(message)
     first = lambda key: next((value for name, value in trailers if name == key), "")  # noqa: E731
-    return UnitCommit(sha, header_of(message), first("Unit"), first("Suite"), first("Mutation"))
+    return UnitCommit(sha, header_of(message), first("Unit"), first("Suite"), first("Mutation"), first("Goal"),
+                      tuple(value for name, value in trailers if name == "Unit"), message)
 
 
 def slug_of(title: str) -> str:
@@ -238,8 +241,7 @@ def pick(tasks: list[Task], cover: str, number: str) -> Task:
 
 
 def with_ticks(body: str, covers: list[str], number: str) -> tuple[str, list[str]]:
-    """The body with each covered line's box ticked, and the text of those ticked now: only boxes change, so the tracker door
-    takes the edit as the one exempt from the cap."""
+    """The body with each covered line's box ticked, and the text of those ticked now: only boxes change (the tracker's exempt edit)."""
     tasks, lines = checklist(body), body.split("\n")
     now = [t for t in {t.at: t for t in (pick(tasks, cover, number) for cover in covers)}.values() if not t.ticked]
     for task in now:
@@ -269,8 +271,7 @@ def gates_refusal(paths: list[str], labels: list[str], issue: str, beyond: tuple
 
 
 def remote_goal(shell: Shell, number: str) -> tuple[str, str] | None:
-    """(branch, tip) of the goal's branch on origin, whatever slug it was made with, None before a first unit; origin's main and that
-    branch are fetched."""
+    """(branch, tip) of the goal's branch on origin, whatever its slug, None before a first unit; origin's main and that branch are fetched."""
     done = shell.git("ls-remote", "--heads", "origin", f"refs/heads/goal/{number}-*")
     if done.returncode:
         raise Refusal("could not list origin's branches.")
@@ -295,7 +296,7 @@ class Where(NamedTuple):
     goal: str
     tip: str  # "" before a goal's first unit
     target: str  # the ref a first publish lands on: the goal's tip, else main's
-    mine: UnitCommit | None  # the unit's commit on the branch, for an --amend
+    mine: UnitCommit | None  # for an --amend, the unit's commit on the branch, or the goal's one commit
 
 
 def goal_pr(shell: Shell, goal: str, number: str) -> dict | None:
@@ -315,7 +316,8 @@ def locate(args: Args, shell: Shell, issue: Issue, unit: str) -> Where:
     if (opened := goal_pr(shell, goal, args.issue)) and not args.amend:
         raise Refusal(f"goal #{args.issue} is demo-ready: every line is ticked and its PR #{opened['number']} is open, so no new unit is published "
                       "(an --amend reworks one).")
-    units = [u for u in (read_units(shell, tip) if tip else []) if u.unit == unit]
+    all_units = read_units(shell, tip) if tip else []
+    units = [u for u in all_units if unit in u.names]  # the goal's commit names every unit it folded, not only its first
     if not args.amend:
         if units:
             raise Refusal(f"unit '{unit}' is already on {goal} ({units[0].sha[:7]}).\n  Reworking a bounced unit is: stage the fix, then rerun with --amend.")
@@ -325,13 +327,32 @@ def locate(args: Args, shell: Shell, issue: Issue, unit: str) -> Where:
         return Where(goal, tip, target, None)
     if not tip:
         raise Refusal(f"--amend: origin holds no branch for goal #{args.issue}, so unit '{unit}' has no commit to rework.")
+    if one := folded(all_units, args.issue) or (fold(shell, issue, args.issue, goal, tip, all_units) if opened or any(u.goal for u in units) else None):
+        return Where(goal, tip, target, one)  # (a PR opened with several commits, or a goal commit with units above it: folded here, pushed with the fix)
     if len(units) != 1:
         raise Refusal(f"--amend: {goal} holds {len(units)} commits of unit '{unit}'; an --amend replaces exactly one.")
     return Where(goal, tip, target, units[0])
 
 
+def fold(shell: Shell, issue: Issue, number: str, goal: str, tip: str, units: list[UnitCommit]) -> UnitCommit:
+    """The branch's tree as one commit on its fork from main (ADR 0015 rule 1), made here and pushed by the caller; a commit the door did not make is refused."""
+    door_made(units, goal, number)
+    body = compose_goal_body(number, [t.text for t in checklist(issue.body)], decided_of(issue.body)).split("\n\n## Decision\n", 1)[0]
+    text = f"goal(#{number}): {issue.title}\n\n{body}\n\n" + "".join(f"Unit: {n}\n" for n in dict.fromkeys(n for u in units for n in u.names)) + f"Goal: {number}"
+    sha = need(shell.git("commit-tree", need(shell.git("rev-parse", f"{tip}^{{tree}}")), "-p", need(shell.git("merge-base", f"origin/{MAIN}", tip)), "-m", text))
+    return unit_commit(sha, text)
+
+
+def push_lease(shell: Shell, goal: str, tip: str, ref: str, where: Path | str = ".") -> None:
+    """`ref` to origin's goal branch only while it is still at `tip`: a push that got there first stays, and nothing changes."""
+    pushed = shell.git("-C", str(where), "push", "--quiet", f"--force-with-lease=refs/heads/{goal}:{tip}", "origin", f"{ref}:refs/heads/{goal}")
+    if pushed.returncode:
+        relay(Proc(0, "", pushed.stdout + pushed.stderr))
+        raise Refusal(f"could not push {goal}: origin moved since I read it, or refused. Nothing was pushed; rerun.")
+
+
 def rebuild(shell: Shell, scratch: Scratch, unit: str, where: Where, commit: str) -> str:
-    """`commit` cherry-picked onto the target, or folded into the unit's commit with the ones above replayed (--amend): a conflict refuses."""
+    """`commit` cherry-picked onto the target, or folded into the unit's commit (the ones above replayed) or the goal's one: a conflict refuses."""
     goal, tip, target, mine = where
     scratch.add(mine.sha if mine else target)
     git = lambda *a: shell.git("-C", str(scratch.wt), *a)  # noqa: E731
@@ -346,7 +367,11 @@ def rebuild(shell: Shell, scratch: Scratch, unit: str, where: Where, commit: str
         applied(git("cherry-pick", "--ff", commit), f"onto {target}")
         return need(git("rev-parse", "HEAD"))
     if shell.git("diff", "--quiet", f"{commit}^", commit).returncode:  # the fix has a change to fold in
-        applied(git("cherry-pick", "-n", commit), f"onto its commit {mine.sha[:7]} on {goal}")
+        applied(git("cherry-pick", "-n", commit), f"onto the commit {mine.sha[:7]} on {goal}")
+    if mine.goal:  # the goal's one commit: the fix in its tree, this unit among its `Unit:` lines
+        kept = lf(mine.message).rstrip("\n")
+        text = kept if unit in mine.names else f"\nUnit: {unit}\nGoal: ".join(kept.rpartition("\nGoal: ")[::2])
+        return need(git("commit-tree", need(git("write-tree")), "-p", f"{mine.sha}^", "-m", text))
     ran(git("commit", "--quiet", "--amend", "--allow-empty", "-C", commit))
     unit_tip = need(git("rev-parse", "HEAD"))
     if mine.sha != tip:
@@ -369,9 +394,9 @@ def publish(args: Args, shell: Shell) -> None:
     check_written(args.covers, change_of(message))  # before gh or origin are asked anything
     issue = read_issue(shell, args.issue)
     with_ticks(issue.body, args.covers, args.issue)  # a covered line the issue does not hold refuses here, before anything is pushed
-    where = locate(args, shell, issue, unit)
     composed = compose_message(message, args, unit)
     check_composed(composed)
+    where = locate(args, shell, issue, unit)  # (a PR opened with several commits is folded here, after every refusal that needs no origin)
 
     scratch = Scratch(shell, "pr-open.")
     try:
@@ -380,17 +405,15 @@ def publish(args: Args, shell: Shell) -> None:
         ran(shell.git("commit", "--quiet", "--allow-empty", "-F", str(scratch.dir / "message.txt")))
         try:
             unit_tip = rebuild(shell, scratch, unit, where, need(shell.git("rev-parse", "HEAD")))
-            read = shell.danger("--base", f"{unit_tip}^", "--head", unit_tip, cwd=scratch.wt)
-            touched = shell.git("-C", str(scratch.wt), "diff", "--name-only", "--no-renames", "-z", f"{unit_tip}^", unit_tip)
+            one = where.mine and where.mine.goal  # the verdict is over the fix alone, under the worker's header: the goal's has no type
+            base = where.mine.sha if one else f"{unit_tip}^"
+            read = shell.danger("--base", base, "--head", unit_tip, *(["--subject", header_of(message)] if one else []), cwd=scratch.wt)
+            touched = shell.git("-C", str(scratch.wt), "diff", "--name-only", "--no-renames", "-z", base, unit_tip)
             if read.returncode or touched.returncode:
                 raise Refusal("could not read the unit's diff (scripts/danger.py, git diff).")
             signals = read_signals(read.stdout.rstrip("\n"))
-            gates_refusal([path for path in touched.stdout.split("\0") if path], issue.labels, args.issue, shell.beyond(scratch.wt, f"{unit_tip}^", unit_tip))
-            pushed = shell.git("-C", str(scratch.wt), "push", "--quiet", f"--force-with-lease=refs/heads/{where.goal}:{where.tip}",
-                               "origin", f"HEAD:refs/heads/{where.goal}")
-            if pushed.returncode:
-                relay(Proc(0, "", pushed.stdout + pushed.stderr))
-                raise Refusal(f"could not push {where.goal}: origin moved since I read it, or refused. Nothing was pushed; rerun.")
+            gates_refusal([path for path in touched.stdout.split("\0") if path], issue.labels, args.issue, shell.beyond(scratch.wt, base, unit_tip))
+            push_lease(shell, where.goal, where.tip, unit_tip if one else "HEAD", scratch.wt)
         except (Refusal, Failed, RuntimeError):
             shell.git("reset", "--quiet", "--soft", before)
             raise
@@ -417,10 +440,19 @@ def decided_of(body: str) -> list[str]:
     return [line.rstrip() for line in tracker.section(body, ("decided",)) if tracker.states(line)]
 
 
+def folded(units: list[UnitCommit], number: str) -> UnitCommit | None:  # the goal's one commit, when the branch is nothing else
+    return units[0] if len(units) == 1 and units[0].goal == number else None
+
+
+def door_made(units: list[UnitCommit], goal: str, number: str) -> None:
+    if bad := next((u for u in units if not (u.unit and ((u.suite and u.mutation) or u.goal == number))), None):
+        raise Refusal(f"commit {bad.sha[:7]} '{bad.subject}' on {goal} carries no Unit, Suite and Mutation lines: "
+                      "every commit of a goal branch comes through this door.")
+
+
 def compose_goal_body(number: str, texts: list[str], decided: list[str]) -> str:
-    """The goal PR's body, generated once, and nothing in it per unit: `Refs`, never `Closes` (the goal closes at demo acceptance),
-    what Loom now does, the real decisions (`## Decided`, the issue's lines, none when it holds none), `## Decision` for the landing's
-    lines alone (pr-land.sh's slot), and the one Verified line it fills. pr-land.sh reads the issue's Decided lines again when it lands."""
+    """The goal PR's body, once, nothing per unit: `Refs`, never `Closes` (the goal closes at demo acceptance), what Loom now does, the real
+    decisions (`## Decided`), `## Decision` for the landing's lines alone and the one Verified line pr-land.sh fills."""
     ruled = "## Decided\n" + "".join(f"{line}\n" for line in decided) + "\n" if decided else ""
     return (f"Refs #{number}\n\n## What Loom now does\n" + "\n".join(f"- {text}" for text in texts)
             + f"\n\n{ruled}## Decision\n{LANDING_SLOT}\n\n## Verified\n{VERIFIED_SLOT}")
@@ -437,21 +469,22 @@ def open_goal(args: Args, shell: Shell) -> None:
                       + "\n".join(f"  - {line[:120]}" for line in left) + "\n  The goal's PR opens when every line is ticked.")
     found = remote_goal(shell, number)
     goal, tip = found or (f"goal/{number}-{slug_of(issue.title)}", "")
-    if pr := goal_pr(shell, goal, number):
+    pr, units = goal_pr(shell, goal, number), (read_units(shell, tip) if found else [])
+    if pr and folded(units, number):
         raise Refusal(f"goal #{number}'s PR is already open: #{pr.get('number')} (open) {pr.get('url')}\n  Its body was generated once, when it opened.")
     if not found:
         raise Refusal(f"origin holds no branch for goal #{number}: no unit has been published.")
-    units = read_units(shell, tip)
-    for u in units:
-        if not (u.unit and u.suite and u.mutation):
-            raise Refusal(f"commit {u.sha[:7]} '{u.subject}' on {goal} carries no Unit, Suite and Mutation lines: "
-                          "every commit of a goal branch comes through this door.")
     if not units:
         raise Refusal(f"{goal} holds no unit commit.")
     body = compose_goal_body(number, [task.text for task in tasks], decided_of(issue.body))
     if found := closing(body):
         raise Refusal(f"goal #{number}'s checklist or Decided lines say '{found}', and GitHub would close that issue when the goal merges: say `Refs #N`.")
-    ran(shell.gh("pr", "create", "--base", MAIN, "--head", goal, "--title", f"goal(#{number}): {issue.title}", "--body", body))
+    if not folded(units, number):  # a PR opened with several commits is folded, and stays the PR
+        one = fold(shell, issue, number, goal, tip, units)
+        push_lease(shell, goal, tip, one.sha)
+        pr_door.emit(sys.stdout, f"pr-open: folded the {len(units)} commit(s) of {goal} into one, {one.sha[:7]}.\n")
+    if not pr:
+        ran(shell.gh("pr", "create", "--base", MAIN, "--head", goal, "--title", f"goal(#{number}): {issue.title}", "--body", body))
 
 
 def main(argv: list[str] | None = None, shell: Shell | None = None) -> int:

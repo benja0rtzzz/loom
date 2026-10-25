@@ -54,8 +54,14 @@ def test_every_gate_test_is_classed():
     imported = {f"tests/{name}.py" for p in pins
                 for name in re.findall(r"^from \.(?: import )?(\w+)", (_REPO_ROOT / p).read_text(encoding="utf-8"), re.M)}
     helpers = sorted(h for h in imported if (_REPO_ROOT / h).is_file() and not h.startswith("tests/test_"))
-    shared = {"tests/support.py"}  # a shared product and gate helper: its gate-relevant changes are caught by the tooling tests it triggers
+    # shared product and gate helpers: support.py's gate-relevant changes are caught by the tooling tests it triggers; the three the dev loop's handler test imports are
+    # also imported by product tests, which classing them as how we work would hold behind the gates label; so are the fixtures that make a file cheaper
+    shared = {"tests/support.py", "tests/children_support.py", "tests/devloop_support.py", "tests/parse_cache.py", "tests/tmp_dirs.py", "tests/one_certificate.py",
+              "tests/cheap_spawns.py"}
     assert {"tests/doors.py", *shared} <= set(helpers), "the detection found no helper: it is broken"
+    product = (p for p in sorted((_REPO_ROOT / "tests").glob("test_*.py")) if f"tests/{p.name}" not in pins)
+    used = {f"tests/{name}.py" for p in product for name in re.findall(r"^from \.(?: import )?(\w+)", p.read_text(encoding="utf-8"), re.M)}
+    assert sorted(shared - used) == [], "a shared helper is imported by no product test: class it as how we work in scripts/danger.py"
     assert [h for h in helpers if h not in shared and "how we work" not in danger.touches(h)] == [], "add each helper to the how-we-work class in scripts/danger.py"
 
 

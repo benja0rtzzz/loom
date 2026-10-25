@@ -30,7 +30,9 @@ from .test_core_commands import (
     ACTOR, PROPOSES, _Down, _Gated, _Revoked, _rig, commands_over, finance_bundle,
 )
 from .test_core_loop import _extraction_adapter_config, _pending_envelope, _PendingExtractionAdapter, _ScriptedTransport
-from .test_cycle_lock import _other_process_holding
+from .test_cycle_lock import other_process  # noqa: F401  (a fixture)
+from .parse_cache import parsed_once  # noqa: F401  (a fixture)
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 
 _WIRE_KEYS = {
@@ -182,7 +184,7 @@ def _served(monkeypatch, tmp_path, transport):
     return bundle, folder, served["app"]
 
 
-async def test_server_runs_a_cycle_when_ready(tmp_path, monkeypatch):
+async def test_server_runs_a_cycle_when_ready(tmp_path, monkeypatch, other_process):
     transport = _Down()
     bundle, folder, app = _served(monkeypatch, tmp_path, transport)
     db = folder / f"{bundle.name}.sqlite3"
@@ -199,7 +201,7 @@ async def test_server_runs_a_cycle_when_ready(tmp_path, monkeypatch):
         assert [r.cycle_id for r in reader.query_cycle_records()] == [first.json()["cycle_id"]]
         reader.close()
 
-        with _other_process_holding(db, "cycle-elsewhere"):  # a cycle in another process
+        with other_process.holding(db, "cycle-elsewhere"):  # a cycle in another process
             refused = await client.post("/cycles", json={"key": "k2"})
             resent = await client.post("/cycles", json={"key": "k1"})
         assert refused.status_code == 409 and "cycle-elsewhere" in refused.json()["detail"]

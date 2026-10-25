@@ -35,6 +35,7 @@ from loom.inference.embeddings import Embedder, EmbeddingsUnavailable
 from loom.storage import ObjectiveStatus, StatsFidelity
 
 from .support import make_bundle, wire
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 _NOW = datetime(2026, 8, 2, 12, 0, 0, tzinfo=timezone.utc)
 _ACTOR = Principal(id="scheduler", kind=PrincipalKind.schedule, roles=[], authenticated=True)

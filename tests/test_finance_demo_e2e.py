@@ -39,6 +39,8 @@ from loom.storage import ObjectiveStatus, SqliteStorageBackend, workspace_dir
 
 from .support import mlx_lm_importable
 from .test_core_loop import _ScriptedTransport
+from .parse_cache import parsed_once  # noqa: F401  (a fixture)
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _BUNDLE_PATH = _REPO_ROOT / "tests" / "bundles" / "bundle.finance.yaml"

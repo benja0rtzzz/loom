@@ -261,6 +261,116 @@ def test_stop_without_gh_stays_unverified(tmp_path):
     refused(result, "gh could not read issue")
 
 
+# --- malformed gh output reads as no answer, never a crash ------------------------------------------------------------------
+
+
+def gh_prints(tmp_path: Path, payload: bytes) -> dict:
+    """A gh that exits 0 and prints `payload` to every call: what a gh cut short, or a proxy in its way, leaves behind."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    stub = tmp_path / "gh"
+    stub.write_text('#!/bin/sh\nexec cat "${0%/*}/gh-says"\n')
+    stub.chmod(0o755)
+    (tmp_path / "gh-says").write_bytes(payload)
+    return {"GH": str(stub), **_calibrate(tmp_path)}
+
+
+_VIEW, _LIST = b'{"headRefName":"goal/214-the-board","state":"OPEN"}\n', b'[{"number":7,"state":"OPEN"},{"number":8,"state":"MERGED"}]\n'
+# one case per way an answer is no answer, for a verb that answers an object and one that answers an array
+_MALFORMED = {"view": [b"", b"<html>502 Bad Gateway</html>", b'{"state": "\xff\xfe"}', b"[]", b'"rate limited"', b"42", b"null"],
+              "list": [b"", b"<html>502 Bad Gateway</html>", b'[{"number": "\xff\xfe"}]', b'{"message": "Bad credentials"}', b'"rate limited"']}
+
+
+@pytest.mark.parametrize("verb, payload", [(verb, said) for verb, payloads in _MALFORMED.items() for said in payloads],
+                         ids=lambda v: v if isinstance(v, str) else repr(v)[:28])
+def test_malformed_gh_output_is_unavailable(tmp_path, monkeypatch, verb, payload):
+    monkeypatch.setenv("GH", gh_prints(tmp_path, payload)["GH"])
+    with pytest.raises(govloop.Unavailable):
+        govloop.gh_json(["pr", verb, "7", "--json", "state"], tmp_path)
+
+
+@pytest.mark.parametrize("verb, whole", [("view", _VIEW), ("list", _LIST)])
+def test_a_cut_gh_answer_is_unavailable(tmp_path, monkeypatch, verb, whole):
+    """gh killed or its pipe cut at any byte leaves a prefix of its answer: the whole answer reads, no shorter one does."""
+    monkeypatch.setenv("GH", gh_prints(tmp_path, whole)["GH"])
+    assert govloop.gh_json(["pr", verb, "7"], tmp_path) == json.loads(whole)
+    for size in range(len(whole.rstrip())):
+        monkeypatch.setattr(govloop.subprocess, "run", lambda *a, _out=whole[:size].decode(), **k: subprocess.CompletedProcess(a, 0, _out, ""))
+        with pytest.raises(govloop.Unavailable):
+            govloop.gh_json(["pr", verb, "7"], tmp_path)
+
+
+@pytest.mark.parametrize("raised", [subprocess.TimeoutExpired("gh", 60), FileNotFoundError("gh"), PermissionError("gh")], ids=["a hang", "no gh", "not allowed"])
+def test_a_gh_that_cannot_run_is_unavailable(monkeypatch, tmp_path, raised):
+    def run(*args, **kwargs):
+        raise raised
+    monkeypatch.setattr(govloop.subprocess, "run", run)
+    with pytest.raises(govloop.Unavailable):
+        govloop.gh_json(["pr", "view", "7"], tmp_path)
+
+
+def test_a_revoked_credential_is_unavailable(tmp_path, monkeypatch):
+    stub = tmp_path / "gh"
+    stub.write_text('#!/bin/sh\necho "HTTP 401: Bad credentials (https://api.github.com/graphql)" >&2\nexit 4\n')
+    stub.chmod(0o755)
+    monkeypatch.setenv("GH", str(stub))
+    with pytest.raises(govloop.Unavailable, match="Bad credentials"):
+        govloop.gh_json(["pr", "view", "7"], tmp_path)
+
+
+@pytest.mark.parametrize("payload", [b'{"state": "OPEN"', b'{"state": "\xff"}', b'"rate limited"'], ids=["cut short", "not UTF-8", "a string"])
+def test_a_caller_survives_malformed_gh(tmp_path, monkeypatch, payload):
+    """The callers that crashed on it: the Stop hook's read of the goal issue (silent), a goal-end stop, the goal PR's record
+    and the report each refuse with their own words."""
+    log = Log(tmp_path)
+    env = gh_prints(tmp_path, payload)
+    ready(log)
+    closed(log, "A")
+    refused(record_pr(log, tmp_path, env), "gh could not read PR #7, so it stays unverified")
+    refused(log.run("report", "--goal", "214", env=env), "gh could not list the pull requests")
+    refused(log.run("run", "stop", "--goal", "214", "--reason", "done", "--repo", str(tmp_path), env=env), "gh could not read issue")
+    assert runs(log)[0]["state"] == "active" and rows(log, "SELECT pr FROM units") == [(None,)]
+    monkeypatch.setenv("GH", env["GH"])
+    with closing(sqlite3.connect(log.db)) as conn:
+        conn.row_factory = sqlite3.Row
+        assert govloop.handoff(conn, "214", tmp_path) == ("", [])
+
+
+# well-formed JSON that is not the shape gh gives: an array of non-objects, or an object with a field of the wrong type
+WRONG_LISTS = [b"[1]", b"[null]", b'["x"]', b'[{"body": 5}]', b'[{"state": ["OPEN"]}]', b'[{"number": "7"}]', b'[{"labels": "x"}]', b'[{"labels": ["x"]}]',
+               b'[{"labels": [{"id": 1}]}]']
+_WRONG_VIEWS = [b'{"body": 5}', b'{"headRefName": ["goal/214-the-board"]}', b'{"labels": {"name": "x"}}']
+
+
+@pytest.mark.parametrize("verb, payload", [("list", p) for p in WRONG_LISTS] + [("view", p) for p in _WRONG_VIEWS], ids=lambda v: v if isinstance(v, str) else repr(v)[:30])
+def test_a_wrong_shape_is_unavailable(tmp_path, monkeypatch, verb, payload):
+    monkeypatch.setenv("GH", gh_prints(tmp_path, payload)["GH"])
+    with pytest.raises(govloop.Unavailable, match="wrong shape"):
+        govloop.gh_json(["pr", verb, "7", "--json", "state"], tmp_path)
+
+
+def test_the_shape_gh_gives_is_read(tmp_path, monkeypatch):
+    """A null field, a label with more than its name and a field this check does not type are all read."""
+    listed = b'[{"number": 7, "state": "OPEN", "body": null, "labels": [{"id": 1, "name": "needs-maintainer"}], "commits": [{"oid": "a"}]}]'
+    monkeypatch.setenv("GH", gh_prints(tmp_path, listed)["GH"])
+    assert govloop.gh_json(["pr", "list"], tmp_path) == json.loads(listed)
+    monkeypatch.setenv("GH", gh_prints(tmp_path / "view", b'{"state": "OPEN", "body": "", "headRefName": "goal/214-x"}')["GH"])
+    assert govloop.gh_json(["pr", "view", "7"], tmp_path)["headRefName"] == "goal/214-x"
+
+
+@pytest.mark.parametrize("payload", WRONG_LISTS, ids=repr)
+def test_the_report_refuses_a_wrong_shape(tmp_path, payload):
+    """goal_prs and the report's groups index into every PR: a list that is no list of PRs ends the report, not crashes it."""
+    refused(Log(tmp_path).run("report", "--goal", "214", env=gh_prints(tmp_path / "gh", payload)), "gh could not list the pull requests")
+
+
+@pytest.mark.parametrize("payload", _WRONG_VIEWS, ids=repr)
+def test_a_stop_refuses_a_wrong_issue(tmp_path, payload):
+    log = Log(tmp_path)
+    ready(log)
+    refused(log.run("run", "stop", "--goal", "214", "--reason", "done", "--repo", str(tmp_path), env=gh_prints(tmp_path / "gh", payload)), "gh could not read issue")
+    assert runs(log)[0]["state"] == "active"
+
+
 def test_stops_that_the_board_backs(tmp_path):
     log = Log(tmp_path)
     log.ok("run", "start", "--goal", "214", "--session", "s")
@@ -566,8 +676,8 @@ def limits(log: Log, repo: Path, *readings: str, goal: str = "214"):
 
 
 @pytest.mark.parametrize(("flag", "percent", "action"), [
-    ("--five-hour", 84, "within"), ("--five-hour", 85, "PAUSE"),
-    ("--weekly", 89, "within"), ("--weekly", 90, "PAUSE"),
+    ("--five-hour", 85, "within"), ("--five-hour", 99, "within"), ("--five-hour", 100, "PAUSE"),
+    ("--weekly", 90, "within"), ("--weekly", 99, "within"), ("--weekly", 100, "PAUSE"),
     ("--context", 79, "within"), ("--context", 80, "PAUSE"),
 ])
 def test_each_limit_trips_at_its_number(tmp_path, prompt_repo, flag, percent, action):
@@ -585,11 +695,11 @@ def test_a_pause_resumes_after_the_reset(tmp_path, prompt_repo):
     log = Log(tmp_path)
     log.ok("run", "start", "--goal", "214", "--session", "s")
     reset = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(hours=2)
-    result = limits(log, prompt_repo, "--five-hour", "90", "--five-hour-reset", zulu(reset))
+    result = limits(log, prompt_repo, "--five-hour", "100", "--five-hour-reset", zulu(reset))
     resume_at = zulu(reset + timedelta(minutes=5))
     assert f"for {resume_at} whose prompt is the exact text of" in result.stdout
     (run,) = runs(log)
-    assert (run["state"], run["resume_at"], run["reason"]) == ("paused", resume_at, "five-hour 90% >= 85%")
+    assert (run["state"], run["resume_at"], run["reason"]) == ("paused", resume_at, "five-hour 100% >= 100%")
     (entry,) = log.entries()
     assert (entry["kind"], entry["ref"]) == ("blocker", "#214") and resume_at in entry["summary"]
 
@@ -598,11 +708,11 @@ def test_two_limits_wait_for_the_later_reset(tmp_path, prompt_repo):
     log = Log(tmp_path)
     log.ok("run", "start", "--goal", "214", "--session", "s")
     weekly = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(days=3)
-    limits(log, prompt_repo, "--five-hour", "86", "--five-hour-reset", later(hours=1),
-           "--weekly", "95", "--weekly-reset", zulu(weekly), "--context", "10")
+    limits(log, prompt_repo, "--five-hour", "100", "--five-hour-reset", later(hours=1),
+           "--weekly", "100", "--weekly-reset", zulu(weekly), "--context", "10")
     (run,) = runs(log)
     assert run["resume_at"] == zulu(weekly + timedelta(minutes=5))
-    assert run["reason"] == "five-hour 86% >= 85%, weekly 95% >= 90%"
+    assert run["reason"] == "five-hour 100% >= 100%, weekly 100% >= 100%"
 
 
 def test_a_context_pause_resumes_in_five(tmp_path, prompt_repo):
@@ -613,42 +723,18 @@ def test_a_context_pause_resumes_in_five(tmp_path, prompt_repo):
     assert timedelta(minutes=4) < stamp - datetime.now(timezone.utc) <= timedelta(minutes=5)
 
 
-def test_ahead_of_pace_runs_one_worker(tmp_path, prompt_repo):
+def test_no_pace_cap_on_a_weekly_lead(tmp_path, prompt_repo):
     log = Log(tmp_path)
     ready(log)
     unit(log, "U1")
-    # 6 of 7 days left: 14% of the week is gone, and 40% is used.
-    assert "ahead of the weekly pace" in limits(log, prompt_repo, "--weekly", "40", "--weekly-reset",
-                                                later(days=6)).stdout
-    assert runs(log)[0]["max_workers"] == 1
-    refused(log.run("unit", "set", "U2", *_UNIT), "ahead of the weekly pace: 1 worker(s) running, the cap is 1")
-    log.ok("unit", "set", "U1", "--step", "1/3")  # a worker's own checkpoint is no spawn
-    # 3 of 7 days left: 57% of the week is gone, and 40% is used: back on pace.
-    assert "within" in limits(log, prompt_repo, "--weekly", "40", "--weekly-reset", later(days=3)).stdout
-    assert runs(log)[0]["max_workers"] is None
+    # 6 of 7 days left: 14% of the week is gone, and 99% is used: far ahead of an even pace.
+    said = limits(log, prompt_repo, "--weekly", "99", "--weekly-reset", later(days=6)).stdout
+    assert "within every limit" in said and "pace" not in said and "worker" not in said
     unit(log, "U2")
-
-
-def test_a_partial_reading_keeps_the_pace(tmp_path, prompt_repo):
-    log = Log(tmp_path)
-    ready(log)
-    unit(log, "U1")
-    limits(log, prompt_repo, "--weekly", "40", "--weekly-reset", later(days=6))  # ahead: 14% of the week is gone
-    for reading in (["--context", "10"], ["--five-hour", "10", "--five-hour-reset", later(hours=2)]):
-        assert "one worker at a time" in limits(log, prompt_repo, *reading).stdout  # no weekly figure: the cap stands
-        assert runs(log)[0]["max_workers"] == 1
-        refused(log.run("unit", "set", "U2", *_UNIT), "ahead of the weekly pace: 1 worker(s) running")
-    limits(log, prompt_repo, "--weekly", "40", "--weekly-reset", later(days=3))  # a weekly reading is what lifts it
-    assert runs(log)[0]["max_workers"] is None
-
-
-def test_a_silent_worker_is_no_worker(tmp_path, prompt_repo):
-    log = Log(tmp_path)
-    ready(log)
-    unit(log, "U1")
-    limits(log, prompt_repo, "--weekly", "40", "--weekly-reset", later(days=6))
-    log.sql("UPDATE units SET updated_at = '2020-01-01T00:00:00Z'")  # its worker died with a restart
-    unit(log, "U2")
+    unit(log, "U3")
+    (run,) = runs(log)
+    assert run["state"] == "active" and "max_workers" not in run
+    assert "worker" not in log.ok("run", "--help").stdout
 
 
 def test_a_pause_forbids_new_spawns(tmp_path, prompt_repo):
@@ -748,6 +834,55 @@ def test_an_urgent_entry_stops_the_resume(tmp_path, prompt_repo):
 
 def _resume(log: Log, repo: Path, n: int = 1):
     return log.run("run", "resume", "--repo", str(repo), "--session", f"s{n}")
+
+
+def test_a_hard_limit_pause_resumes(tmp_path, prompt_repo):
+    log = Log(tmp_path)
+    ready(log)
+    limits(log, prompt_repo, "--weekly", "100", "--weekly-reset", later(days=3))
+    refused(log.run("unit", "set", "U1", *_UNIT), "the run is paused until")
+    refused(_resume(log, prompt_repo), "the pause lasts until")  # the reset has not come
+    log.sql("UPDATE runs SET resume_at = '2020-01-01T00:00:00Z' WHERE state = 'paused'")
+    assert "automatic resume 1" in _resume(log, prompt_repo).stdout
+    log.ok("unit", "verify")
+    unit(log, "U1")
+
+
+def test_cut_off_workers_keep_resuming(tmp_path, prompt_repo):
+    """The plan's hard limit ends a window with a worker still running, window after window: each cut-off worker is
+    recorded as `limit`, which is a worker that ran, so the next pause is no idle resume and the run resumes again."""
+    log = Log(tmp_path)
+    ready(log)
+    unit(log, "U1")
+    for n in (1, 2):
+        paused = limits(log, prompt_repo, "--five-hour", "100", "--five-hour-reset", later(hours=2))
+        assert "PAUSE" in paused.stdout and "has tripped" not in paused.stdout
+        log.sql("UPDATE runs SET resume_at = '2020-01-01T00:00:00Z' WHERE state = 'paused'")
+        assert f"automatic resume {n})" in _resume(log, prompt_repo, n).stdout
+        finished(log, "U1", "limit")  # the worker was cut off again before it reported
+    assert not tripped(log)
+
+
+def test_limit_stops_trip_no_check(tmp_path):
+    log = Log(tmp_path)
+    ready(log)
+    _baseline(log)
+    for name in ("U1", "U2"):
+        unit(log, name)
+    for name in ("U1", "U2", "U1", "U2", "U1"):  # one signature five times, no line landing, 600 minutes a unit
+        finished(log, name, "limit", minutes=600)
+    assert not tripped(log)
+    finished(log, "U1", "failed", signature="boom")  # the stops swallow no real failure
+    assert "failure signature 'boom' seen 2 times" in finished(log, "U2", "failed", signature="boom").stdout
+
+
+def test_a_limit_stop_takes_no_signature(tmp_path):
+    log = Log(tmp_path)
+    unit(log, "U1")
+    refused(log.run("unit", "run", "U1", "--outcome", "limit", "--minutes", "5", "--signature", "x"), "takes no --signature")
+    assert rows(log, "SELECT count(*) FROM worker_runs") == [(0,)]
+    finished(log, "U1", "limit")
+    assert rows(log, "SELECT outcome, signature FROM worker_runs") == [("failed", govloop.LIMIT_STOPPED)]
 
 
 def test_a_run_keeps_resuming_until_the_demo(tmp_path, prompt_repo):
@@ -1330,7 +1465,8 @@ def stop(log: Log, tmp_path: Path, reason: str = "done", prs: list | None = [_PR
     """`run stop` in the checkout `repo` (default: tmp_path) with a gh that knows the goal's issue and, unless `prs`
     is None, its pull requests."""
     issue = {"done": {"state": "CLOSED", "body": ""}, "demo-ready": {"state": "OPEN", "body": "- [x] a\n"}}.get(reason)
-    env = _gh(tmp_path, **({"issue_view": issue} if issue else {}), **({} if prs is None else {"pr_list": prs}))
+    views = {f"pr_view_{pr['number']}": {"commits": pr.get("commits", [])} for pr in prs or [] if "number" in pr}  # a PR's commits are asked for alone
+    env = _gh(tmp_path, **({"issue_view": issue} if issue else {}), **({} if prs is None else {"pr_list": prs}), **views)
     return log.ok("run", "stop", "--goal", "214", "--reason", reason, "--repo", str(repo or tmp_path), env=env)
 
 

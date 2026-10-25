@@ -67,6 +67,8 @@ from loom.storage import (
 from loom.util.time import from_utc_iso
 
 from .support import make_bundle
+from .parse_cache import parsed_once  # noqa: F401  (a fixture)
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 
 def _bundle(measures: dict[str, MeasureSpec], **overrides) -> Bundle:

@@ -45,12 +45,13 @@ KEPT = f"(({CARRIED}) OR ({WAITING}))"
 
 # The maintainer's numbers (goal-loop.md); tests/test_goal_docs.py keeps that text in step.
 BOUNCES, SAME_SIGNATURE, DRY_RUNS, COST_FACTOR, BASELINE = 3, 2, 4, 3, 3  # the efficiency check
-LIMITS = {"five-hour": 85, "weekly": 90, "context": 80}  # percent used that pauses a run
+LIMITS = {"five-hour": 100, "weekly": 100, "context": 80}  # percent used that pauses a run: a plan window's is its hard limit
 WINDOWS = {"five-hour": timedelta(hours=5), "weekly": timedelta(days=7)}  # a plan window's length
 RESUME_DELAY = timedelta(minutes=5)  # a resume is the window's reset plus this
 FRESH = timedelta(minutes=45)  # a running unit silent for longer may have lost its worker to a restart
 CHAIN = 5  # Stop-hook continuations in a row before the turn is allowed to end
 RESUME_PROMPT = "scripts/resume-prompt.md"
+LIMIT_STOPPED = "stopped by the plan's hard limit"  # the signature of a failed worker run the plan, not its work, ended
 STOP_REASONS = ("demo-ready", "tripped", "done")
 NO_PROGRESS = "no worker ran since the last automatic resume: another would only repeat it"
 FIT_CHECK_SECONDS = 600  # a bound on the goal-end check of the harm fit, which reads rows from the code-index database
@@ -107,7 +108,6 @@ def waiting(conn, project: str | None = None) -> list:
 _RULES = (
     ("paused_has_resume", "(state = 'paused') = (resume_at IS NOT NULL AND prompt_sha IS NOT NULL)",
      "a paused run records its resume time and the resume prompt's hash"),
-    ("one_worker_minimum", "max_workers IS NULL OR max_workers >= 1", "--workers must be at least 1"),
     ("signature_iff_failed", "(outcome = 'landed') = (signature IS NULL)",
      "a bounced or failed run needs --signature (what went wrong, a few words), and a landed run takes none"),
     ("lines_positive", "lines >= 1", "a unit covers at least one checklist line"),
@@ -132,13 +132,11 @@ CREATE TABLE runs (
     prompt_sha   TEXT,
     auto_resumes INTEGER NOT NULL DEFAULT 0,
     worker_runs_at_resume INTEGER,
-    max_workers  INTEGER,
     verified_at  TEXT,
     chain        INTEGER NOT NULL DEFAULT 0,
     last_digest  TEXT,
     updated_at   TEXT NOT NULL,
-    CONSTRAINT paused_has_resume CHECK ({_SQL['paused_has_resume']}),
-    CONSTRAINT one_worker_minimum CHECK ({_SQL['one_worker_minimum']})
+    CONSTRAINT paused_has_resume CHECK ({_SQL['paused_has_resume']})
 )"""
 # What a worker run cost and how it ended: the efficiency check reads only this table.
 WORKER_RUNS = f"""
@@ -201,7 +199,8 @@ def efficiency(conn: sqlite3.Connection, goal: str) -> list:
     resuming again would repeat a resume that did nothing."""
     rows = conn.execute("SELECT * FROM worker_runs WHERE master_issue = ? ORDER BY id", (goal,)).fetchall()
     run = conn.execute("SELECT started_at, state, worker_runs_at_resume FROM runs WHERE goal = ?", (goal,)).fetchone()
-    recent = [r for r in rows if run is None or r["ended_at"] >= run["started_at"]]
+    ran = [r for r in rows if r["signature"] != LIMIT_STOPPED]  # a limit-stopped worker is a worker that ran, and no check's failure
+    recent = [r for r in ran if run is None or r["ended_at"] >= run["started_at"]]
     why = [f"unit {u} bounced {n} times" for u, n in sorted(
         Counter(r["unit"] for r in recent if r["outcome"] == "bounced").items()) if n >= BOUNCES]
     why += [f"failure signature {s!r} seen {n} times" for s, n in sorted(
@@ -213,7 +212,7 @@ def efficiency(conn: sqlite3.Connection, goal: str) -> list:
             and len(rows) <= run["worker_runs_at_resume"]:
         why.append(NO_PROGRESS)
     spent: dict = {}  # unit -> [minutes, lines, landed]
-    for r in rows:
+    for r in ran:
         entry = spent.setdefault(r["unit"], [0, r["lines"], False])
         entry[0] += r["minutes"]
         entry[1] = r["lines"]
@@ -321,8 +320,8 @@ def fit_finding(code: int | None, output: str) -> str | None:
 def limits(conn, goal: str, readings: dict, resets: dict, prompt_sha, now: datetime) -> dict:
     """The budget breaker. `readings` are percentages the governor read from the app (a subset of
     LIMITS), `resets` the window reset times; nothing here reads usage itself. A reading at its
-    limit pauses the run until the latest reset plus RESUME_DELAY; a weekly reading ahead of the
-    week's elapsed share caps the run at one worker, and one without it leaves the cap as it was."""
+    limit pauses the run until the latest reset plus RESUME_DELAY, and a plan window's limit is its hard
+    100%: a run spends the plan, with no earlier pause and no cap on its workers."""
     for name, percent in readings.items():
         if not 0 <= percent <= 100:
             raise Refused(f"--{name} is a percentage between 0 and 100, got {percent}")
@@ -345,12 +344,7 @@ def limits(conn, goal: str, readings: dict, resets: dict, prompt_sha, now: datet
         except sqlite3.IntegrityError as exc:
             raise refusal(exc) from exc
         return {"action": "pause", "why": why, "resume_at": stamp(resume_at), "stuck": efficiency(conn, goal)}
-    cap = run["max_workers"]  # a reading without the weekly figure leaves the pace state as it was
-    if "weekly" in readings:
-        ahead = readings["weekly"] > 100 * (1 - (resets["weekly"] - now) / WINDOWS["weekly"])
-        cap = 1 if ahead else None
-        conn.execute("UPDATE runs SET max_workers = ?, updated_at = ? WHERE goal = ?", (cap, stamp(now), goal))
-    return {"action": "one-worker" if cap else "ok"}
+    return {"action": "ok"}
 
 
 def resume(conn, session: str, prompt_sha: str, urgent: int, now: datetime) -> tuple:
@@ -406,7 +400,7 @@ def mark_verified(conn, now: datetime) -> None:
     conn.execute("UPDATE runs SET verified_at = ? WHERE state = 'active'", (stamp(now),))
 
 
-def admit(conn, goal: str, now: datetime):
+def admit(conn, goal: str):
     """Why a NEW unit of the goal may not be spawned now (None: it may). A goal with no run is
     not governed. The units table is the one place a spawn is recorded, so the refusal lives here."""
     run = conn.execute("SELECT * FROM runs WHERE goal = ?", (goal,)).fetchone()
@@ -418,10 +412,6 @@ def admit(conn, goal: str, now: datetime):
         return f"the run ended ({run['reason']}): only the maintainer's sitting begins another"
     if run["verified_at"] is None:
         return "run `scripts/govlog.py unit verify` first: a run reconciles the board with GitHub before it spawns"
-    live = [r for r in open_units(conn, goal) if r["status"] == "running" and now - parse(r["updated_at"]) <= FRESH]
-    if run["max_workers"] is not None and len(live) >= run["max_workers"]:
-        return (f"ahead of the weekly pace: {len(live)} worker(s) running, the cap is {run['max_workers']}"
-                " (`run limits` lifts it once the pace allows)")
     return None
 
 
@@ -571,15 +561,25 @@ def _git(path: Path, *args: str):
 
 
 def gh_json(args: list, cwd: Path):
-    """`gh <args>` parsed; $GH names the binary, as the doors' tests substitute it."""
+    """`gh <args>` parsed ($GH names the binary, as the doors' tests substitute it): an array of objects for a `list` verb, else one object, each field of the type gh gives it (null is absent) and each label an
+    object with a name. Unavailable when gh cannot run, fails, or prints what is not UTF-8, not JSON or not that shape, so a caller reads malformed output as no answer and never crashes on it."""
+    types = {"number": int, "title": str, "state": str, "body": str, "createdAt": str, "headRefName": str, "headRefOid": str, "labels": list}
     try:
-        done = subprocess.run([os.environ.get("GH", "gh"), *args], cwd=cwd, capture_output=True, text=True,
-                              timeout=60)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        done = subprocess.run([os.environ.get("GH", "gh"), *args], cwd=cwd, capture_output=True, text=True, timeout=60)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:  # a ValueError is output UTF-8 cannot decode
         raise Unavailable(str(exc))
     if done.returncode != 0:
         raise Unavailable(done.stderr.strip() or f"gh exited {done.returncode}")
-    return json.loads(done.stdout or "null")
+    try:
+        found = json.loads(done.stdout or "null")
+    except ValueError as exc:
+        raise Unavailable(f"gh gave malformed JSON ({exc})")
+    if not isinstance(found, list if "list" in args[:2] else dict) or not all(
+            isinstance(item, dict) and all(v is None or isinstance(v, types.get(k, object)) for k, v in item.items())
+            and all(isinstance(label, dict) and isinstance(label.get("name"), str) for label in item.get("labels") or [])
+            for item in (found if isinstance(found, list) else [found])):
+        raise Unavailable("gh gave an answer of the wrong shape")
+    return found
 
 
 def main_checkout(path: Path) -> Path:

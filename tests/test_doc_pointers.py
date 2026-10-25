@@ -14,11 +14,14 @@ false-positive failure on ordinary prose is not.
 from __future__ import annotations
 
 import ast
+import functools
 import re
 from glob import glob
 from pathlib import Path
 
 import pytest
+
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _DESIGN_MD = _REPO_ROOT / "DESIGN.md"
@@ -55,13 +58,19 @@ def _design_headings():
     return {int(n) for n in _DESIGN_HEADING.findall(text)}
 
 
+@functools.cache
+def _body(path):
+    """The top level of a Python file, read once: the decision records name tests of the same few files again and again."""
+    return ast.parse(path.read_text(encoding="utf-8")).body
+
+
 def _node_exists(root, node_id):
     """`tests/x.py::Class::test_y` names a file that defines each name in turn."""
     file_part, *names = node_id.split("::")
     path = root / file_part
     if not (path.suffix == ".py" and path.is_file()):
         return False
-    scope = ast.parse(path.read_text(encoding="utf-8")).body
+    scope = _body(path)
     for name in names:
         found = [
             node

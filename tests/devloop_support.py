@@ -659,6 +659,11 @@ def issue_record(body: str, number: int = 2) -> dict[str, Any]:
     return _github_tap()._issue(issue_item(number, GOAL_TITLE, body))
 
 
+def pull_record(head_ref: str, state: str = "open", number: int = 7) -> dict[str, Any]:
+    """The pull request record the GitHub tap emits, as a push to the events adapter takes it (its `kind` is the type)."""
+    return {**_github_tap()._pull(pull_item(number, head_ref, state=state), None), "id": f"pull_request:{number}", "kind": "pull_request", "at": records.stamp()}
+
+
 # --- rigs for the handlers, each in this process ---------------------------------------------------------------------------------------------
 
 def gh_stub(root: Path, body: str = "the goal's body") -> Path:

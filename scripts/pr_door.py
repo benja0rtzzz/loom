@@ -1,10 +1,8 @@
 """The parts both PR doors share: a refusal, the one place a door starts a process, and how a PR body is read.
 
-scripts/pr-open.sh and scripts/pr-land.sh are wrappers that run scripts/pr_open.py and scripts/pr_land.py, where
-every decision of a door is a function that tests/test_pr_open.py and tests/test_pr_land.py call in-process. A door
-starts a process (gh, git, uv, another script) only through `Shell.run`, so a test hands it a Shell whose `run`
-answers from memory; the process tests (tests/test_pr_doors.py) keep what only a process shows. Stdlib only, Python
-3.11+ (the wrappers ask uv for it).
+The wrappers pr-open.sh and pr-land.sh run pr_open.py and pr_land.py, where every decision is a function that tests/test_pr_open.py
+and tests/test_pr_land.py call in-process. A door starts a process only through `Shell.run`, so a test hands it a Shell whose `run`
+answers from memory (tests/test_pr_doors.py keeps what only a process shows). Stdlib only, Python 3.11+ (the wrappers ask uv for it).
 """
 
 from __future__ import annotations

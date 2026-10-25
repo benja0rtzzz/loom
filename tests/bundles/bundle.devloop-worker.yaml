@@ -1,7 +1,9 @@
 # Loom bundle -- the DEV LOOP, a worker: a child of bundle.devloop.yaml, one per unit (spawned and bounced under the unit's tag).
 # It takes a task or a bounce as observations and proposes `work` once; the handler (src/loom_devloop/worker.py) makes the unit's
-# worktree, runs a Claude Code harness there with Loom's plugin loaded, and reports to the parent: unit, session, changed paths,
-# final message, usage. The harness writes only in the worktree and never commits or pushes. The model here only copies a record.
+# worktree, has a harness work there, and reports to the parent: unit, session, changed paths, final message, usage. The harness never
+# commits or pushes. The model here only copies a record. The handler names the harness: `loom_devloop.worker:work` is Claude Code
+# with Loom's plugin loaded; `loom_devloop.worker:native.<coder>` is the native worker, Loom's own driver over the bundle
+# `bundle.<coder>.yaml` beside this loop's (its `inference` block is its model). Swapping is that one line, nothing else.
 name: devloop-worker
 schema_version: v1
 

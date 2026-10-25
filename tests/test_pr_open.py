@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from .doors import (CHECKLIST, GOAL, PR_URL, REAL, Lane, Memory, ScriptedLane, Stub, clean_env, git as _git, issue_body,
+from .doors import (CHECKLIST, GOAL, ISSUE_TITLE, PR_URL, REAL, Lane, Memory, ScriptedLane, Stub, clean_env, git as _git, issue_body,
                     lane_template_for, outcome_text as _outcome, run_door, worktrees as _worktrees)
 
 pytestmark = pytest.mark.tooling
@@ -366,6 +366,16 @@ def test_the_decided_lines_are_read_as_typed():
             "-\n<!-- a comment -->\n\n## Done\n- not this\n")
     assert pr_open.decided_of(body) == ["- keeps `\\n` and C:\\dir as typed", "- see #12 for why", "  - an indented one"]
     assert pr_open.decided_of("## Why\nw\n") == [] and pr_open.decided_of("") == []
+
+
+def test_a_goal_commit_names_its_units():
+    """The goal's one commit has a `Unit:` line for each unit and its `Goal:`: a branch of that commit alone is the folded shape,
+    and no unit commit is."""
+    found = pr_open.unit_commit("a" * 40, "goal(#38): Doors\n\nRefs #38\n\nUnit: a\nUnit: b\nGoal: 38\n")
+    assert (found.subject, found.goal, found.names, found.suite) == ("goal(#38): Doors", "38", ("a", "b"), "")
+    assert pr_open.folded([found], "38") is found and pr_open.folded([found], "39") is None and pr_open.folded([found, found], "38") is None
+    unit = pr_open.unit_commit("b" * 40, pr_open.compose_message(_MSG, pr_open.Args("38", suite="s", mutation="m"), "u"))
+    assert pr_open.folded([unit], "38") is None and pr_open.folded([], "38") is None
 
 
 # --- the arguments, with no repository --------------------------------------------------------------------
@@ -1216,8 +1226,8 @@ def test_open_refuses_an_unreadable_pr_list(lane):
 
 
 def test_an_amend_leaves_the_body_alone(lane):
-    """Nothing in the body is per unit, so a bounced unit's rework reaches the unit's commit and not the PR: the body is the one
-    --open wrote, byte for byte, and no edit of it is spent."""
+    """Nothing in the body is per unit, so a bounced unit's rework reaches the goal's one commit and not the PR: the body is the one
+    --open wrote, byte for byte, and no edit of it is spent. The commit keeps its goal header: the fix's message is the unit's."""
     _opened(lane)
     before, old = json.loads(lane.stub.view.read_text())["body"], lane.goal_log("%H")[0]
     lane.checkout("a")
@@ -1226,7 +1236,7 @@ def test_an_amend_leaves_the_body_alone(lane):
     result = lane.run("38", "--msg-file", str(lane.msg), "--suite", "13 passed", "--mutation", "a second break", "--amend")
     assert result.returncode == 0, result.stderr
     assert json.loads(lane.stub.view.read_text())["body"] == before
-    assert lane.goal_log("%H")[0] != old and lane.goal_log()[0] == "feat(#38): a, reworked" and "amended unit 'a'" in result.stdout
+    assert lane.goal_log("%H")[0] != old and lane.goal_log() == [f"goal(#38): {ISSUE_TITLE}"] and "amended unit 'a'" in result.stdout
     assert ("pr", "edit") not in lane.stub.verbs() and ("pr", "view") not in lane.stub.verbs(), "the body is neither read nor written"
 
 
@@ -1241,6 +1251,422 @@ def test_an_amend_after_open_spends_no_edit(lane, spent):
     result = lane.publish("--amend")
     assert result.returncode == 0, result.stderr
     assert not [c for c in lane.stub.calls()[asked:] if c[:2] in (["pr", "edit"], ["api", "graphql"])], "no edit is made, none is counted"
+
+
+# --- one commit per goal PR: opening folds the branch, a fix is amended into it ---------------------------------
+
+
+_UNITS = ["a", "b", "m", "k", "t1", "t2"]  # the units of the `world`, in publish order
+
+
+def _one_commit(lane) -> str:
+    """The goal's branch on origin is one commit: its sha."""
+    (sha,) = lane.goal_log("%H")
+    return sha
+
+
+def _ready(world, tmp_path) -> Lane:
+    """A copy of the `world` whose goal issue has every line ticked, as the units left it: ready to open."""
+    lane = world.fork(tmp_path)
+    lane.stub.set_issue(body=issue_body((True, True, True)))
+    return lane
+
+
+def _folded_message(units=_UNITS, titled=f"goal(#38): {ISSUE_TITLE}") -> str:
+    return (f"{titled}\n\nRefs #38\n\n## What Loom now does\n" + "\n".join(f"- {line}" for line in CHECKLIST)
+            + "\n\n" + "".join(f"Unit: {name}\n" for name in units) + "Goal: 38")
+
+
+def _pushes(lane) -> list[list[str]]:
+    return [argv for argv in lane.memory.ran if "push" in argv]
+
+
+def _leased_on_the_goal(lane, tip: str) -> None:
+    """Main is never pushed to, and the goal's branch only with the lease on the tip the door read."""
+    for push in _pushes(lane):
+        assert f"--force-with-lease=refs/heads/{GOAL}:{tip}" in push and "--force" not in push and "-f" not in push
+        assert push[-1].endswith(f":refs/heads/{GOAL}") and not any("main" in arg for arg in push[push.index("origin"):])
+
+
+def test_open_folds_into_one_commit(world, tmp_path):
+    """Six unit commits become one on the goal's fork from main, with the same tree: the goal's header and description, a `Unit:` line
+    for each unit, and the lease on the tip it read. The PR is made over that branch, and no box or issue edit comes with it."""
+    lane = _ready(world, tmp_path)
+    units, files, boxes = lane.goal_log("%H"), lane.goal_files(), lane.stub.boxes()
+    tree, fork, main = (_git(["rev-parse", f"{GOAL}^{{tree}}"], lane.origin), _git(["merge-base", "main", GOAL], lane.origin), lane.remote("main"))
+    result = lane.run("38", "--open")
+    assert result.returncode == 0, result.stderr
+    sha = _one_commit(lane)
+    assert sha not in units and _git(["rev-parse", f"{sha}^"], lane.origin) == fork and _git(["rev-parse", f"{sha}^{{tree}}"], lane.origin) == tree
+    assert lane.goal_files() == files and lane.goal_log("%B") == [_folded_message()]
+    assert _git(["log", "-1", "--format=%(trailers:key=Unit,valueonly,separator=%x20)", sha], lane.origin) == " ".join(_UNITS), "git reads each unit"
+    assert result.stdout.splitlines()[0] == f"pr-open: folded the 6 commit(s) of {GOAL} into one, {sha[:7]}." and PR_URL in result.stdout
+    assert _created(lane)["--head"] == GOAL and lane.stub.verbs().count(("pr", "create")) == 1
+    assert len(_pushes(lane)) == 1 and lane.remote("main") == main and lane.stub.boxes() == boxes and _edits(lane) == 0
+    _leased_on_the_goal(lane, units[-1])
+    _clean(lane)
+
+
+def test_a_goal_of_one_unit_folds_too(lane, real_git):
+    """The PR shows the goal's description, never the one unit's message."""
+    lane.stub.set_issue(body=issue_body(lines=CHECKLIST[:1]))
+    lane.start("only")
+    lane.stage("only.txt")
+    assert lane.publish("--covers", CHECKLIST[0]).returncode == 0
+    (unit,) = lane.goal_log("%H")
+    assert lane.run("38", "--open").returncode == 0
+    assert _one_commit(lane) != unit and lane.goal_log("%B") == [
+        f"goal(#38): {ISSUE_TITLE}\n\nRefs #38\n\n## What Loom now does\n- {CHECKLIST[0]}\n\nUnit: only\nGoal: 38"]
+    assert lane.goal_files() == ["README.md", "only.txt"]
+
+
+def test_the_fold_stays_on_its_fork_of_main(world, tmp_path):
+    """Main gained a commit after the goal was cut: the folded commit sits on the fork point, so the goal's diff is still its own
+    (a fold on main's new tip with the old tree would undo what main gained)."""
+    lane = _ready(world, tmp_path)
+    fork = _git(["merge-base", "main", GOAL], lane.origin)
+    other = lane.pusher(onto="main")
+    (other / "later.txt").write_text("main moved\n")
+    _git(["add", "later.txt"], other)
+    _git(["commit", "-q", "-m", "feat(#38): main moves"], other)
+    _git(["push", "-q", "origin", "HEAD:refs/heads/main"], other)
+    assert lane.run("38", "--open").returncode == 0
+    sha = _one_commit(lane)
+    assert _git(["rev-parse", f"{sha}^"], lane.origin) == fork
+    own = _git(["diff", "--name-only", f"main...{GOAL}"], lane.origin).splitlines()
+    assert "later.txt" not in own and own == [name for name in lane.goal_files() if name != "README.md"]
+
+
+def test_a_lost_lease_at_open_is_refused(world, tmp_path):
+    """Someone pushes to the goal's branch between the door's read and its push: the push is refused, their commit stays the tip,
+    and no PR is made."""
+    lane = _ready(world, tmp_path)
+    theirs, boxes = _theirs(lane, GOAL), lane.stub.boxes()
+    result = lane.run("38", "--open")
+    assert result.returncode != 0 and f"could not push {GOAL}" in result.stderr and "Nothing was pushed" in result.stderr
+    assert lane.remote() == theirs[0] and len(lane.goal_log()) == 7, "their commit sits on the six units: nothing was folded"
+    assert not _pr_writes(lane) and lane.stub.boxes() == boxes and _edits(lane) == 0
+    _clean(lane)
+
+
+@pytest.mark.parametrize("verb, answer", [("commit-tree", pr_door.Proc(128, "", "fatal: unable to write the object")), ("merge-base", pr_door.Proc(0, "", "")),
+                                          ("push", pr_door.Proc(128, "", "remote: Permission denied"))], ids=["git fails", "no fork found", "token revoked"])
+def test_a_git_that_fails_folds_nothing(world, tmp_path, monkeypatch, verb, answer):
+    """Each git the fold calls can fail, answer with nothing, or be refused its credential: the door ends with a refusal, origin keeps
+    the units as they were, and no PR is made."""
+    lane = _ready(world, tmp_path)
+    before, real = _held(lane), Memory.run
+
+    def run(self, argv, **more):
+        return answer if argv[:1] == ["git"] and verb in argv else real(self, argv, **more)
+    monkeypatch.setattr(Memory, "run", run)
+    result = lane.run("38", "--open")
+    assert result.returncode != 0 and not _pr_writes(lane) and len(lane.goal_log()) == 6
+    _still(lane, before)
+
+
+@pytest.mark.parametrize("failure, shown", [("401", "HTTP 401: Bad credentials"), ("timeout", "no answer in 120 s")], ids=["revoked token", "no answer"])
+def test_an_open_that_failed_reruns(world, tmp_path, failure, shown):
+    """gh refuses or never answers after the fold is pushed: the branch is one commit and no PR is open, and the rerun opens the PR
+    over that commit without folding again."""
+    lane = _ready(world, tmp_path)
+    failed = lane.run("38", "--open", env={"STUB_FAIL_CREATE": failure})
+    assert failed.returncode != 0 and shown in failed.stderr and not lane.stub.prs.read_text().strip("[]")
+    sha = _one_commit(lane)
+    again = lane.run("38", "--open")
+    assert again.returncode == 0, again.stderr
+    assert _one_commit(lane) == sha and not _pushes(lane) and "folded" not in again.stdout and PR_URL in again.stdout
+    assert lane.stub.verbs().count(("pr", "create")) == 2 and json.loads(lane.stub.prs.read_text())[0]["state"] == "OPEN"
+    _clean(lane)
+
+
+def test_a_unit_after_a_failed_open_folds_in(world, tmp_path):
+    """A fold whose PR did not open leaves units to publish like any: the rerun folds the branch again, the new unit among the others."""
+    lane = _ready(world, tmp_path)
+    assert lane.run("38", "--open", env={"STUB_FAIL_CREATE": "401"}).returncode != 0
+    assert lane.publish_unit("c", "c.txt", 2).returncode == 0 and len(lane.goal_log()) == 2
+    assert lane.run("38", "--open").returncode == 0
+    assert lane.goal_log("%B") == [_folded_message([*_UNITS, "c"])] and "c.txt" in lane.goal_files()
+
+
+@pytest.mark.parametrize("unit", ["a", "b", "t2"], ids=["first unit", "second", "last"])
+def test_a_fix_after_a_failed_open_keeps_all(world, tmp_path, unit):
+    """A fold whose PR did not open, then a new unit: origin holds the goal's commit and that unit's. A fix to a unit the goal's commit
+    names, whichever its line, takes the whole branch into the one commit: no file or commit is dropped, only the fix is added."""
+    lane = _ready(world, tmp_path)
+    assert lane.run("38", "--open", env={"STUB_FAIL_CREATE": "401"}).returncode != 0
+    assert lane.publish_unit("c", "c.txt", 2).returncode == 0
+    old = lane.remote()
+    result = _fix(lane, unit)
+    assert result.returncode == 0, result.stderr
+    new = _one_commit(lane)
+    assert _git(["diff", "--name-status", old, new], lane.origin) == "A\tfix.txt" and lane.goal_log("%B") == [_folded_message([*_UNITS, "c"])]
+    _leased_on_the_goal(lane, old)
+    _clean(lane)
+
+
+def test_a_later_unit_stays_its_own_commit(world, tmp_path):
+    """No PR is open, so a unit published after the fold keeps its own commit: its fix replaces that commit and leaves the goal's alone."""
+    lane = _ready(world, tmp_path)
+    assert lane.run("38", "--open", env={"STUB_FAIL_CREATE": "401"}).returncode != 0
+    assert lane.publish_unit("c", "c.txt", 2).returncode == 0
+    goal, unit = lane.goal_log("%H")
+    assert _fix(lane, "c").returncode == 0
+    new_goal, new_unit = lane.goal_log("%H")
+    assert new_goal == goal and new_unit != unit and {"c.txt", "fix.txt"} <= set(lane.goal_files())
+
+
+def test_a_named_unit_is_not_published_twice(world, tmp_path):
+    """The goal's commit names every unit it folded, not its first alone: a second publish of the second is the duplicate it would be
+    among separate commits, and is refused before anything is pushed."""
+    lane = _ready(world, tmp_path)
+    assert lane.run("38", "--open", env={"STUB_FAIL_CREATE": "401"}).returncode != 0
+    lane.start("b")
+    lane.stage("again.txt")
+    before = _held(lane)
+    result = lane.publish()
+    assert result.returncode != 0 and "unit 'b' is already on" in result.stderr
+    _still(lane, before)
+
+
+def _held(lane) -> dict:
+    return {**_snapshot(lane), "writes": _pr_writes(lane)}
+
+
+def _still(lane, before: dict) -> None:
+    """A refused fix after the PR opened: origin, the worktree, the boxes and the PR as they were, nothing left behind."""
+    assert lane.remote() == before["remote"] and lane.head() == before["head"] and _staged(lane) == before["staged"]
+    assert lane.stub.boxes() == before["boxes"] and _edits(lane) == before["edits"] and _pr_writes(lane) == before["writes"]
+    _clean(lane)
+
+
+def _fix(lane, unit="a", path="fix.txt", env=None):
+    """A review finding's fix, as the governor republishes it: the unit's worktree, the change staged, `--amend`."""
+    lane.checkout(unit)
+    lane.stage(path)
+    lane.write_msg("feat(#38): a, reworked\n\nWhy: bounce.\nRisk: a wrong guard fails its test.\n")
+    return lane.publish("--amend", env=env)
+
+
+def test_a_fix_amends_the_one_commit(world, tmp_path):
+    """The tricky case, a bounce after the PR opened: the branch stays one commit with the goal's message, its tree takes the fix,
+    the push is leased on the tip it read, and the worker's message, suite and mutation lines are not in it."""
+    lane = _ready(world, tmp_path)
+    assert lane.run("38", "--open").returncode == 0
+    old, boxes, main = _one_commit(lane), lane.stub.boxes(), lane.remote("main")
+    result = _fix(lane)
+    assert result.returncode == 0, result.stderr
+    new = _one_commit(lane)
+    assert new != old and lane.goal_log("%B") == [_folded_message()] and "fix.txt" in lane.goal_files()
+    assert _git(["rev-parse", f"{new}^"], lane.origin) == _git(["rev-parse", f"{old}^"], lane.origin), "on the same fork"
+    assert result.stdout.splitlines()[0] == f"pr-open: amended unit 'a' as {new[:7]} on {GOAL}." and _verdict(result) == ["review: none"]
+    assert "reworked" not in lane.goal_log("%B")[0] and "Suite" not in lane.goal_log("%B")[0]
+    _leased_on_the_goal(lane, old)
+    assert lane.remote("main") == main and lane.stub.boxes() == boxes and ("pr", "edit") not in lane.stub.verbs()
+    _clean(lane)
+
+
+def test_a_second_fix_amends_the_same_commit(world, tmp_path):
+    lane = _ready(world, tmp_path)
+    assert lane.run("38", "--open").returncode == 0
+    assert _fix(lane).returncode == 0
+    first = _one_commit(lane)
+    assert _fix(lane, "b", "second.txt").returncode == 0
+    assert _one_commit(lane) != first and {"fix.txt", "second.txt"} <= set(lane.goal_files()) and lane.goal_log("%B") == [_folded_message()]
+
+
+@pytest.mark.parametrize("path, verdict", [("fix.txt", ["review: none"]), ("src/loom/safety/k.py", ["review: needed — touches the sensitive paths src/loom/safety/k.py"])],
+                         ids=["a plain fix", "a sensitive fix"])
+def test_a_fix_is_read_alone_after_open(world, tmp_path, path, verdict):
+    """The unit's own commit is gone, so the verdict is over what the amend changes: unit k touched a sensitive path, and its fix
+    reads as one only when it touches one."""
+    lane = _ready(world, tmp_path)
+    assert lane.run("38", "--open").returncode == 0
+    result = _fix(lane, "k", path, env=REAL)
+    assert result.returncode == 0, result.stderr
+    assert _verdict(result) == verdict
+
+
+def test_a_new_worktrees_fix_joins(world, tmp_path):
+    """A demo note's fix may come from a worktree of its own: its unit is named in the commit, once, so its branch is found
+    as published."""
+    lane = _ready(world, tmp_path)
+    assert lane.run("38", "--open").returncode == 0
+    lane.start("note")
+    lane.stage("note.txt")
+    lane.write_msg(_UNIT_MSG.format("note"))
+    assert lane.publish("--amend").returncode == 0
+    assert lane.goal_log("%B") == [_folded_message([*_UNITS, "note"])] and "note.txt" in lane.goal_files()
+
+
+def test_a_fix_that_conflicts_is_refused(world, tmp_path):
+    lane = _ready(world, tmp_path)
+    assert lane.run("38", "--open").returncode == 0
+    lane.checkout("a")
+    lane.stage("shared.txt", "uno\n")  # b built on the line this rewrites
+    before = _held(lane)
+    result = lane.publish("--amend")
+    assert result.returncode != 0 and "does not apply cleanly onto the commit" in result.stderr
+    _still(lane, before)
+
+
+def test_a_lost_lease_on_a_fix_is_refused(world, tmp_path):
+    lane = _ready(world, tmp_path)
+    assert lane.run("38", "--open").returncode == 0
+    lane.checkout("a")
+    lane.stage("fix.txt")
+    lane.write_msg("feat(#38): a, reworked\n\nWhy: bounce.\nRisk: a wrong guard fails its test.\n")
+    theirs, before = _theirs(lane, GOAL), _held(lane)
+    result = lane.publish("--amend")
+    assert result.returncode != 0 and f"could not push {GOAL}" in result.stderr and "Nothing was pushed" in result.stderr
+    assert lane.remote() == theirs[0] != before["remote"], "their commit is the tip: the lease kept it"
+    assert lane.head() == before["head"] and _staged(lane) == "fix.txt" and lane.stub.boxes() == before["boxes"] and _pr_writes(lane) == before["writes"]
+    _clean(lane)
+
+
+def test_a_fix_meets_the_gates_and_header(world, tmp_path):
+    """A fix after the PR opened is read as a unit is: a path of how we work needs the gates label, and a header its diff contradicts
+    is refused (the diff is the fix's, under the header the worker wrote and not the goal's)."""
+    lane = _ready(world, tmp_path)
+    assert lane.run("38", "--open").returncode == 0
+    for path, header, needle in (("scripts/x.sh", "feat", "is not opened for gate changes"), ("src/fix.py", "docs", "the header says docs")):
+        lane.checkout("a")
+        lane.stage(path)
+        lane.write_msg(f"{header}(#38): a, reworked\n\nWhy: bounce.\nRisk: a wrong guard fails its test.\n")
+        before = _held(lane)
+        result = lane.publish("--amend", env=REAL)
+        assert result.returncode != 0 and needle in result.stderr, result.stderr
+        _still(lane, before)
+        _git(["reset", "-q", "--hard"], lane.work)
+
+
+@pytest.mark.parametrize("verb", ["write-tree", "commit-tree", "push"])
+def test_a_git_that_fails_amends_nothing(world, tmp_path, monkeypatch, verb):
+    """The same three gits in a fix: the worker's commit is undone and the change staged again, origin keeps the PR's commit."""
+    lane = _ready(world, tmp_path)
+    assert lane.run("38", "--open").returncode == 0
+    lane.checkout("a")
+    lane.stage("fix.txt")
+    lane.write_msg(_UNIT_MSG.format("a"))
+    before, real = _held(lane), Memory.run
+
+    def run(self, argv, **more):
+        return pr_door.Proc(128, "", "fatal: the object database is read-only") if argv[:1] == ["git"] and verb in argv else real(self, argv, **more)
+    monkeypatch.setattr(Memory, "run", run)
+    assert lane.publish("--amend").returncode != 0
+    _still(lane, before)
+
+
+def test_a_second_commit_is_refused(world, tmp_path):
+    """A commit pushed past the door puts a second on the PR: the next amend refuses to build on it, and nothing changes."""
+    lane = _ready(world, tmp_path)
+    assert lane.run("38", "--open").returncode == 0
+    lane.push_by_hand(subject="feat(#38): by hand")
+    lane.checkout("a")
+    lane.stage("fix.txt")
+    before = _held(lane)
+    result = lane.publish("--amend")
+    assert result.returncode != 0 and "'feat(#38): by hand' on " in result.stderr and "every commit of a goal branch comes through this door" in result.stderr
+    _still(lane, before)
+    assert len(lane.goal_log()) == 2, "the stranger's commit is left for the maintainer"
+
+
+def test_two_prs_amended_at_once(world, lane_template, tmp_path):
+    """Two goals' PRs are fixed at the same moment from two clones: each push is leased on its own branch, so both land, each branch
+    stays one commit, and neither is touched by the other."""
+    (tmp_path / "one").mkdir()
+    (tmp_path / "two").mkdir()
+    first = _ready(world, tmp_path / "one")
+    second = Lane(tmp_path / "two", lane_template, inproc=True)
+    _git(["config", "remote.origin.url", str(first.origin)], second.work)
+    _git(["fetch", "-q", "origin"], second.work)
+    second.stub.set_issue(title="Second goal", body=issue_body(lines=CHECKLIST[:1]))
+    second.start("s1", base="origin/main")
+    second.stage("s1.txt")
+    second.write_msg("feat(#39): s1\n\nWhy: because.\nRisk: a wrong guard fails its test.\n")
+    suite = ("--suite", "12 passed", "--mutation", "dropped the guard; test_x failed")
+    assert second.run("39", "--msg-file", str(second.msg), *suite, "--covers", CHECKLIST[0]).returncode == 0
+    assert second.run("39", "--open").returncode == 0 and first.run("38", "--open").returncode == 0
+    other = "goal/39-second-goal"
+    ours, theirs = first.remote(), first.remote(other)
+
+    def amend_the_other() -> None:
+        second.checkout("s1")
+        second.stage("s1-fix.txt")
+        done = second.run("39", "--msg-file", str(second.msg), *suite, "--amend")
+        assert done.returncode == 0, done.stderr
+
+    first.on_push = amend_the_other
+    result = _fix(first)
+    assert result.returncode == 0, result.stderr
+    assert first.remote() not in (ours, None) and first.remote(other) not in (theirs, None)
+    assert len(first.goal_log()) == 1 and "fix.txt" in first.goal_files() and "s1-fix.txt" not in first.goal_files()
+    assert _git(["rev-list", "--count", f"main..{other}"], first.origin) == "1" and "s1-fix.txt" in _git(["ls-tree", "-r", "--name-only", other], first.origin)
+    _leased_on_the_goal(first, ours)
+
+
+def _legacy(lane) -> None:
+    """A PR opened before the door folded: two unit commits on the branch, and a PR open over them."""
+    _goal_ready(lane)
+    _prs(lane, "OPEN")
+
+
+def test_a_pr_opened_before_folds_at_a_fix(lane, real_git):
+    """The first touch of the door on such a PR folds its commits into one and the fix goes into that: one push, leased on the tip it
+    read, so a fix that is then refused has pushed nothing."""
+    _legacy(lane)
+    units = lane.goal_log("%H")
+    result = _fix(lane)
+    assert result.returncode == 0, result.stderr
+    sha = _one_commit(lane)
+    [message] = lane.goal_log("%B")
+    assert message.startswith(f"goal(#38): {ISSUE_TITLE}\n\nRefs #38\n") and message.endswith("Unit: a\nUnit: b\nGoal: 38")
+    amended, *rest = result.stdout.splitlines()
+    assert amended == f"pr-open: amended unit 'a' as {sha[:7]} on {GOAL}."
+    assert {"a.txt", "b.txt", "fix.txt"} <= set(lane.goal_files()) and rest[0] == "review: none"
+    (push,) = _pushes(lane)
+    assert f"--force-with-lease=refs/heads/{GOAL}:{units[-1]}" in push
+    _clean(lane)
+
+
+@pytest.mark.parametrize(("path", "content", "needle"), [("shared.txt", "uno\n", "does not apply cleanly onto the commit"),
+                                                        ("scripts/x.sh", "x\n", "is not opened for gate changes")], ids=["does not apply", "no gates label"])
+def test_a_refused_old_pr_fix_pushes_nothing(world, tmp_path, path, content, needle):
+    """The fold of such a PR is pushed with the fix that touches it, never before: a fix that is refused leaves origin's units alone."""
+    lane = _ready(world, tmp_path)
+    _prs(lane, "OPEN")
+    lane.checkout("a")
+    lane.stage(path, content)
+    before = _held(lane)
+    result = lane.publish("--amend")
+    assert result.returncode != 0 and needle in result.stderr
+    assert not _pushes(lane) and len(lane.goal_log()) == 6
+    _still(lane, before)
+
+
+def test_a_pr_opened_before_folds_at_open(lane, real_git):
+    _legacy(lane)
+    units = lane.goal_log("%H")
+    result = lane.run("38", "--open")
+    assert result.returncode == 0, result.stderr
+    assert _one_commit(lane) not in units and result.stdout.startswith("pr-open: folded the 2 commit(s) of ")
+    assert ("pr", "create") not in lane.stub.verbs(), "the PR that is open stays the PR"
+    again = lane.run("38", "--open")
+    assert again.returncode != 0 and "is already open" in again.stderr
+    _leased_on_the_goal(lane, units[-1])
+
+
+@pytest.mark.parametrize("amend", [True, False], ids=["a fix", "open"])
+def test_an_old_pr_with_a_stranger_refuses(lane, real_git, amend):
+    _legacy(lane)
+    lane.push_by_hand(subject="feat(#38): by hand")
+    lane.checkout("a")
+    lane.stage("fix.txt")
+    before = _held(lane)
+    result = lane.publish("--amend") if amend else lane.run("38", "--open")
+    assert result.returncode != 0 and "'feat(#38): by hand' on " in result.stderr and len(lane.goal_log()) == 3
+    assert lane.remote() == before["remote"] and not _pushes(lane) and _pr_writes(lane) == before["writes"]
+    _clean(lane)
 
 
 # --- a unit cannot touch how we work, nor spell a type its diff contradicts ---------------------------------------

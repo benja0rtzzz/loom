@@ -60,17 +60,6 @@ def _gh_issue(goal: str, main: Path) -> dict:
         raise Refused(f"gh could not read issue #{goal}, so the claim stays unverified: {exc}")
 
 
-def gh_list(args: list, cwd: Path) -> list:
-    """`gh <args>` as a list of JSON objects. govloop.Unavailable when gh failed, or its answer is malformed or no such list."""
-    try:
-        found = govloop.gh_json(args, cwd)
-    except ValueError as exc:
-        raise govloop.Unavailable(f"gh gave malformed JSON ({exc})")
-    if not isinstance(found, list) or not all(isinstance(item, dict) for item in found):
-        raise govloop.Unavailable("gh gave an answer that is no list of objects")
-    return found
-
-
 def _resume_prompt(main: Path) -> str:
     """The hash of the tracked resume prompt. A session never writes it: an edit that is not
     committed refuses here, and a committed one changes the hash the pause recorded."""
@@ -356,8 +345,7 @@ def run_limits(args: argparse.Namespace, kit) -> int:
               f"(`unit set`). Schedule ONE one-time task for {verdict['resume_at']} whose prompt is the exact text of\n"
               f"  {govloop.RESUME_PROMPT}, then end the turn.")
     else:
-        print("govlog: within every limit" + ("; ahead of the weekly pace, so one worker at a time"
-                                              if verdict["action"] == "one-worker" else ""))
+        print("govlog: within every limit")
     return 0
 
 
@@ -377,7 +365,7 @@ def run_status(args: argparse.Namespace, kit) -> int:
     if args.json:
         print(json.dumps(runs, indent=2, ensure_ascii=False))
     for run in ([] if args.json else runs):
-        extra = "".join(f", {k} {run[k]}" for k in ("reason", "resume_at", "max_workers") if run[k] is not None)
+        extra = "".join(f", {k} {run[k]}" for k in ("reason", "resume_at") if run[k] is not None)
         print(f"goal {run['goal']}: {run['state']}{extra}; {run['auto_resumes']} automatic resume(s); "
               f"efficiency {'TRIPPED: ' + '; '.join(run['tripped']) if run['tripped'] else 'ok'}")
     if not runs and not args.json:
@@ -391,6 +379,11 @@ def unit_run(args: argparse.Namespace, kit) -> int:
     if signature:
         signature = kit.one_line("signature", signature, True, 80)
         kit.no_secrets({"signature": signature})
+    outcome = args.outcome
+    if outcome == "limit":  # the plan's hard limit ended the worker: a failed row the checks tell apart by its signature
+        if signature:
+            raise Refused("a limit-stopped worker takes no --signature")
+        outcome, signature = "failed", govloop.LIMIT_STOPPED
     with kit.transaction(kit.db_path(args)) as conn:
         row = conn.execute("SELECT * FROM units WHERE unit = ?", (args.unit,)).fetchone()
         if row is None or row["status"] in govloop.CLOSED:
@@ -398,7 +391,7 @@ def unit_run(args: argparse.Namespace, kit) -> int:
         goal = govloop.issue_number(row["master_issue"])
         try:
             conn.execute("INSERT INTO worker_runs (unit, master_issue, ended_at, outcome, minutes, lines, signature)"
-                         " VALUES (?, ?, ?, ?, ?, ?, ?)", (args.unit, goal, kit.now(), args.outcome, args.minutes,
+                         " VALUES (?, ?, ?, ?, ?, ?, ?)", (args.unit, goal, kit.now(), outcome, args.minutes,
                                                            row["lines"], signature))
         except sqlite3.IntegrityError as exc:
             raise govloop.refusal(exc) from exc
@@ -435,7 +428,7 @@ def register(sub, usub, db_flag: argparse.ArgumentParser, kit) -> None:
 
     urun = usub.add_parser("run", parents=[db_flag], help="record one worker run: its outcome and cost")
     urun.add_argument("unit")
-    urun.add_argument("--outcome", required=True, choices=("landed", "bounced", "failed"))
+    urun.add_argument("--outcome", required=True, choices=("landed", "bounced", "failed", "limit"))
     urun.add_argument("--minutes", type=int, required=True, help="the run's cost, spawn to its report")
     urun.add_argument("--signature", help="what failed, a few words: the same one twice trips the check")
     bind(urun, unit_run)
@@ -447,7 +440,7 @@ def register(sub, usub, db_flag: argparse.ArgumentParser, kit) -> None:
     rsub = run.add_subparsers(dest="run_command", required=True)
     for name, helptext in (("start", "begin a run at a sitting (restarts the automatic-resume count)"),
                            ("stop", "end it: demo-ready, tripped (efficiency) or done (goal closed)"),
-                           ("limits", "check plan limits and context; pause, or cap at one worker"),
+                           ("limits", "check plan limits and context; pause at the hard limit"),
                            ("resume", "the scheduled resume (refused before its time, while an urgent entry waits, after a tripped check)")):
         sp = rsub.add_parser(name, parents=[db_flag, where, project], help=helptext)
         if name != "resume":

@@ -14,6 +14,8 @@ from loom.core.children import ChildCapReached
 
 from .children_support import QUIET, children_settled  # noqa: F401  (a fixture)
 from .test_core_children_e2e import DETACHED, host, rig_factory  # noqa: F401  (a fixture is used by import)
+from .parse_cache import parsed_once  # noqa: F401  (a fixture)
+from .one_certificate import one_certificate  # noqa: F401  (a fixture)
 
 pytestmark = pytest.mark.usefixtures("children_settled")  # every child these tests start is gone, with its work, when each ends
 

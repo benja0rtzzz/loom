@@ -15,6 +15,8 @@ from fastapi.testclient import TestClient
 from loom.api.definition import build_router
 from loom.config.loader import load_bundle
 
+from .parse_cache import parsed_once  # noqa: F401  (a fixture)
+
 FLEET_BUNDLE = "tests/bundles/bundle.fleet.yaml"
 
 

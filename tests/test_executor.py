@@ -37,6 +37,7 @@ from loom.safety.registry import Registry
 from loom.storage import SqliteStorageBackend
 
 from .support import make_bundle
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 
 # --- module-level handlers, resolved by dotted 'pkg.module:func' path --------

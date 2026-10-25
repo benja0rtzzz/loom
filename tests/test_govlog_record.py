@@ -23,7 +23,7 @@ import pytest
 
 from .test_agent_hooks import git
 from .test_govlog import _GOVLOG, _V5_UNITS_DDL, Log
-from .test_govloop import _OLD, _calibrate, _pause, _prompt_template, _uv, prompt_repo, ready, rows, stop, unit  # noqa: F401  (the fixtures)
+from .test_govloop import _OLD, WRONG_LISTS, _calibrate, _pause, _prompt_template, _uv, prompt_repo, ready, rows, stop, unit  # noqa: F401  (the fixtures)
 from .test_pr_doors import _BODY_SIGNALS, land, land_template  # noqa: F401  (the fixtures)
 from .test_worktrees import _template, branches, commit, put_on, repo, tip, tree  # noqa: F401  (the fixtures)
 
@@ -642,6 +642,94 @@ def test_a_goal_end_gh_down_leaves_open(tmp_path, how):
     assert [e["resolved_by"] for e in log.entries() if e["summary"] == "cited by a hold"] == [None]
     (finding,) = [e for e in log.entries() if e["kind"] == "finding" and "not read for citations" in e["summary"]]
     assert (finding["severity"], finding["ref"]) == ("notice", "#214") and rows(log, "SELECT state FROM runs") == [("consolidating",)]
+
+
+def node_limited_gh(tmp_path: Path, listed: list, view: str) -> dict:
+    """A gh that holds GitHub's node limit: a `pr list` that asks for commits costs --limit x 100 commits x 50 authors, and past 500,000
+    it fails with the refusal the goal end met (govlog 570: 200 PRs came to 1,000,000). The goal's issue is closed; `view` is the shell
+    that answers a `pr view`."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "pr-list.json").write_text(json.dumps(listed))
+    stub = tmp_path / "gh"
+    stub.write_text(
+        '#!/bin/sh\necho "$*" >> "${0%/*}/gh-calls"\ncase "$1 $2" in\n'
+        '"issue view") echo \'{"state": "CLOSED", "body": ""}\'; exit 0;;\n'
+        '"pr list")\n  case "$*" in *commits*)\n    nodes=$(( $(echo "$*" | sed -n \'s/.*--limit \\([0-9]*\\).*/\\1/p\') * 100 * 50 ))\n'
+        '    if [ "$nodes" -gt 500000 ]; then\n      echo "GraphQL: By the time this query traverses to the authors connection, it is requesting up to $nodes possible nodes'
+        ' which exceeds the maximum limit of 500,000." >&2; exit 1\n    fi;;\n  esac\n  exec cat "${0%/*}/pr-list.json";;\n'
+        f'"pr view") {view}; exit $?;;\nesac\necho "no answer for $*" >&2\nexit 1\n')
+    stub.chmod(0o755)
+    return {"GH": str(stub), **_calibrate(tmp_path)}
+
+
+_NOT_THE_GOALS = [{"number": n, "body": f"Refs #{900 + n}\n\nFixes govlog 5."} for n in range(1, 150)]
+_THE_GOALS = {"number": 301, "body": "Refs #214\n\nFixes govlog 1.\n"}
+_ITS_COMMIT = '{"commits": [{"messageHeadline": "feat(#214): a", "messageBody": "Fixes govlog 2."}]}'
+
+
+def test_the_stub_holds_the_node_limit(tmp_path):
+    """The fake is honest: the query the goal end used to send (200 PRs with their commits) fails as govlog 570 recorded."""
+    env = node_limited_gh(tmp_path, [], "true")
+    old = subprocess.run([env["GH"], "pr", "list", "--state", "merged", "--limit", "200", "--json", "number,body,commits"], capture_output=True, text=True)
+    assert old.returncode == 1 and "traverses to the authors connection, it is requesting up to 1000000 possible nodes" in old.stderr
+    assert subprocess.run([env["GH"], "pr", "list", "--limit", "500", "--json", "number,body"], capture_output=True, text=True).returncode == 0
+
+
+def test_goal_end_stays_in_the_node_limit(tmp_path):
+    """149 PRs of other goals and one of this goal's: the goal end lists bodies only and asks the goal's own PR for its commits, so a
+    citation in the PR's body and in its commit message both close."""
+    log = Log(tmp_path)
+    for summary in ("fixed by the hold", "fixed by its commit", "cited by another goal"):
+        log.add("loom", "finding", summary)
+    ready(log)
+    aged(log)
+    env = node_limited_gh(tmp_path, [*_NOT_THE_GOALS, _THE_GOALS], f"echo '{_ITS_COMMIT}'")
+    done = log.ok("run", "stop", "--goal", "214", "--reason", "done", "--repo", str(tmp_path), env=env)
+    assert "govlog 1: finding closed by #301" in done.stdout and "govlog 2: finding closed by #301" in done.stdout, done.stdout
+    assert "not read for citations" not in done.stdout
+    calls = (tmp_path / "gh-calls").read_text().splitlines()
+    assert [c for c in calls if c.startswith("pr view")] == ["pr view 301 --json commits"], "only the goal's own PR is read for commits"
+    assert not [c for c in calls if c.startswith("pr list") and "commits" in c]
+
+
+_VIEW_FAILS = {"an error": 'echo "no answer for $*" >&2; exit 1', "a revoked credential": 'echo "HTTP 401: Bad credentials" >&2; exit 4',
+               "malformed JSON": "echo '{\"commits\": [{\"messageHeadline\": '", "not an object": "echo '[]'",
+               "no commit list": "echo '{\"commits\": \"none\"}'", "non-UTF-8 output": "printf '{\"commits\": \"\\377\"}'"}
+
+
+@pytest.mark.parametrize("how", _VIEW_FAILS)
+def test_unread_commits_leave_citations_open(tmp_path, how):
+    """The goal's PR is listed but its commits cannot be read: nothing it cites closes, a notice-level finding says so, the stop stands."""
+    log = Log(tmp_path)
+    log.add("loom", "finding", "fixed by the hold")
+    ready(log)
+    done = log.run("run", "stop", "--goal", "214", "--reason", "done", "--repo", str(tmp_path),
+                   env=node_limited_gh(tmp_path, [_THE_GOALS], _VIEW_FAILS[how]))
+    assert done.returncode == 0, done.stderr
+    assert "the merged PRs were not read for citations, so what they cite stays open" in done.stdout
+    assert [e["resolved_by"] for e in log.entries() if e["summary"] == "fixed by the hold"] == [None]
+    assert rows(log, "SELECT state FROM runs") == [("consolidating",)]
+
+
+@pytest.mark.parametrize("listed", [json.loads(p) for p in WRONG_LISTS], ids=repr)
+def test_a_wrong_list_leaves_citations_open(tmp_path, listed):
+    """A PR list that is no list of PRs reads as gh not answering: the goal end closes nothing and the stop stands."""
+    log = Log(tmp_path)
+    log.add("loom", "finding", "fixed by the hold")
+    ready(log)
+    done = log.run("run", "stop", "--goal", "214", "--reason", "done", "--repo", str(tmp_path), env=node_limited_gh(tmp_path, listed, "true"))
+    assert done.returncode == 0, done.stderr
+    assert "the merged PRs were not read for citations, so what they cite stays open" in done.stdout
+    assert [e["resolved_by"] for e in log.entries() if e["summary"] == "fixed by the hold"] == [None]
+
+
+@pytest.mark.parametrize("listed", [json.loads(p) for p in WRONG_LISTS], ids=repr)
+def test_the_brief_counts_no_wrong_pr_list(tmp_path, listed):
+    """The sitting brief's count of a run's PRs indexes into each one: a list that is no list of PRs is `not counted`, never a crash."""
+    log = Log(tmp_path)
+    ready(log)
+    brief = log.ok("review", "--for", "maintainer", env=node_limited_gh(tmp_path, listed, "true")).stdout
+    assert "Its pull requests: not counted (gh gave an answer of the wrong shape)" in brief
 
 
 def unit_row(log: Log, name: str, path: Path, branch: str, goal: str = "214") -> None:

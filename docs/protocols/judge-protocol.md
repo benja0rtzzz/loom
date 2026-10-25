@@ -7,8 +7,7 @@ work and the contract it claims to satisfy, never the narrative of how it was ma
 governor confirms bounces the unit; the judge gates nothing itself: what asks for a review or the
 maintainer is computed (`scripts/danger.py`).
 
-The governor counts the findings it confirmed into the goal's outcome line as
-`findings=`.
+The governor counts confirmed findings into the outcome as `findings=`.
 
 ## Allowed inputs — the complete list
 
