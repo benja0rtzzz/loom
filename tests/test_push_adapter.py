@@ -37,7 +37,7 @@ def test_push_loads_and_round_trips():
 
 
 def test_a_poll_adapter_dumps_its_transport():
-    poll = {"name": "feed", "trigger": {"mode": "poll", "interval": "5m"},
+    poll = {"name": "feed", "trigger": {"mode": "poll"},
             "normalize": {"mode": "passthrough", "type": "note"}, "options": {"path": "inbox"}}
 
     bundle = Bundle.model_validate(_raw(adapters=[poll], goal={"objectives": {"quiet": "m.count_x == 0"}, "evaluate_every": "5m"}))
@@ -45,7 +45,7 @@ def test_a_poll_adapter_dumps_its_transport():
     assert bundle.model_dump(mode="json")["adapters"][0]["transport"] == "native"
 
 
-@pytest.mark.parametrize("trigger", [{"mode": "push"}, {"mode": "poll", "interval": "5m"}], ids=["push", "poll"])
+@pytest.mark.parametrize("trigger", [{"mode": "push"}, {"mode": "poll"}], ids=["push", "poll"])
 def test_route_is_removed_with_its_successor(trigger):
     with pytest.raises(ValidationError, match=r"trigger\.route is removed.*POST /observations.*naming the adapter"):
         TriggerSpec(**trigger, route="/hook")
@@ -64,7 +64,7 @@ def test_route_is_removed_with_its_successor(trigger):
         ({"streams": {"note": {"normalize": {"mode": "passthrough", "type": "note"}}}, "normalize": None},
          r"takes one recipe, so streams \['note'\] cannot be honored: remove streams"),
         ({"auth": {"type": "api_token", "secret_ref": "vault://hook/token"}}, "reads no credential"),
-        ({"trigger": {"mode": "push", "interval": "5m"}}, "has no cadence"),
+        ({"trigger": {"mode": "push", "interval": "5m"}}, "goal.evaluate_every alone sets the cadence"),
     ],
     ids=["transport_native", "transport_singer", "transport_host", "options_path", "options_stream_from",
          "streams", "auth", "interval"],
@@ -90,7 +90,7 @@ def test_push_refuses_ephemeral_identity():
 
 
 def test_ephemeral_is_refused_only_on_push():
-    poll = {"name": "feed", "trigger": {"mode": "poll", "interval": "5m"}, "normalize": _ephemeral(),
+    poll = {"name": "feed", "trigger": {"mode": "poll"}, "normalize": _ephemeral(),
             "options": {"path": "inbox"}}
     keyed = _push(normalize={"mode": "passthrough", "type": "note", "identity": {"strategy": "natural_key", "key": ["$.id"]}})
 

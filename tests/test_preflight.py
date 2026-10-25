@@ -36,7 +36,7 @@ def _bundle(**overrides) -> Bundle:
 def _fs_adapter(name: str, path: str, **options) -> AdapterConfig:
     return AdapterConfig(
         name=name,
-        trigger=TriggerSpec(mode=TriggerMode.poll, interval="1d"),
+        trigger=TriggerSpec(mode=TriggerMode.poll),
         normalize=NormalizeSpec(type="note"),
         options={"path": path, **options},
     )
@@ -80,7 +80,7 @@ def test_render_failures_remediation():
 
 def test_model_id_syntactically_valid_passes():
     bundle = _bundle(inference=InferenceConfig(
-        provider="local", model="foundation-models:on-device", location=Locality.local,
+        provider="local", model="foundation-models:on-device", endpoint="http://127.0.0.1:8080/v1", location=Locality.local,
         structured_output=StructuredOutputMode.prompt_fallback,
     ))
     report = run_preflight(bundle)
@@ -90,7 +90,7 @@ def test_model_id_syntactically_valid_passes():
 
 def test_model_id_whitespace_fails():
     bundle = _bundle(inference=InferenceConfig(
-        provider="local", model="not a valid id", location=Locality.local,
+        provider="local", model="not a valid id", endpoint="http://127.0.0.1:8080/v1", location=Locality.local,
         structured_output=StructuredOutputMode.prompt_fallback,
     ))
     result = preflight._probe_model(bundle)
@@ -101,7 +101,7 @@ def test_model_id_whitespace_fails():
 
 def test_model_path_absent_fails():
     bundle = _bundle(inference=InferenceConfig(
-        provider="local", model="/nonexistent/path/to/a/model", location=Locality.local,
+        provider="local", model="/nonexistent/path/to/a/model", endpoint="http://127.0.0.1:8080/v1", location=Locality.local,
         structured_output=StructuredOutputMode.prompt_fallback,
     ))
     result = preflight._probe_model(bundle)
@@ -115,7 +115,7 @@ def test_model_path_missing_files(tmp_path):
     model_dir.mkdir()
     (model_dir / "readme.txt").write_text("nothing here")
     bundle = _bundle(inference=InferenceConfig(
-        provider="local", model=str(model_dir), location=Locality.local,
+        provider="local", model=str(model_dir), endpoint="http://127.0.0.1:8080/v1", location=Locality.local,
         structured_output=StructuredOutputMode.prompt_fallback,
     ))
     result = preflight._probe_model(bundle)
@@ -129,7 +129,7 @@ def test_model_path_complete_passes(tmp_path):
     (model_dir / "config.json").write_text("{}")
     (model_dir / "weights.safetensors").write_bytes(b"\x00")
     bundle = _bundle(inference=InferenceConfig(
-        provider="local", model=str(model_dir), location=Locality.local,
+        provider="local", model=str(model_dir), endpoint="http://127.0.0.1:8080/v1", location=Locality.local,
         structured_output=StructuredOutputMode.prompt_fallback,
     ))
     result = preflight._probe_model(bundle)
@@ -213,7 +213,7 @@ def test_adapter_no_options_path_no_probe():
         AdapterConfig(
             name="noopts",
             transport=Transport.singer,
-            trigger=TriggerSpec(mode=TriggerMode.poll, interval="1d"),
+            trigger=TriggerSpec(mode=TriggerMode.poll),
             normalize=NormalizeSpec(type="note"),
             options={"command": ["tap-notes"]},
         )
@@ -267,7 +267,7 @@ def test_adapter_watched_unreadable_fails(tmp_path, monkeypatch):
 def _zoned_adapter(tmp_path, key: str) -> AdapterConfig:
     return AdapterConfig(
         name="inbox",
-        trigger=TriggerSpec(mode=TriggerMode.poll, interval="1d"),
+        trigger=TriggerSpec(mode=TriggerMode.poll),
         normalize=NormalizeSpec(type="note", timestamp_from="$.mtime", source_timezone=key),
         options={"path": str(tmp_path)},
     )
@@ -291,7 +291,7 @@ def test_streams_only_adapter_timezones(tmp_path):
     zoned = NormalizeSpec(type="note", timestamp_from="$.ts", source_timezone="America/Mexico_City")
     adapter = AdapterConfig(
         name="inbox",
-        trigger=TriggerSpec(mode=TriggerMode.poll, interval="1d"),
+        trigger=TriggerSpec(mode=TriggerMode.poll),
         streams={
             "dated": StreamSpec(normalize=zoned),
             "plain": StreamSpec(normalize=NormalizeSpec(type="note")),

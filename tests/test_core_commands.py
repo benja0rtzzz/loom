@@ -21,7 +21,7 @@ from loom.adapters import FilesystemPollAdapter
 from loom.config import load_bundle
 from loom.contracts import Bundle, Principal, PrincipalKind
 from loom.core import history
-from loom.core.commands import MAX_KEY_LENGTH, Commands, CycleCommandResult, CycleRunning
+from loom.core.commands import MAX_KEY_LENGTH, Commands, CycleRunning
 from loom.inference import ChatTransport, Completion, TransportError
 from loom.storage import SqliteStorageBackend
 from loom.util.time import now_utc
@@ -309,7 +309,7 @@ async def test_key_claimed_in_the_window_replays(tmp_path, monkeypatch):
 
     result = await commands.run_now("k1", actor=ACTOR)
 
-    assert result == CycleCommandResult(key="k1", cycle_id="cycle-peer", error=None)  # not a failed claim
+    assert (result.key, result.cycle_id, result.error) == ("k1", "cycle-peer", None)  # not a failed claim
     assert transport.calls == 0 and storage.query_cycle_records() == []
     peer.close()
 
@@ -325,6 +325,6 @@ async def test_key_finished_in_the_window_replays(tmp_path, monkeypatch):
 
     result = await commands.run_now("k1", actor=ACTOR)
 
-    assert result == CycleCommandResult(key="k1", cycle_id="cycle-peer", error=None)  # not "interrupted"
+    assert (result.key, result.cycle_id, result.error) == ("k1", "cycle-peer", None)  # not "interrupted"
     assert transport.calls == 0
     peer.close()

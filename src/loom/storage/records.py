@@ -371,13 +371,19 @@ class CycleCommandRecord(BaseModel):
     ran under, and `finished_at`/`error`. `finished_at` is `None` while the
     cycle runs, and for good when the process died before ending it; `error` is
     set only with `finished_at` (the table's CHECK), the failure text a cycle
-    leaves no record to carry when it raised before measuring."""
+    leaves no record to carry when it raised before measuring. `error_kind`,
+    `error_type` and `summary` are the command's own words for it (the closed
+    kind, the exception class, the result's JSON), `None` on a row written before
+    the store kept them; deleted 30 days after `started_at` (ADR 0005 §2)."""
 
     key: str
     cycle_id: str
     started_at: datetime
     finished_at: datetime | None = None
     error: str | None = None
+    error_kind: str | None = None
+    error_type: str | None = None
+    summary: dict[str, Any] | None = None
 
     @field_validator("started_at", "finished_at")
     @classmethod

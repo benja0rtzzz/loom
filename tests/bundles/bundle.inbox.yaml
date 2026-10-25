@@ -38,7 +38,8 @@ behavior:
 
 # --- adapters --------------------------------------------------------------
 # gmail-inbox: projected fields only; Gmail's native IMPORTANT label stands in
-# for model-inferred priority until the extractor cascade is built.
+# for model-inferred priority (a `fallback_extract` field would have the extractor
+# cascade infer it when the label is absent).
 adapters:
   - name: gmail-inbox
     transport: singer
@@ -49,7 +50,6 @@ adapters:
       secret_ref: "vault://gmail/oauth"
     trigger:
       mode: poll
-      interval: 15m
     normalize:
       mode: declarative
       identity:
@@ -110,6 +110,7 @@ capabilities:
 inference:
   provider: local
   model: "foundation-models:on-device"
+  endpoint: "http://127.0.0.1:8080/v1"   # a local OpenAI-compatible server; 'local' has no default endpoint
   location: local
   structured_output: prompt_fallback
 
@@ -127,8 +128,8 @@ output_schema:
       values: ["reply", "archive", "escalate", "snooze"]
       description: "The disposition recommended for the most important thread this cycle."
     flagged_threads:
-      type: list
-      item_type: str
+      type: array
+      item_type: string
       description: "Thread ids surfaced as important this cycle."
   max_retries: 2
 

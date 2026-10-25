@@ -17,12 +17,13 @@ and a resend changes nothing the store holds, so a call that fails midway is sen
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from ..adapters.gate import GateRejection, NormalizeGate
+from ..adapters.gate import GateRejection, NormalizeGate, RefusalReason
 from ..contracts.adapter import Adapter
 from ..contracts.bundle import Bundle
+from ..contracts.envelope import SetAsideReason
 from ..errors import LoomError
 from ..inference.transport import ChatTransport
 from ..storage.backend import StorageBackend
@@ -44,7 +45,9 @@ class AddRefused(LoomError, ValueError):
 class RecordOutcome:
     """What became of one record, by its position in the call. `stored` names the
     `(source, id)` it is stored under (a resend names the same), `unextracted` the fields
-    held with their reasons (ADR 0001 §8); `refused` carries the gate's reason."""
+    held with their reasons (ADR 0001 §8) and `unextracted_reason` the closed `SetAsideReason`
+    beside each, so a count by reason never reads the text; `refused` carries the gate's reason
+    as text and as the closed `refusal_reason`, and a stored record carries no refusal."""
 
     index: int
     status: Literal["stored", "refused"]
@@ -52,6 +55,12 @@ class RecordOutcome:
     id: str | None
     reason: str | None
     unextracted: dict[str, str]
+    unextracted_reason: dict[str, SetAsideReason] = field(default_factory=dict)
+    refusal_reason: RefusalReason | None = None
+
+    def __post_init__(self) -> None:
+        if (self.status == "refused") != (self.refusal_reason is not None):
+            raise ValueError("a record is refused with a closed refusal_reason, and stored without one")
 
 
 @dataclass(frozen=True)
@@ -97,7 +106,9 @@ async def add_observations(
             try:
                 envelope = gate.normalize(record)
             except GateRejection as exc:
-                outcomes.append(RecordOutcome(index, "refused", None, None, str(exc), {}))
+                outcomes.append(
+                    RecordOutcome(index, "refused", None, None, str(exc), {}, {}, exc.kind)
+                )
                 continue
             ingested = await ingest_envelope(
                 envelope, gate.config, storage, bundle=bundle, transport=transport, now=None,
@@ -111,7 +122,10 @@ async def add_observations(
             # store dropped as rolled up has no row, so the reading stands.
             stored = storage.get_envelope(resolved.source, resolved.id) or resolved
             outcomes.append(
-                RecordOutcome(index, "stored", stored.source, stored.id, None, dict(stored.unextracted))
+                RecordOutcome(
+                    index, "stored", stored.source, stored.id, None, dict(stored.unextracted),
+                    dict(stored.unextracted_reason),
+                )
             )
         if trip is not None:
             record_limit_trip(storage, bundle, trip, now, None)

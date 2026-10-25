@@ -21,18 +21,23 @@ import hashlib
 import json
 import uuid
 from datetime import datetime, timezone
+from enum import Enum
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from jsonpath_ng import parse as _compile_jsonpath
-from jsonpath_ng.exceptions import JSONPathError
 from pydantic import ValidationError
 
-from ..contracts.adapter import AdapterConfig, IdentityStrategy, NormalizeMode, NormalizeSpec
+from ..contracts.adapter import (
+    AdapterConfig,
+    IdentityStrategy,
+    NormalizeMode,
+    NormalizeSpec,
+    compile_jsonpath as _compile_jsonpath,
+)
 from ..contracts.envelope import Envelope, PendingExtraction
 from ..util.time import now_utc, to_utc
 
-__all__ = ["GateRejection", "NormalizeGate", "content_id"]
+__all__ = ["GateRejection", "NormalizeGate", "RefusalReason", "content_id"]
 
 # The only `extractor.slm` cascade shape built in v1: reuse the
 # bundle's own `inference` model. Any other value (or a declared `ner`) is
@@ -49,15 +54,33 @@ _ENVELOPE_KEYS = frozenset(Envelope.model_fields)
 # Envelope keys only Loom's own extraction sets (ADR 0001 §8): a tap sending one
 # would claim checked provenance (`extracted`) or a handshake state it cannot
 # have, so an envelope-mode record carrying one is refused, never dropped.
-_ENGINE_KEYS = frozenset({"extracted", "unextracted", "pending_extraction"})
+_ENGINE_KEYS = frozenset({"extracted", "unextracted", "unextracted_reason", "pending_extraction"})
+
+
+class RefusalReason(str, Enum):
+    """Why the gate refused a record: the closed reason beside `GateRejection`'s text, so a
+    count by reason never reads the message (which can quote the record)."""
+
+    not_an_object = "not_an_object"  # the record is not a JSON object
+    engine_key = "engine_key"  # an envelope-mode record sets a key only Loom's extraction sets
+    unknown_key = "unknown_key"  # an envelope-mode record carries a key the Envelope has not
+    id_missing = "id_missing"  # no usable id: none given, or a natural-key part resolved to nothing
+    type_unresolved = "type_unresolved"  # `type_from` did not resolve to a non-empty string
+    type_not_in_catalog = "type_not_in_catalog"  # the record's type is outside the adapter's catalog
+    timestamp_invalid = "timestamp_invalid"  # an envelope-mode record's timestamp is missing, naive or unparseable
+    shape_invalid = "shape_invalid"  # the built Envelope failed its own validation
 
 
 class GateRejection(ValueError):
     """A record the gate refuses to admit into the observation log.
 
-    Carries the reason; callers are expected to log-and-skip so one bad record
-    never stalls a poll cycle.
+    Carries the reason as text (`str()`) and as the closed `kind`; callers are expected to
+    log-and-skip so one bad record never stalls a poll cycle.
     """
+
+    def __init__(self, message: str, kind: RefusalReason) -> None:
+        super().__init__(message)
+        self.kind = kind
 
 
 class _Path:
@@ -66,8 +89,8 @@ class _Path:
     def __init__(self, expression: str, *, context: str) -> None:
         try:
             self._compiled = _compile_jsonpath(expression)
-        except JSONPathError as exc:  # fail at construction, not per record
-            raise ValueError(f"invalid JSONPath in {context}: {expression!r} ({exc})") from exc
+        except ValueError as exc:  # the contract refuses it at load; a spec built past it fails here, not per record
+            raise ValueError(f"invalid JSONPath in {context}: {exc}") from exc
         self.expression = expression
 
     def resolve(self, record: Any) -> Any:
@@ -173,35 +196,42 @@ class NormalizeGate:
 
     def _validate_envelope(self, record: Any, ingested_at: datetime) -> Envelope:
         if not isinstance(record, dict):
-            raise GateRejection("envelope mode expects a JSON object per record")
+            raise GateRejection("envelope mode expects a JSON object per record", RefusalReason.not_an_object)
         claimed = sorted(set(record) & _ENGINE_KEYS)
         if claimed:
             raise GateRejection(
-                f"envelope keys {claimed} are set by Loom's extraction check, never by a tap"
+                f"envelope keys {claimed} are set by Loom's extraction check, never by a tap",
+                RefusalReason.engine_key,
             )
         unknown = set(record) - _ENVELOPE_KEYS
         if unknown:
             # A key the Envelope doesn't carry would be silently dropped — reject so
             # a drifting tap is loud, not lossy.
-            raise GateRejection(f"unknown envelope keys: {sorted(unknown)}")
+            raise GateRejection(f"unknown envelope keys: {sorted(unknown)}", RefusalReason.unknown_key)
         id_ = record.get("id")
         if not isinstance(id_, str) or not id_.strip():
-            raise GateRejection("envelope-native records require a non-empty string 'id'")
+            raise GateRejection(
+                "envelope-native records require a non-empty string 'id'", RefusalReason.id_missing
+            )
         type_ = record.get("type")
         if not isinstance(type_, str) or type_ not in self.config.catalog:
             raise GateRejection(
                 f"type {type_!r} is not in adapter '{self._source}' declared catalog "
-                f"{sorted(self.config.catalog)}"
+                f"{sorted(self.config.catalog)}",
+                RefusalReason.type_not_in_catalog,
             )
         raw_ts = record.get("timestamp")
         if raw_ts is None:
-            raise GateRejection("envelope-native records require a 'timestamp'")
+            raise GateRejection(
+                "envelope-native records require a 'timestamp'", RefusalReason.timestamp_invalid
+            )
         ts = _parse_timestamp(raw_ts)
         if ts is None or ts.tzinfo is None:
             # The tap owns keystone construction; an unparseable or naive event time
             # is a tap bug the gate cannot repair (it has no timezone hint here).
             raise GateRejection(
-                f"envelope-native 'timestamp' must be a timezone-aware instant, got {raw_ts!r}"
+                f"envelope-native 'timestamp' must be a timezone-aware instant, got {raw_ts!r}",
+                RefusalReason.timestamp_invalid,
             )
         try:
             return Envelope(
@@ -216,13 +246,13 @@ class NormalizeGate:
                 raw_ref=record.get("raw_ref"),
             )
         except ValidationError as exc:
-            raise GateRejection(f"envelope shape invalid: {exc}") from exc
+            raise GateRejection(f"envelope shape invalid: {exc}", RefusalReason.shape_invalid) from exc
 
     # --- passthrough / declarative: build the keystone ------------------------------
 
     def _build(self, record: Any, ingested_at: datetime) -> Envelope:
         if not isinstance(record, dict):
-            raise GateRejection("records must be JSON objects")
+            raise GateRejection("records must be JSON objects", RefusalReason.not_an_object)
         spec = self._spec
         type_ = self._resolve_type(record)
         timestamp, imputed = self._resolve_timestamp(record, ingested_at)
@@ -272,7 +302,7 @@ class NormalizeGate:
                 tags=list(spec.tags),
             )
         except ValidationError as exc:
-            raise GateRejection(f"normalized record invalid: {exc}") from exc
+            raise GateRejection(f"normalized record invalid: {exc}", RefusalReason.shape_invalid) from exc
         return envelope
 
     def _resolve_type(self, record: dict) -> str:
@@ -285,7 +315,8 @@ class NormalizeGate:
             if not isinstance(value, str) or not value:
                 raise GateRejection(
                     f"type_from {self._type_from.expression!r} did not resolve to a "
-                    f"non-empty string (got {value!r})"
+                    f"non-empty string (got {value!r})",
+                    RefusalReason.type_unresolved,
                 )
             type_ = value
         # A declared catalog is the type vocabulary; when present, enforce it for
@@ -293,7 +324,8 @@ class NormalizeGate:
         if self.config.catalog and type_ not in self.config.catalog:
             raise GateRejection(
                 f"type {type_!r} is not in adapter '{self._source}' declared catalog "
-                f"{sorted(self.config.catalog)}"
+                f"{sorted(self.config.catalog)}",
+                RefusalReason.type_not_in_catalog,
             )
         return type_
 
@@ -328,7 +360,8 @@ class NormalizeGate:
                     # An absent key part would silently merge distinct records under
                     # one hash — the exact corruption a natural key exists to prevent.
                     raise GateRejection(
-                        f"natural key part {path.expression!r} resolved to nothing"
+                        f"natural key part {path.expression!r} resolved to nothing",
+                        RefusalReason.id_missing,
                     )
                 values.append(value)
             return _canonical_hash(values)

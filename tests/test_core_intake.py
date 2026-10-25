@@ -18,9 +18,10 @@ import pytest
 from loom.audit import CheckpointStage
 from loom.contracts import (
     AdapterConfig, Bundle, Envelope, ExtractorCascade, FieldSource, IdentitySpec, IdentityStrategy,
-    IngestSpec, Limits, Locality, NormalizeMode, NormalizeSpec, OnConflict, TriggerMode, TriggerSpec,
+    IngestSpec, Limits, Locality, NormalizeMode, NormalizeSpec, OnConflict, SetAsideReason, TriggerMode,
+    TriggerSpec,
 )
-from loom.core import AddRefused, Commands, ObservationsResult, RecordOutcome
+from loom.core import AddRefused, Commands, ObservationsResult, RecordOutcome, RefusalReason
 from loom.core.__main__ import build_wiring
 from loom.core.intake import MAX_RECORDS
 from loom.core.loop import ingest_envelope
@@ -468,9 +469,11 @@ async def test_changed_text_asks_again(tmp_path):
 def test_result_shape_is_plain_data():
     from dataclasses import asdict
 
-    result = ObservationsResult("hook", [RecordOutcome(0, "refused", None, None, "why", {})])
+    refused = RecordOutcome(0, "refused", None, None, "why", {}, {}, RefusalReason.not_an_object)
+    result = ObservationsResult("hook", [refused])
     assert asdict(result) == {"adapter": "hook", "records": [
-        {"index": 0, "status": "refused", "source": None, "id": None, "reason": "why", "unextracted": {}}]}
+        {"index": 0, "status": "refused", "source": None, "id": None, "reason": "why", "unextracted": {},
+         "unextracted_reason": {}, "refusal_reason": "not_an_object"}]}
 
 
 class _Hosted(_ScriptedTransport):
@@ -497,3 +500,35 @@ async def test_host_mismatch_is_refused_first(tmp_path, provider, transport, rea
         await commands.add_observations("receipts", [{"id": "r1", "at": _stamp(), "body": _PURCHASE_TEXT}])
 
     assert transport.calls == [] and storage.query_observations(select=["id"], limit=10).rows == []
+
+
+async def test_a_hold_names_its_closed_reason(tmp_path):
+    no_model, _, _ = _rig(tmp_path / "a", transport=None)
+    transport = _ScriptedTransport([_AMOUNT_AND_MERCHANT] * 3)
+    breaker, _, _ = _rig(tmp_path / "b", transport, limits=Limits(max_calls=1, window="1d"))
+    texts = [{"id": f"r{i}", "at": _stamp(), "body": _PURCHASE_TEXT + f" Ref {i}."} for i in (1, 2)]
+
+    [bare] = (await no_model.add_observations("receipts", texts[:1])).records
+    first, second = (await breaker.add_observations("receipts", texts)).records
+
+    assert bare.unextracted_reason == {"amount": SetAsideReason.no_model, "merchant": SetAsideReason.no_model}
+    assert first.unextracted_reason == {}
+    assert set(second.unextracted_reason) == set(second.unextracted) == {"amount", "merchant"}
+    assert set(second.unextracted_reason.values()) == {SetAsideReason.limits_tripped}
+
+
+async def test_a_refusal_names_its_closed_reason(tmp_path):
+    commands, _, _ = _rig(tmp_path)
+
+    stored, bare, no_id = (await commands.add_observations("hook", [sale("s1"), "not an object", {"amount": 3}])).records
+
+    assert (stored.status, stored.refusal_reason) == ("stored", None)
+    assert (bare.status, bare.refusal_reason) == ("refused", RefusalReason.not_an_object) and bare.reason
+    assert no_id.refusal_reason is RefusalReason.id_missing and "natural key" in no_id.reason
+
+
+def test_refused_and_stored_are_told_apart():
+    with pytest.raises(ValueError, match="refusal_reason"):
+        RecordOutcome(0, "refused", None, None, "why", {})
+    with pytest.raises(ValueError, match="refusal_reason"):
+        RecordOutcome(0, "stored", "hook", "s1", None, {}, {}, RefusalReason.shape_invalid)

@@ -7,12 +7,10 @@ false -> deny, a NO_DATA measure -> at least human, never below the floor (a
 `deny` floor stays `deny`), an evaluation error -> raise.
 `risk` is never read here; its one effect is the load-time `dangerous` floor.
 
-`actor.*` binds the real `Principal` the engine supplies — never model-sourced
-(ADR 0003); load time already proves every `actor.*` reference resolves to a
-declared `Principal` field (`contracts/bundle.py::_ACTOR_FIELDS`), so only
-`m.*` bookkeeping happens here at runtime. `state`/`action` are part of ADR
-0003's activation context but not bound in this v0 gate (`state` awaits the
-core loop).
+A condition reads `{m, actor, action}` (`contracts/bindings.py`, the table load checks every
+condition against, ADR 0003 §2). `actor` is the engine's `Principal`; `action` is the model's own
+`ActionProposal`, so `action.params.*` is model-reported (ADR 0003 §3). Load proves every name
+resolves, so only `m.*` bookkeeping happens here.
 """
 
 from __future__ import annotations
@@ -24,7 +22,8 @@ import celpy
 from celpy import celtypes
 from celpy.celparser import CELParseError
 
-from ..contracts.action import ApprovalMode, Principal
+from ..contracts.action import ActionProposal, ApprovalMode, Principal
+from ..contracts.bindings import CAPABILITY_CONDITION
 from ..contracts.bundle import Capability
 from ..contracts.cel import measure_refs
 from ..errors import LoomError
@@ -57,11 +56,15 @@ class GateDecision:
 
 
 def evaluate_gate(
-    capability: Capability, actor: Principal, values: Mapping[str, MeasureValue]
+    capability: Capability,
+    actor: Principal,
+    values: Mapping[str, MeasureValue],
+    proposal: ActionProposal,
 ) -> GateDecision:
-    """One capability's decision for the current cycle. See module docstring for
-    the full precedence; `values` is the same computed `m.*` mapping the objective
-    evaluator binds (`safety/measures.py::compute_measures`)."""
+    """One capability's decision for one `proposal` it is being asked to run in the
+    current cycle. See module docstring for the full precedence; `values` is the same
+    computed `m.*` mapping the objective evaluator binds
+    (`safety/measures.py::compute_measures`)."""
     if capability.condition is None:
         return GateDecision(mode=capability.approval)
 
@@ -96,10 +99,11 @@ def evaluate_gate(
             ),
         )
 
-    activation = {
-        "m": celpy.json_to_cel({k: v for k, v in values.items() if v is not NO_DATA}),
-        "actor": celpy.json_to_cel(actor.model_dump(mode="json")),
-    }
+    activation = CAPABILITY_CONDITION.activation(
+        m={k: v for k, v in values.items() if v is not NO_DATA},
+        actor=actor.model_dump(mode="json"),
+        action=proposal.model_dump(mode="json"),
+    )
     try:
         with CEL_COMPILE_LOCK:
             ast = _ENV.compile(condition)

@@ -74,7 +74,7 @@ class Poll:
         self.records: dict[str, tuple[str, datetime]] = {}  # id -> (tag, event time)
         self.stamp = T0
         self.config = AdapterConfig(
-            name="poll", trigger=TriggerSpec(mode=TriggerMode.poll, interval="5m"),
+            name="poll", trigger=TriggerSpec(mode=TriggerMode.poll),
             normalize=NormalizeSpec(mode=NormalizeMode.passthrough, type="x"), options={"path": "unused"},
         )
 

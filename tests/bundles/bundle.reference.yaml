@@ -80,7 +80,6 @@ adapters:
       type: none
     trigger:
       mode: poll
-      interval: 4h
     normalize:
       mode: envelope
       # The TAP owns the KEYSTONE (ADR 0001 §5): id,
@@ -97,9 +96,9 @@ adapters:
         book_id: string
         checkout_ts: string
         due_ts: string
-        renewals: int
-        overdue_loans: int         # THE MEASURE FIELD. See goal, above.
-        total_loans: int
+        renewals: integer
+        overdue_loans: integer     # THE MEASURE FIELD. See goal, above.
+        total_loans: integer
 
   # (2) The generic first-party ingest channel — how a hold request is RAISED
   # *and* CLOSED. Not a special engine path: a hold is just an observation, so
@@ -119,7 +118,6 @@ adapters:
       type: none
     trigger:
       mode: poll
-      interval: 4h
     normalize:
       mode: declarative
       identity:
@@ -227,15 +225,15 @@ limits:
 output_schema:
   fields:
     overdue_loans:
-      type: list
-      item_type: str
+      type: array
+      item_type: string
       description: "Loans overdue and never returned, as 'patron: book_id (due date)', most-overdue first."
     open_holds:
-      type: list
-      item_type: str
+      type: array
+      item_type: string
       description: "Hold requests still open, as 'patron: book_title', oldest first."
     next_action:
-      type: str
+      type: string
       description: "The single most useful next step. One. Empty string if nothing is overdue and nothing is open."
   max_retries: 2
 

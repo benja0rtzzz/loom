@@ -164,7 +164,7 @@ def _through_the_loop(tmp_path, hook, model):
         goal=ObjectiveSpec(objectives={"noop": "1 == 1"}),
         behavior=BehaviorSpec(directive="a test bundle"),
         inference=InferenceConfig(
-            provider="local", model="m", location=Locality.local,
+            provider="local", model="m", endpoint="http://127.0.0.1:8080/v1", location=Locality.local,
             structured_output=StructuredOutputMode.prompt_fallback,
         ),
     )

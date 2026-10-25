@@ -76,7 +76,7 @@ def _signal_normalize() -> NormalizeSpec:
 def _adapter_config(signals_dir: Path, **overrides) -> AdapterConfig:
     kwargs = dict(
         name="signals-in",
-        trigger=TriggerSpec(mode=TriggerMode.poll, interval="1d"),
+        trigger=TriggerSpec(mode=TriggerMode.poll),
         normalize=_signal_normalize(),
         options={"path": str(signals_dir), "pattern": "*.json", "format": "json"},
         catalog={k.value: {"from": "string", "to": "string"} for k in SignalKind},

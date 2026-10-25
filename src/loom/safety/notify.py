@@ -1,18 +1,17 @@
 """Notification-rule evaluator — DESIGN.md §12, the runtime counterpart of the
 policy gate (`safety/gate.py`) and objective evaluator (`safety/evaluator.py`).
 
-Evaluates each `NotificationRule.when` (CEL over `{m, status, out, state}`)
+Evaluates each `NotificationRule.when` (CEL over `{m, out}`,
+`contracts/bindings.py::NOTIFICATION_WHEN`, the table load checks every `when` against)
 per cycle and emits the delivery-agnostic `{rule, severity, text, ts,
 context}` shape DESIGN.md §12 and `Bundle.notifications` define — persistence/
 delivery of a fired notification is a separate, deferred concern.
 
-`out` and `m` are bound (the loop is the "engine wiring" this
-module's v0 docstring deferred them to); `status`/`state` still are not. A
-statically-referenced `m.*` that is `NO_DATA` skips the rule for this cycle
+A statically-referenced `m.*` that is `NO_DATA` skips the rule for this cycle
 (nothing to evaluate truthfully yet — mirrors `safety/evaluator.py`'s
-no-data short-circuit) rather than firing or raising. Any other
-out-of-scope reference (`status.*`/`state.*`) still surfaces celpy's own
-unbound-reference error, wrapped in `NotificationEvaluationError`.
+no-data short-circuit) rather than firing or raising. A name outside the table
+is refused at load, so none reaches here from a loaded bundle; one that does
+surfaces celpy's own unbound-reference error, wrapped in `NotificationEvaluationError`.
 """
 
 from __future__ import annotations
@@ -26,6 +25,7 @@ import celpy
 from celpy import celtypes
 from celpy.celparser import CELParseError
 
+from ..contracts.bindings import NOTIFICATION_MESSAGE, NOTIFICATION_WHEN
 from ..contracts.bundle import NotificationRule, Severity
 from ..contracts.cel import measure_refs
 from ..errors import LoomError
@@ -82,7 +82,7 @@ def _render_text(label: str, rule: NotificationRule, output: Mapping[str, object
     # new machinery (reuse over rebuild, CLAUDE.md): `"{out.x}".format(out=ns)`
     # resolves via getattr, so a SimpleNamespace over `output` is sufficient.
     try:
-        return rule.message.format(out=SimpleNamespace(**output))
+        return rule.message.format(**NOTIFICATION_MESSAGE.values(out=SimpleNamespace(**output)))
     except (AttributeError, KeyError, IndexError) as e:
         raise NotificationEvaluationError(
             f"notification '{label}' message {rule.message!r} references an out.* "
@@ -136,10 +136,10 @@ def evaluate_notifications(
             )
         if any(measures[r] is NO_DATA for r in m_refs):
             continue  # nothing to evaluate truthfully yet -- never fire, never raise
-        activation = {
-            "out": celpy.json_to_cel(dict(output)),
-            "m": celpy.json_to_cel({k: v for k, v in measures.items() if v is not NO_DATA}),
-        }
+        activation = NOTIFICATION_WHEN.activation(
+            out=dict(output),
+            m={k: v for k, v in measures.items() if v is not NO_DATA},
+        )
         try:
             with CEL_COMPILE_LOCK:
                 ast = _ENV.compile(condition)

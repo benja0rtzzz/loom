@@ -22,6 +22,7 @@ behavior:
 inference:
   provider: native
   model: echo
+  endpoint: http://127.0.0.1:8080/v1
 """
 
     def test_schema_version_v1_loads_green(self, tmp_path: Path) -> None:

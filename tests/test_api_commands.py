@@ -22,13 +22,21 @@ from loom.audit import CheckpointStage
 from loom.contracts import Principal, PrincipalKind
 from loom.core import Commands, history, loop
 from loom.core.__main__ import _build_adapters as real_build_adapters
+from loom.inference import ChatTransport, TransportError
 from loom.storage import SqliteStorageBackend
 
 from .support import make_bundle, wire
 from .test_core_commands import (
     ACTOR, PROPOSES, _Down, _Gated, _Revoked, _rig, commands_over, finance_bundle,
 )
+from .test_core_loop import _extraction_adapter_config, _pending_envelope, _PendingExtractionAdapter, _ScriptedTransport
 from .test_cycle_lock import _other_process_holding
+
+
+_WIRE_KEYS = {
+    "key", "cycle_id", "outcome", "error", "error_kind", "error_type", "proposals", "pending", "observations",
+    "set_aside", "usage",
+}
 
 
 def _client(app) -> httpx.AsyncClient:
@@ -42,13 +50,13 @@ async def test_post_cycles_runs_one_cycle(tmp_path):
         resp = await client.post("/cycles", json={"key": "k1"})
         body = resp.json()
         assert resp.status_code == 200
-        assert set(body) == {"key", "cycle_id", "error"} and body["error"] is None
+        assert set(body) == _WIRE_KEYS and body["error"] is None
         [record] = storage.query_cycle_records()
         assert body["cycle_id"] == record.cycle_id and transport.calls == 1
         assert (await client.get(f"/cycles/{body['cycle_id']}")).status_code == 200  # the cycle it names
 
     # The same store through the other transport: the in-process call finds the command HTTP made.
-    assert asdict(await commands.run_now("k1", actor=ACTOR)) == body
+    assert (await commands.run_now("k1", actor=ACTOR)).to_wire() == body
     assert transport.calls == 1
 
 
@@ -227,9 +235,9 @@ async def test_post_cycles_gates_as_the_api_actor(tmp_path, monkeypatch):
     seen = []
     real_gate = loop.evaluate_gate
 
-    def spy(capability, actor, values):
+    def spy(capability, actor, values, proposal):
         seen.append(actor)
-        return real_gate(capability, actor, values)
+        return real_gate(capability, actor, values, proposal)
 
     monkeypatch.setattr("loom.core.loop.evaluate_gate", spy)
     bundle = finance_bundle(tmp_path / "inbox")
@@ -292,3 +300,58 @@ async def test_server_builds_wiring_on_demand(tmp_path, monkeypatch):
 
     assert first.status_code == second.status_code == 200 and first.json()["error"] is None
     assert built == ["refused", "built"]  # built once, then kept
+
+
+async def test_http_result_is_the_host_result(tmp_path):
+    over_http, http_store, bundle = _rig(tmp_path / "http", _Down(reply=PROPOSES))
+    in_process, _ = commands_over(bundle, tmp_path / "host", _Down(reply=PROPOSES))
+    async with _client(create_app(bundle, http_store, commands=over_http)) as client:
+        body = (await client.post("/cycles", json={"key": "k1"})).json()
+    result = (await in_process.run_now("k1", actor=ACTOR)).to_wire()
+
+    def alike(wire):  # the ids differ between two stores, and so do the seconds a call took
+        return {
+            **{k: v for k, v in wire.items() if k not in ("cycle_id", "usage")},
+            "proposals": [{**p, "proposal_id": None} for p in wire["proposals"]],
+        }
+
+    assert alike(body) == alike(result)
+    assert body["usage"]["calls"] == result["usage"]["calls"] == 1
+    assert body["outcome"] == "reasoned" and body["pending"] == 1 and body["observations"] == {"transaction-inbox": 1}
+
+
+class _TimesOut(ChatTransport):
+    """A model whose HTTP request times out, as `HttpChatTransport` reports it: a `TransportError` raised from the cause."""
+
+    async def complete(self, messages, *, temperature=None, max_tokens=None):
+        try:
+            raise httpx.ReadTimeout("timed out")
+        except httpx.HTTPError as cause:
+            raise TransportError("chat request failed: purchase at Acme for $45.00") from cause
+
+
+async def test_http_failure_carries_kind_and_type(tmp_path):
+    commands, storage, bundle = _rig(tmp_path, _TimesOut())
+    async with _client(create_app(bundle, storage, commands=commands)) as client:
+        body = (await client.post("/cycles", json={"key": "k1"})).json()
+        resent = (await client.post("/cycles", json={"key": "k1"})).json()
+
+    assert (body["outcome"], body["error_kind"], body["error_type"]) == ("failed", "timeout", "TransportError")
+    assert "exception" not in body and resent == body
+    assert (await commands.run_now("k1", actor=ACTOR)).to_wire() == body
+
+
+async def test_http_set_aside_is_the_hosts(tmp_path):
+    bundle = finance_bundle(tmp_path / "inbox", amount=100)  # on target: only the extraction asks the model
+    adapter = _PendingExtractionAdapter(
+        _extraction_adapter_config(amount="number", merchant="string"),
+        [_pending_envelope("o1", "Paid $45.00 to Acme Corp.", "amount", "merchant")],
+    )
+    reply = _ScriptedTransport(['{"amount": 45.0, "merchant": "Globex Corp"}'])
+    storage, registry, executor = wire(tmp_path / "store", bundle, shared=True)
+    commands = Commands(bundle, storage, registry, executor, transport=reply, adapters=[adapter])
+    async with _client(create_app(bundle, storage, commands=commands)) as client:
+        body = (await client.post("/cycles", json={"key": "k1"})).json()
+
+    assert body["set_aside"] == {"not_in_text": 1} and body["observations"] == {"bank": 1}
+    assert (await commands.run_now("k1", actor=ACTOR)).to_wire() == body

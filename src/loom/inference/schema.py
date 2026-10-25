@@ -39,7 +39,7 @@ def _field_schema(field: OutputField) -> dict[str, Any]:
     if field.type is OutputFieldType.enum:
         schema: dict[str, Any] = {"type": "string", "enum": list(field.values or [])}
     elif field.type is OutputFieldType.array:
-        assert field.item_type is not None  # contract-validated: list entails item_type
+        assert field.item_type is not None  # contract-validated: array entails item_type
         schema = {"type": "array", "items": dict(_SCALAR[field.item_type])}
     else:
         schema = dict(_SCALAR[field.type])

@@ -53,7 +53,7 @@ def _declared_config() -> AdapterConfig:
     return AdapterConfig(
         name="gmail",
         transport=Transport.host,
-        trigger=TriggerSpec(mode=TriggerMode.poll, interval="5m"),
+        trigger=TriggerSpec(mode=TriggerMode.poll),
         normalize=spec,
         catalog={"email": {"amount": "string", "shop": "string"}},
     )

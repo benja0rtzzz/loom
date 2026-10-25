@@ -217,8 +217,8 @@ async def test_cold_start_deny_rejected(tmp_path):
     measures = storage.compute_measures(bundle.measures, now=_T0)
     assert measures["fresh_count"] is NO_DATA
 
-    decision = evaluate_gate(COLD_DENY_CAP, _human_actor(), measures)
     proposal = ActionProposal(method="transfer", params={"amount": 1}, rationale="r")
+    decision = evaluate_gate(COLD_DENY_CAP, _human_actor(), measures, proposal)
     result = await executor.run(proposal, "p-cold", decision)
 
     assert result.outcome == "rejected"

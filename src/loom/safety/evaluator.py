@@ -7,8 +7,9 @@ measure; this module binds the *computed* values and renders
 macro-shadow-aware walk (`measure_refs`, ADR 0004) as the `no_data` gate —
 only measures the condition actually reads can force it.
 
-Only `m` is bound today — `state` awaits the core loop, `now` is deliberately
-unbound in v0 (referencing it raises). Errors are loud: an evaluation error
+Only `m` is bound (`contracts/bindings.py::OBJECTIVE_CONDITION`, the table load checks
+a condition against, so a reference to `now` or `state` is refused at load, ADR 0003 §9).
+Errors are loud: an evaluation error
 or a non-boolean result raises `ObjectiveEvaluationError`, never a silent
 `fail` — a broken condition is a config bug, not an off-target agent.
 """
@@ -21,6 +22,7 @@ import celpy
 from celpy import celtypes
 from celpy.celparser import CELParseError
 
+from ..contracts.bindings import OBJECTIVE_CONDITION
 from ..contracts.bundle import Objective, ObjectiveSpec
 from ..contracts.cel import measure_refs
 from ..errors import LoomError
@@ -68,9 +70,9 @@ def evaluate_condition(
         )
     if any(values[r] is NO_DATA for r in refs):
         return ObjectiveStatus.no_data
-    activation = {
-        "m": celpy.json_to_cel({k: v for k, v in values.items() if v is not NO_DATA})
-    }
+    activation = OBJECTIVE_CONDITION.activation(
+        m={k: v for k, v in values.items() if v is not NO_DATA}
+    )
     try:
         with CEL_COMPILE_LOCK:
             ast = _ENV.compile(condition)

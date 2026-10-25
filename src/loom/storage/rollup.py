@@ -23,6 +23,7 @@ from datetime import datetime, timedelta
 
 import celpy
 
+from ..contracts.bindings import MEASURE_ROW
 from ..contracts.bundle import Aggregation, MeasureSpec
 from ..contracts.cel import refuse_matches_if_unavailable
 from ..errors import LoomError
@@ -81,12 +82,6 @@ class RollupState:
     value_num2: float | None
     value_text: str | None
     value_ts: str | None
-
-
-def _group_by_list(m: MeasureSpec) -> list[str]:
-    if m.group_by is None:
-        return []
-    return m.group_by if isinstance(m.group_by, list) else [m.group_by]
 
 
 # Order-independent reductions fold additively (or associatively for min/max); the
@@ -188,7 +183,7 @@ def numeric_value(fields: dict, ref: str, row: sqlite3.Row) -> int | float | Non
 def group_key(m: MeasureSpec, fields: dict, row: sqlite3.Row) -> str:
     """Canonical bucket key for a `group_by` measure — the exact encoding
     `_rollup_state.group_key` stores, so live computation can merge with it."""
-    parts = [field_value(fields, ref, row) for ref in _group_by_list(m)]
+    parts = [field_value(fields, ref, row) for ref in m.group_refs()]
     return json.dumps(parts, sort_keys=True)
 
 
@@ -213,7 +208,8 @@ def compile_row_predicate(expr: str | None):
 def row_matches(program, row: sqlite3.Row, fields: dict) -> bool:
     """THE row verdict. A CEL evaluation error (missing field, type mismatch) is
     a non-match, never an exception — a malformed row must not wedge compaction
-    or a measure refresh. The row must carry ``unextracted`` (the field -> reason
+    or a measure refresh. The names a predicate may read are `contracts/bindings.py::MEASURE_ROW`'s,
+    the table load checks `filter`/`of` against. The row must carry ``unextracted`` (the field -> reason
     map of a held field, ADR 0001 §8): a filter reads the stored row, so a record
     whose held field a later poll extracted stops matching while its row is in the
     raw log. A rollup keeps what it counted (ADR 0004 §12), so an all-time count of
@@ -221,11 +217,9 @@ def row_matches(program, row: sqlite3.Row, fields: dict) -> bool:
     under ``on_conflict: ignore``."""
     if program is None:
         return True
-    activation = celpy.json_to_cel(
-        {
-            "type": row["type"], "source": row["source"], "id": row["id"],
-            "fields": fields, "unextracted": json.loads(row["unextracted"]),
-        }
+    activation = MEASURE_ROW.activation(
+        type=row["type"], source=row["source"], id=row["id"],
+        fields=fields, unextracted=json.loads(row["unextracted"]),
     )
     try:
         return bool(program.evaluate(activation))

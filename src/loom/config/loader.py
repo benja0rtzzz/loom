@@ -15,6 +15,7 @@ still being built entry-by-entry.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -22,13 +23,9 @@ import yaml
 from pydantic import ValidationError
 
 from ..contracts.adapter import Transport
-from ..contracts.bundle import HOST_PROVIDER, HOST_TIMEZONE, Bundle
+from ..contracts.bundle import HOST_PROVIDER, HOST_TIMEZONE, SCHEMA_VERSIONS, Bundle
 from ..errors import BundleInvalid
 from ..inference.embeddings import embeddings_importable
-
-# The schema version supported by this runtime. Bundles must declare a schema_version
-# that is equal or older than this version; newer versions are rejected at load time.
-_SUPPORTED_SCHEMA_VERSION = "v1"
 
 
 def load_config(path: str | Path) -> dict[str, Any]:
@@ -42,51 +39,43 @@ def load_config(path: str | Path) -> dict[str, Any]:
     raise ValueError(f"unsupported config format: {p.suffix!r} (use .yaml, .yml, or .json)")
 
 
-def _check_schema_version(data: dict[str, Any]) -> None:
-    """Validate that the bundle's schema_version is not newer than the runtime supports.
+def _longer_number(digits: str, other: str) -> bool:
+    """Whether the decimal number `digits` is greater than `other`, without `int()`."""
+    digits, other = digits.lstrip("0") or "0", other.lstrip("0") or "0"
+    return (len(digits), digits) > (len(other), other)
 
-    Per ADR 0002: reject newer-than-runtime bundles with a clear failure message.
-    Older or equal versions are accepted; the only supported version today is v1.
-    Missing schema_version is left for Pydantic validation to catch as a required field.
+
+def _check_schema_version(data: dict[str, Any]) -> None:
+    """Refuse a schema_version this runtime does not read, saying which kind of wrong it is.
+
+    Per ADR 0002: a newer-than-runtime bundle is rejected with "upgrade Loom". The versions
+    this runtime reads are exactly `SCHEMA_VERSIONS` (`Bundle` refuses any other spelling
+    too); anything else, `v0` and `v-1` included, is unrecognized, never read as an older
+    version. A missing schema_version is left for Pydantic to catch as a required field.
 
     Raises:
         BundleInvalid: if schema_version is present but newer or unrecognized.
     """
     if "schema_version" not in data:
-        # Missing schema_version is a validation error, not a check failure;
-        # let Pydantic handle it as a required field
         return
 
     found = data["schema_version"]
+    if found in SCHEMA_VERSIONS:
+        return
 
-    # Map version strings to numeric values for comparison
-    # Versions are strings like "v1", "v2", etc.
-    def version_to_int(v: str) -> int | None:
-        """Convert version string like 'v1' to integer 1, or None if invalid format."""
-        if not isinstance(v, str) or not v.startswith("v"):
-            return None
-        try:
-            return int(v[1:])
-        except (ValueError, IndexError):
-            return None
-
-    found_num = version_to_int(found)
-    supported_num = version_to_int(_SUPPORTED_SCHEMA_VERSION)
-
-    # If we can't parse the found version, reject it
-    if found_num is None:
+    # "v<digits>" past the newest known major is a later Loom's bundle; the rest is no version.
+    # Compared as digit strings: int() refuses a very long one (Python's digit limit).
+    match = re.fullmatch(r"v(\d+)", found) if isinstance(found, str) else None
+    if match and _longer_number(match.group(1), SCHEMA_VERSIONS[-1][1:]):
         raise BundleInvalid(
-            f"bundle schema_version is unrecognized: found {found!r}, "
-            f"runtime supports {_SUPPORTED_SCHEMA_VERSION!r}. "
-            "See ADR 0002 for versioning policy."
-        )
-
-    # Reject if newer than runtime supports
-    if found_num > supported_num:
-        raise BundleInvalid(
-            f"bundle schema_version {found!r} is newer than runtime supports ({_SUPPORTED_SCHEMA_VERSION!r}). "
+            f"bundle schema_version {found!r} is newer than runtime supports ({SCHEMA_VERSIONS[-1]!r}). "
             "Upgrade Loom to load this bundle. See ADR 0002 for versioning policy."
         )
+    raise BundleInvalid(
+        f"bundle schema_version is unrecognized: found {found!r}, "
+        f"runtime supports {', '.join(SCHEMA_VERSIONS)}. "
+        "See ADR 0002 for versioning policy."
+    )
 
 
 def _refuse_host(bundle: Bundle, path: str | Path) -> None:

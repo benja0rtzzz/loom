@@ -174,7 +174,7 @@ name: refused
 schema_version: v1
 goal: {objectives: {quiet: "1 == 1"}}
 behavior: {directive: "x"}
-inference: {provider: local, model: m, location: local, structured_output: prompt_fallback}
+inference: {provider: local, model: m, endpoint: "http://127.0.0.1:8080/v1", location: local, structured_output: prompt_fallback}
 capabilities:
   - method: leave_note
     risk: mutating

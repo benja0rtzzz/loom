@@ -64,7 +64,6 @@ adapters:
       secret_ref: "vault://ops/jira-token"
     trigger:
       mode: poll
-      interval: 5m
     normalize:
       mode: declarative
       identity:
@@ -118,8 +117,8 @@ capabilities:
 
 # --- inference (cloud) ---------------------------------------------------------
 inference:
-  provider: anthropic
-  model: "claude-sonnet-4-5"
+  provider: openrouter                    # a provider Loom builds, with a default endpoint
+  model: "anthropic/claude-sonnet-4.5"
   location: remote
   structured_output: prompt_fallback
 
@@ -133,7 +132,7 @@ limits:
 output_schema:
   fields:
     incident_summary:
-      type: str
+      type: string
       description: "One-line summary of the highest-priority open incident."
       required: true
     action_recommended:

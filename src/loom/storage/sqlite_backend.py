@@ -49,6 +49,7 @@ from .backend import (
     ObservationCursor,
     ObservationPage,
     ObservationQueryError,
+    ObservationTally,
     StorageBackend,
     StorageFull,
     session_after,
@@ -115,7 +116,9 @@ _TOMBSTONE_MIN_FLOOR = timedelta(days=1)
 # 10 = the audit ledger gains `gen_ai.conversation.id`, the session a kept-session call used.
 # 11 = observations gain `changed_at`/`changed_cycle` (when and in which cycle a record's content
 # last changed), and the `kept_session` table: the session a bundle's model calls keep.
-_STORE_VERSION = 11
+# 12 = observations gain `unextracted_reason` (the closed reason beside each held field's text), and
+# `cycle_commands` gain `error_kind`/`error_type`/`summary` (how a command ended, kept for a resend).
+_STORE_VERSION = 12
 
 # The closed `select` vocabulary: the envelope's own
 # columns (including the raw `fields` JSON blob, selectable whole) plus any
@@ -140,7 +143,7 @@ SELECTABLE_ENVELOPE_COLUMNS = frozenset(
         # a reason), readable like every other envelope column, including as the
         # WS stream's default projection (which reuses this exact frozenset,
         # module docstring).
-        "extracted", "unextracted",
+        "extracted", "unextracted", "unextracted_reason",
     }
 )
 
@@ -158,6 +161,7 @@ CREATE TABLE IF NOT EXISTS observations (
     fields TEXT NOT NULL DEFAULT '{}',
     extracted TEXT NOT NULL DEFAULT '{}',
     unextracted TEXT NOT NULL DEFAULT '{}',
+    unextracted_reason TEXT NOT NULL DEFAULT '{}',
     tags TEXT NOT NULL DEFAULT '[]',
     raw_ref TEXT,
     cycle_id TEXT,
@@ -171,8 +175,8 @@ CREATE INDEX IF NOT EXISTS idx_observations_type_ts ON observations(type, timest
 _INSERT_OBSERVATION_SQL = """
 INSERT INTO observations
     (source, id, type, timestamp, ingested_at, timestamp_imputed, fields, extracted, unextracted,
-     tags, raw_ref, cycle_id, changed_at, changed_cycle)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     unextracted_reason, tags, raw_ref, cycle_id, changed_at, changed_cycle)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 _STATUS_DDL = """
@@ -325,9 +329,12 @@ CREATE TABLE IF NOT EXISTS cycle_skips (
 # A keyed run-now command (`core.commands`): the key a caller names, the cycle it
 # ran, and how it ended. The PRIMARY KEY and the UNIQUE `cycle_id` make "one
 # cycle per command, one command per cycle" unspellable to break. `finished_at`
-# is NULL while the cycle runs and for good if its process died; `error` only
-# ever sits beside `finished_at`. Claimed once and finished once, never rolled
-# up (ADR 0005 §2).
+# is NULL while the cycle runs and for good if its process died; `error` only ever sits
+# beside `finished_at` (the CHECK). `error_kind`, `error_type` and `summary` arrive by ALTER
+# on a store from before version 12, which cannot carry a CHECK, so `finish_cycle_command` writes
+# them with `finished_at` and `error` alike on every store. `summary` is the result's JSON,
+# kept so a resend returns what the first call did. Claimed once and
+# finished once, deleted 30 days after the claim (ADR 0005 §2).
 _CYCLE_COMMANDS_DDL = """
 CREATE TABLE IF NOT EXISTS cycle_commands (
     key TEXT PRIMARY KEY,
@@ -335,6 +342,9 @@ CREATE TABLE IF NOT EXISTS cycle_commands (
     started_at TEXT NOT NULL,
     finished_at TEXT,
     error TEXT,
+    error_kind TEXT,
+    error_type TEXT,
+    summary TEXT,
     CHECK (error IS NULL OR finished_at IS NOT NULL)
 ) WITHOUT ROWID;
 """
@@ -535,7 +545,7 @@ def _decode_selected(ref: str, value: Any) -> Any:
         return bool(value)
     if ref == "tags":
         return json.loads(value) if value is not None else []
-    if ref in ("fields", "extracted", "unextracted"):
+    if ref in ("fields", "extracted", "unextracted", "unextracted_reason"):
         return json.loads(value) if value is not None else {}
     return value
 
@@ -775,6 +785,13 @@ class SqliteStorageBackend(StorageBackend):
                 self._conn.execute(
                     "UPDATE observations SET changed_at = ingested_at, changed_cycle = cycle_id WHERE changed_at IS NULL"
                 )
+            if version < 12:
+                # unextracted_reason: a record held before reasons were recorded reads each held
+                # field as `unrecorded` (Envelope fills it), so the default '{}' needs no backfill.
+                # How a command ended is kept beside its row for a resend; old rows read NULL.
+                self._add_column_if_absent("observations", "unextracted_reason", "TEXT NOT NULL DEFAULT '{}'")
+                for column in ("error_kind", "error_type", "summary"):
+                    self._add_column_if_absent("cycle_commands", column, "TEXT")
             if version < _STORE_VERSION:
                 self._conn.execute(f"PRAGMA user_version = {_STORE_VERSION}")
             self._conn.commit()
@@ -1000,6 +1017,7 @@ class SqliteStorageBackend(StorageBackend):
             fields,
             json.dumps(envelope.extracted, sort_keys=True),
             json.dumps(envelope.unextracted, sort_keys=True),
+            json.dumps({name: reason.value for name, reason in envelope.unextracted_reason.items()}, sort_keys=True),
             json.dumps(envelope.tags),
             envelope.raw_ref,
             cycle_id,
@@ -1013,7 +1031,7 @@ class SqliteStorageBackend(StorageBackend):
                 type=excluded.type, timestamp=excluded.timestamp, ingested_at=excluded.ingested_at,
                 timestamp_imputed=excluded.timestamp_imputed, fields=excluded.fields,
                 extracted=excluded.extracted, unextracted=excluded.unextracted,
-                tags=excluded.tags, raw_ref=excluded.raw_ref, cycle_id=excluded.cycle_id,
+                unextracted_reason=excluded.unextracted_reason, tags=excluded.tags, raw_ref=excluded.raw_ref, cycle_id=excluded.cycle_id,
                 changed_at=excluded.changed_at, changed_cycle=excluded.changed_cycle"""
         self._conn.execute(sql, row)
         self._conn.commit()
@@ -1050,7 +1068,8 @@ class SqliteStorageBackend(StorageBackend):
     def get_envelope(self, source: str, id: str) -> Envelope | None:
         row = self._conn.execute(
             "SELECT source, id, type, timestamp, ingested_at, timestamp_imputed, fields, "
-            "extracted, unextracted, tags, raw_ref FROM observations WHERE source = ? AND id = ?",
+            "extracted, unextracted, unextracted_reason, tags, raw_ref FROM observations "
+            "WHERE source = ? AND id = ?",
             (source, id),
         ).fetchone()
         if row is None:
@@ -1065,6 +1084,7 @@ class SqliteStorageBackend(StorageBackend):
             fields=json.loads(row["fields"]),
             extracted=json.loads(row["extracted"]),
             unextracted=json.loads(row["unextracted"]),
+            unextracted_reason=json.loads(row["unextracted_reason"]),
             tags=json.loads(row["tags"]),
             raw_ref=row["raw_ref"],
         )
@@ -2035,10 +2055,23 @@ class SqliteStorageBackend(StorageBackend):
             raise ValueError(f"command key {key!r} or cycle {cycle_id!r} is already claimed") from exc
         self._conn.commit()
 
-    def finish_cycle_command(self, key: str, *, finished_at: datetime, error: str | None = None) -> None:
+    def finish_cycle_command(
+        self,
+        key: str,
+        *,
+        finished_at: datetime,
+        error: str | None = None,
+        error_kind: str | None = None,
+        error_type: str | None = None,
+        summary: dict[str, Any] | None = None,
+    ) -> None:
         cur = self._conn.execute(
-            "UPDATE cycle_commands SET finished_at = ?, error = ? WHERE key = ? AND finished_at IS NULL",
-            (to_utc_iso(finished_at), error, key),
+            "UPDATE cycle_commands SET finished_at = ?, error = ?, error_kind = ?, error_type = ?, summary = ? "
+            "WHERE key = ? AND finished_at IS NULL",
+            (
+                to_utc_iso(finished_at), error, error_kind, error_type,
+                json.dumps(summary, sort_keys=True) if summary is not None else None, key,
+            ),
         )
         self._conn.commit()
         if cur.rowcount != 1:
@@ -2054,6 +2087,28 @@ class SqliteStorageBackend(StorageBackend):
             started_at=from_utc_iso(row["started_at"]),
             finished_at=from_utc_iso(row["finished_at"]) if row["finished_at"] else None,
             error=row["error"],
+            error_kind=row["error_kind"],
+            error_type=row["error_type"],
+            summary=json.loads(row["summary"]) if row["summary"] is not None else None,
+        )
+
+    def prune_cycle_commands(self, before: datetime) -> int:
+        cur = self._conn.execute("DELETE FROM cycle_commands WHERE started_at < ?", (to_utc_iso(before),))
+        self._conn.commit()
+        return cur.rowcount
+
+    def tally_cycle_observations(self, cycle_id: str) -> ObservationTally:
+        by_source = self._conn.execute(
+            "SELECT source, COUNT(*) FROM observations WHERE cycle_id = ? GROUP BY source ORDER BY source",
+            (cycle_id,),
+        ).fetchall()
+        set_aside = self._conn.execute(
+            "SELECT reason.value, COUNT(*) FROM observations, json_each(unextracted_reason) AS reason "
+            "WHERE cycle_id = ? GROUP BY reason.value ORDER BY reason.value",
+            (cycle_id,),
+        ).fetchall()
+        return ObservationTally(
+            by_source={r[0]: r[1] for r in by_source}, set_aside={r[0]: r[1] for r in set_aside}
         )
 
     # --- child lineage (`core.children`) -----------------------------------------------

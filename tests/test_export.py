@@ -337,7 +337,7 @@ def _write_cli_bundle(tmp_path: Path, db_path: Path) -> Path:
         "goal": {"objectives": {"noop": "1 == 1"}},
         "behavior": {"directive": "a test bundle"},
         "inference": {
-            "provider": "local", "model": "m", "location": "local",
+            "provider": "local", "model": "m", "endpoint": "http://127.0.0.1:8080/v1", "location": "local",
             "structured_output": "prompt_fallback",
         },
         "storage": {"options": {"path": str(db_path)}},

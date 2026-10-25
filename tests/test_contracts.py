@@ -77,7 +77,7 @@ def _adapter(
     return AdapterConfig(
         name=name,
         transport=transport,
-        trigger=TriggerSpec(mode=TriggerMode.poll, interval="1d"),
+        trigger=TriggerSpec(mode=TriggerMode.poll),
         normalize=normalize,
         options=options,
         **kw,
@@ -158,12 +158,18 @@ def _finance_bundle(**overrides) -> Bundle:
                 method="transfer",
                 risk=RiskTier.dangerous,
                 approval=ApprovalMode.human,
+                params_schema={
+                    "type": "object",
+                    "properties": {"amount": {"type": "number"}},
+                    "required": ["amount"],
+                },
                 condition="action.params.amount <= 10000",
             ),
         ],
         inference=InferenceConfig(
             provider="local",
             model="foundation-models:on-device",
+            endpoint="http://127.0.0.1:8080/v1",
             location=Locality.local,
             structured_output=StructuredOutputMode.prompt_fallback,
         ),
@@ -195,7 +201,7 @@ _UNKNOWN_KEYS = [
     ("identity", lambda: IdentitySpec(strategy=IdentityStrategy.content, bogus_extra_key=1),
      "bogus_extra_key"),
     ("field_source", lambda: FieldSource(path="$.x", bogus_extra_key=1), "bogus_extra_key"),
-    ("trigger", lambda: TriggerSpec(mode=TriggerMode.poll, interval="5m", bogus_extra_key=1),
+    ("trigger", lambda: TriggerSpec(mode=TriggerMode.poll, bogus_extra_key=1),
      "bogus_extra_key"),
     ("capability", lambda: Capability(
         method="x", risk=RiskTier.read_only, approval=ApprovalMode.auto, bogus_extra_key=1,
@@ -713,16 +719,11 @@ def test_fallback_extract_needs_path(kw, match):
         FieldSource(**kw)
 
 
-@pytest.mark.parametrize(
-    "kw, match",
-    [
-        ({"mode": TriggerMode.poll}, "requires an interval"),  # poll w/o interval
-        ({"mode": TriggerMode.push, "interval": "5m"}, "has no cadence"),  # push has no cadence
-    ],
-)
-def test_trigger_mode_requirements_enforced(kw, match):
-    with pytest.raises(ValidationError, match=match):
-        TriggerSpec(**kw)
+@pytest.mark.parametrize("mode", [TriggerMode.poll, TriggerMode.push])
+def test_trigger_interval_is_removed(mode):
+    TriggerSpec(mode=mode)  # neither mode needs a cadence of its own
+    with pytest.raises(ValidationError, match="goal.evaluate_every alone sets the cadence"):
+        TriggerSpec(mode=mode, interval="5m")
 
 
 def test_envelope_timestamps_tz_aware():
@@ -1213,7 +1214,7 @@ def test_output_schema_declares_typed_fields():
     s = OutputSchema(
         fields={
             "severity": OutputField(type="enum", values=["low", "high"], description="x"),
-            "flaky": OutputField(type="list", item_type="str", description="y"),
+            "flaky": OutputField(type="array", item_type="string", description="y"),
         }
     )
     assert set(s.fields) == {"severity", "flaky"}
@@ -1221,13 +1222,13 @@ def test_output_schema_declares_typed_fields():
 
 def test_output_field_no_shadow_builtin():
     with pytest.raises(ValidationError, match="reserved built-ins"):
-        OutputSchema(fields={"recommendation": OutputField(type="str", description="x")})
+        OutputSchema(fields={"recommendation": OutputField(type="string", description="x")})
 
 
 def test_output_field_name_identifier():
     # Names become out.<name> projection selectors, so they must parse as bare idents.
     with pytest.raises(ValidationError, match="bare identifiers"):
-        OutputSchema(fields={"flaky tests": OutputField(type="list", item_type="str", description="x")})
+        OutputSchema(fields={"flaky tests": OutputField(type="array", item_type="string", description="x")})
 
 
 def test_limits_rejects_removed_max_cost():
@@ -1252,11 +1253,13 @@ def test_inference_locality_enforced():
     with pytest.raises(ValidationError, match="cannot be paired"):
         InferenceConfig(provider="local", model="foo", location=Locality.remote)
     # Consistent pairings are fine.
-    assert InferenceConfig(provider="anthropic", model="claude-x", location=Locality.remote)
-    assert InferenceConfig(provider="local", model="foo", location=Locality.local)
+    assert InferenceConfig(provider="openai", model="gpt-x", location=Locality.remote)
+    assert InferenceConfig(provider="local", model="foo", location=Locality.local, endpoint="http://127.0.0.1:8080/v1")
     assert InferenceConfig(provider="mlx", model="foo", location=Locality.local)
     # An unknown provider may declare remote; the transport resolves it.
-    assert InferenceConfig(provider="together", model="x", location=Locality.remote)
+    assert InferenceConfig(
+        provider="together", model="x", location=Locality.remote, endpoint="https://api.together.xyz/v1"
+    )
 
 
 def test_inference_mlx_refuses_remote():
@@ -1411,11 +1414,11 @@ def test_webhook_rejects_scheme_only():
     "kw, match",
     [
         (dict(type="enum", description="x"), "needs 'values'"),
-        (dict(type="str", values=["a"], description="x"), "only valid for an 'enum'"),
-        (dict(type="list", description="x"), "needs 'item_type'"),
-        (dict(type="str", item_type="str", description="x"), "only valid for a 'list'"),
-        (dict(type="list", item_type="list", description="x"), "'list' of 'list'"),
-        (dict(type="list", item_type="enum", description="x"), "'list' of 'enum'"),
+        (dict(type="string", values=["a"], description="x"), "only valid for an 'enum'"),
+        (dict(type="array", description="x"), "needs 'item_type'"),
+        (dict(type="string", item_type="string", description="x"), "only valid for an 'array'"),
+        (dict(type="array", item_type="array", description="x"), "'array' of 'array'"),
+        (dict(type="array", item_type="enum", description="x"), "'array' of 'enum'"),
     ],
 )
 def test_output_field_type_shape_is_enforced(kw, match):
@@ -1432,7 +1435,9 @@ def test_notification_out_ref_resolves():
         )
     # The built-in recommendation/rationale and a declared output field both resolve.
     _finance_bundle(
-        output_schema=OutputSchema(fields={"severity": OutputField(type="str", description="x")}),
+        output_schema=OutputSchema(
+            fields={"severity": OutputField(type="string", description="x", required=True)}
+        ),
         notifications={
             "ok": NotificationRule(
                 when="m.spend_mxn > 0 && out.severity == 'x' && out.recommendation != ''"

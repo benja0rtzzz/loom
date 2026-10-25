@@ -173,7 +173,8 @@ async def _run(bundle_path: str, *, now: datetime | None = None) -> int:
             print(f"loom run: transport probe failed: {exc}", file=sys.stderr)
             return 1
 
-    actor = Principal(id=f"cli-{uuid.uuid4().hex[:8]}", kind=PrincipalKind.schedule)
+    # ADR 0003 §3: a heartbeat's actor is `system`.
+    actor = Principal(id=f"cli-{uuid.uuid4().hex[:8]}", kind=PrincipalKind.system)
     try:
         result = await run_cycle(
             bundle, storage, wiring.registry, wiring.executor,

@@ -46,6 +46,7 @@ from ..storage import (
     ObjectiveStatus,
     ObservationCursor,
     ObservationPage,
+    ObservationTally,
     RevisionRecord,
     RollupPlan,
     RollupState,
@@ -473,11 +474,31 @@ class PendingStorage(StorageBackend):
     def claim_cycle_command(self, key: str, cycle_id: str, *, started_at: datetime) -> None:
         self._require().claim_cycle_command(key, cycle_id, started_at=started_at)
 
-    def finish_cycle_command(self, key: str, *, finished_at: datetime, error: str | None = None) -> None:
-        self._require().finish_cycle_command(key, finished_at=finished_at, error=error)
+    def finish_cycle_command(
+        self,
+        key: str,
+        *,
+        finished_at: datetime,
+        error: str | None = None,
+        error_kind: str | None = None,
+        error_type: str | None = None,
+        summary: dict[str, Any] | None = None,
+    ) -> None:
+        self._require().finish_cycle_command(
+            key, finished_at=finished_at, error=error, error_kind=error_kind, error_type=error_type,
+            summary=summary,
+        )
 
     def get_cycle_command(self, key: str) -> CycleCommandRecord | None:
         return self._read(None, lambda real: real.get_cycle_command(key))
+
+    def prune_cycle_commands(self, before: datetime) -> int:
+        return self._require().prune_cycle_commands(before)
+
+    def tally_cycle_observations(self, cycle_id: str) -> ObservationTally:
+        return self._read(
+            ObservationTally(by_source={}, set_aside={}), lambda real: real.tally_cycle_observations(cycle_id)
+        )
 
     # --- child lineage (a parent served from here keeps its lineage in this store) ---
 

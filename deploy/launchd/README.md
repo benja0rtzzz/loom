@@ -55,8 +55,8 @@ uv run --offline python -m loom.config --launchd /absolute/path/to/your-bundle.y
   > /tmp/com.loom.core.plist
 ```
 
-One job runs the whole cycle, so each adapter polls once per `evaluate_every`;
-a `trigger.interval` other than that is refused at load. The
+One job runs the whole cycle, so an adapter has no cadence of its own:
+`goal.evaluate_every` sets it. The
 machine-derived placeholders (`__UV_BIN__`, `__LOOM_REPO__`, `__HOME__`, …)
 are still yours to fill with the `sed` line above (pointed at
 `/tmp/com.loom.core.plist`), then install that file in place of the sample.

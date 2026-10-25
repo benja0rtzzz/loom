@@ -72,10 +72,10 @@ from loom.core.loop import (
     CycleResult,
     _apply_cooldown,
     _build_messages,
-    _check_extracted_value,
     _consume,
     run_cycle,
 )
+from loom.core.value_check import check_extracted_value as _check_extracted_value
 from loom.inference import ChatTransport, Completion, Role, TransportError
 from loom.inference.embeddings import Embedder
 from loom.safety.executor import Executor
@@ -185,7 +185,7 @@ def _on_target_bundle(**overrides) -> Bundle:
         goal=ObjectiveSpec(objectives={"trivial": "1 == 1"}),
         behavior=BehaviorSpec(directive="a terse test agent"),
         inference=InferenceConfig(
-            provider="local", model="m", location=Locality.local,
+            provider="local", model="m", endpoint="http://127.0.0.1:8080/v1", location=Locality.local,
             structured_output=StructuredOutputMode.prompt_fallback,
         ),
     )
@@ -415,7 +415,7 @@ def _fs_adapter(tmp_path) -> FilesystemPollAdapter:
     (tmp_path / "note.md").write_text("hello")
     config = AdapterConfig(
         name="notes",
-        trigger=TriggerSpec(mode=TriggerMode.poll, interval="1d"),
+        trigger=TriggerSpec(mode=TriggerMode.poll),
         normalize=NormalizeSpec(mode=NormalizeMode.passthrough, type="x"),
         options={"path": str(tmp_path)},
     )
@@ -451,7 +451,7 @@ class _FixtureAdapter:
         self.envelopes = envelopes
         self.config = AdapterConfig(
             name="fixture",
-            trigger=TriggerSpec(mode=TriggerMode.poll, interval="5m"),
+            trigger=TriggerSpec(mode=TriggerMode.poll),
             normalize=NormalizeSpec(mode=NormalizeMode.passthrough, type="x"),
             options={"path": "unused"},  # native's required option; never polled
         )
@@ -599,7 +599,7 @@ def _extraction_adapter_config(
         catalog.update(phantom)
     return AdapterConfig(
         name="bank",
-        trigger=TriggerSpec(mode=TriggerMode.poll, interval="5m"),
+        trigger=TriggerSpec(mode=TriggerMode.poll),
         normalize=NormalizeSpec(
             mode=NormalizeMode.declarative,
             type="purchase",
@@ -913,7 +913,7 @@ def _fs_extraction_config(directory: Path, *, on_conflict: OnConflict = OnConfli
     identity, so rewriting a file is the same record with new text."""
     return AdapterConfig(
         name="bank",
-        trigger=TriggerSpec(mode=TriggerMode.poll, interval="5m"),
+        trigger=TriggerSpec(mode=TriggerMode.poll),
         normalize=NormalizeSpec(
             mode=NormalizeMode.declarative,
             type="purchase",
@@ -2304,7 +2304,7 @@ async def test_run_cycle_never_stores_secret_ref(tmp_path):
 
     adapter = AdapterConfig(
         name="secret-source", transport=Transport.singer,
-        trigger=TriggerSpec(mode=TriggerMode.poll, interval="1d"),
+        trigger=TriggerSpec(mode=TriggerMode.poll),
         normalize=NormalizeSpec(type="note"), options={"command": ["true"]},
         auth=AuthSpec(type=AuthType.api_token, secret_ref="vault://fixture/token"),
     )
@@ -2370,7 +2370,7 @@ def _streamed_config(directory: Path) -> AdapterConfig:
     )
     return AdapterConfig(
         name="bank",
-        trigger=TriggerSpec(mode=TriggerMode.poll, interval="5m"),
+        trigger=TriggerSpec(mode=TriggerMode.poll),
         streams={
             "purchases": StreamSpec(normalize=purchases, ingest=IngestSpec(on_conflict=OnConflict.update)),
             "notes": StreamSpec(
@@ -2445,7 +2445,7 @@ class _ItemsAdapter:
 def _skipping_config(name: str) -> AdapterConfig:
     return AdapterConfig(
         name=name,
-        trigger=TriggerSpec(mode=TriggerMode.poll, interval="5m"),
+        trigger=TriggerSpec(mode=TriggerMode.poll),
         streams={"a": StreamSpec(normalize=NormalizeSpec(mode=NormalizeMode.passthrough, type="x"))},
         options={"path": "unused", "stream_from": "$.kind"},
     )

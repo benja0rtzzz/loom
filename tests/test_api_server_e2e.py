@@ -38,6 +38,7 @@ behavior:
 inference:
   provider: local
   model: m
+  endpoint: http://127.0.0.1:8080/v1
   location: local
   structured_output: prompt_fallback
 storage:

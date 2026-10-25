@@ -44,7 +44,6 @@ adapters:
       type: none
     trigger:
       mode: poll
-      interval: 5m
     normalize:
       mode: passthrough
       timestamp_from: "$.ts"
@@ -77,6 +76,7 @@ capabilities:
 inference:
   provider: local
   model: "foundation-models:on-device"
+  endpoint: "http://127.0.0.1:8080/v1"   # a local OpenAI-compatible server; 'local' has no default endpoint
   location: local
   structured_output: prompt_fallback
 
@@ -90,8 +90,8 @@ limits:
 output_schema:
   fields:
     active_children:
-      type: list
-      item_type: str
+      type: array
+      item_type: string
       description: "Aliases of children currently live this cycle."
 
 # --- observability ---------------------------------------------------------

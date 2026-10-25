@@ -67,7 +67,6 @@ adapters:
       secret_ref: "vault://migration/runner-token"
     trigger:
       mode: poll
-      interval: 1h
     normalize:
       mode: declarative
       type_from: "$.event_type"      # 'migration_progress' | 'migration_batch'
@@ -97,7 +96,6 @@ adapters:
       type: none
     trigger:
       mode: poll
-      interval: 1h
     normalize:
       mode: envelope
     catalog:
@@ -160,8 +158,8 @@ output_schema:
       values: ["discovery", "backfill", "verification", "cutover", "done"]
       description: "Which phase of the migration this cycle's work falls into."
     blocking_issues:
-      type: list
-      item_type: str
+      type: array
+      item_type: string
       description: "Anything currently blocking progress toward the deadline."
   max_retries: 2
 

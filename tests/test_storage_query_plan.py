@@ -189,3 +189,30 @@ def test_skips_lookup_primary_key_search(backend):
     plan = _explain(backend._conn, sql)
     assert "SEARCH cycle_skips USING PRIMARY KEY (cycle_id=?)" in plan, plan
     assert "SCAN cycle_skips" not in plan, plan
+
+
+# --- tally_cycle_observations: a command's per-source and per-reason counts ---------------
+
+
+def _tally_sqls(backend) -> list[str]:
+    captured: list[str] = []
+    backend._conn.set_trace_callback(captured.append)
+    try:
+        backend.tally_cycle_observations("cycle-50")
+    finally:
+        backend._conn.set_trace_callback(None)
+    sqls = [q for q in captured if q.strip().upper().startswith("SELECT") and "FROM observations" in q]
+    assert len(sqls) == 2, captured  # the count per source, and the count per held field's reason
+    return sqls
+
+
+def test_tally_cycle_uses_index(backend):
+    sqls = _tally_sqls(backend)
+    for sql in sqls:
+        _assert_uses_index(_explain(backend._conn, sql), "observations", "idx_observations_cycle")
+
+    backend._conn.execute("DROP INDEX idx_observations_cycle")
+    backend._conn.commit()
+    with closing(sqlite3.connect(str(backend.path))) as fresh:  # a fresh connection: see `_assert_index_matters`
+        for sql in sqls:
+            _assert_scans_without_index(_explain(fresh, sql), "observations", "idx_observations_cycle")

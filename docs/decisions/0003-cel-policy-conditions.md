@@ -10,10 +10,9 @@ our own.
    and a homegrown language becomes a buggy half-language.
 2. **One general grammar; domain meaning comes from bindings.** The core ships the evaluator and a
    neutral activation context; bundles bring their vocabulary through adapter envelopes and
-   `params_schema`. A capability condition evaluates over `{m, actor, action, state}`: `m.*` is the
-   measures namespace (ADR 0004; there is no `goal` or `metrics` namespace), `action` is the model's
-   `ActionProposal` (`method`, `params`, `rationale`), and `state` is current observations and
-   context.
+   `params_schema`. A capability condition evaluates over `{m, actor, action}`: `m.*` is the
+   measures namespace (ADR 0004; there is no `goal` or `metrics` namespace), and `action` is the model's
+   `ActionProposal` (`method`, `params`, `rationale`).
 3. **`actor` is engine-supplied, never model-sourced.** It is the `Principal` bound from the cycle's
    real trigger: the authenticated API caller, `system` for a heartbeat, `adapter` for an
    adapter-triggered cycle. It exists only in capability conditions, not in objectives or

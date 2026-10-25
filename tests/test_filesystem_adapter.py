@@ -38,7 +38,7 @@ from .support import make_bundle
 def _adapter_config(tmp_path, *, normalize: NormalizeSpec, **overrides) -> AdapterConfig:
     kwargs = dict(
         name="notes",
-        trigger=TriggerSpec(mode=TriggerMode.poll, interval="1d"),
+        trigger=TriggerSpec(mode=TriggerMode.poll),
         normalize=normalize,
         options={"path": str(tmp_path)},
     )
@@ -64,7 +64,7 @@ def test_rejects_any_non_none_auth(tmp_path):
     # Refused at load too; the unvalidated copy reaches the constructor's own check.
     config = _adapter_config(
         tmp_path, normalize=NormalizeSpec(mode=NormalizeMode.passthrough, type="note")
-    ).model_copy(update={"auth": AuthSpec(type=AuthType.api_token, secret_ref="vault://x")})
+    ).model_copy(update={"auth": AuthSpec(type=AuthType.api_token, secret_ref="vault://x/token")})
     with pytest.raises(ValueError, match="no auth"):
         FilesystemPollAdapter(config)
 
@@ -148,6 +148,20 @@ async def test_fetch_custom_pattern_recursive(tmp_path):
     )
     recursive_names = {e.fields["name"] for e in await _collect(FilesystemPollAdapter(recursive))}
     assert recursive_names == {"top.md", "deep.md"}
+
+
+async def test_pattern_selects_the_files(tmp_path):
+    for name in ("a.md", "b.txt", "c.json"):
+        (tmp_path / name).write_text(name, encoding="utf-8")
+    normalize = NormalizeSpec(mode=NormalizeMode.passthrough, type="note")
+
+    async def names(**options) -> set:
+        config = _adapter_config(tmp_path, normalize=normalize, options={"path": str(tmp_path), **options})
+        return {e.fields["name"] for e in await _collect(FilesystemPollAdapter(config))}
+
+    assert await names() == {"a.md"}  # the default glob
+    assert await names(pattern="*.txt") == {"b.txt"}
+    assert await names(pattern="*.[tj]*") == {"b.txt", "c.json"}
 
 
 async def test_fetch_skips_gate_rejected(tmp_path):
@@ -372,7 +386,7 @@ async def test_dropped_markdown_to_sqlite(tmp_path):
     )
     config = AdapterConfig(
         name="notes",
-        trigger=TriggerSpec(mode=TriggerMode.poll, interval="1d"),
+        trigger=TriggerSpec(mode=TriggerMode.poll),
         normalize=normalize,
         options={"path": str(notes_dir)},
         catalog={"note": {"title": "string", "body": "string"}},

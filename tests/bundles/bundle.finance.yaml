@@ -44,7 +44,6 @@ adapters:
       type: none
     trigger:
       mode: poll
-      interval: 5m
     normalize:
       mode: declarative
       identity:
@@ -99,7 +98,7 @@ output_schema:
       values: ["under_budget", "approaching_limit", "exceeded"]
       description: "Current spending status relative to budget."
     recommended_action:
-      type: str
+      type: string
       description: "Action recommended based on spending analysis."
   max_retries: 1
 

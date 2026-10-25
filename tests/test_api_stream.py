@@ -138,8 +138,8 @@ def test_omitted_select_full_columns(client, read_only_storage):
     assert event["kind"] == "observation"
     assert set(event["data"].keys()) == {
         "source", "id", "type", "timestamp", "ingested_at", "timestamp_imputed", "raw_ref", "tags", "fields",
-        # `extracted`/`unextracted` join the selectable set for clients.
-        "extracted", "unextracted",
+        # `extracted`/`unextracted` join the selectable set for clients, `unextracted_reason` beside the latter.
+        "extracted", "unextracted", "unextracted_reason",
         "cycle",
     }
     assert event["data"]["id"] == "o2"
@@ -669,7 +669,7 @@ class _OneShotAdapter:
         self._sent = False
         self.config = AdapterConfig(
             name="fixture",
-            trigger=TriggerSpec(mode=TriggerMode.poll, interval="5m"),
+            trigger=TriggerSpec(mode=TriggerMode.poll),
             normalize=NormalizeSpec(mode=NormalizeMode.passthrough, type="note"),
             options={"path": "unused"},  # native's required option; never polled
         )
@@ -701,7 +701,7 @@ def _reasoning_bundle(**overrides) -> Bundle:
         measures={"count_x": {"aggregation": "count", "filter": "type == 'x'", "default": 0}},
         behavior=BehaviorSpec(directive="a test bundle"),
         inference=InferenceConfig(
-            provider="local", model="m", location=Locality.local,
+            provider="local", model="m", endpoint="http://127.0.0.1:8080/v1", location=Locality.local,
             structured_output=StructuredOutputMode.prompt_fallback,
         ),
         capabilities=[

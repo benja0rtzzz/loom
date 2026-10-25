@@ -20,6 +20,7 @@ from .backend import (
     ObservationCursor,
     ObservationPage,
     ObservationQueryError,
+    ObservationTally,
     StorageBackend,
     StorageFull,
 )
@@ -69,6 +70,7 @@ __all__ = [
     "ObservationCursor",
     "ObservationPage",
     "ObservationQueryError",
+    "ObservationTally",
     "StorageBackend",
     "StorageFull",
     "SqliteStorageBackend",

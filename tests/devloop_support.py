@@ -40,7 +40,7 @@ from loom.api import __main__ as api_main_module
 from loom.api.__main__ import main as api_main
 from loom.core import __main__ as core_main_module
 from loom.config import load_bundle
-from loom.contracts import ApprovalMode, Bundle, OnConflict, Principal, PrincipalKind
+from loom.contracts import ActionProposal, ApprovalMode, Bundle, OnConflict, Principal, PrincipalKind
 from loom.core import Commands, Supervision, Supervisor, run_cycle
 from loom.core.children import SupervisedRegistry
 from loom.core.runner import Launch, Runner as Runner_, Started, _lock_held
@@ -632,7 +632,8 @@ class Loop:
 
     def decision(self, method: str) -> ApprovalMode:
         capability = self.registry.capability(method)
-        return evaluate_gate(capability, Principal(id="t", kind=PrincipalKind.service), self.measures()).mode
+        probe = ActionProposal(method=method, rationale="gate probe")
+        return evaluate_gate(capability, Principal(id="t", kind=PrincipalKind.service), self.measures(), probe).mode
 
     async def cycle(self, *replies: dict[str, Any], at: datetime, adapters=(), secrets=None):
         self._measured = None
@@ -675,7 +676,7 @@ class Log:
         (tmp_path / "log").mkdir()
         data = {"name": "fake-parent", "schema_version": "v1", "goal": {"objectives": {"noop": "m.events >= 0"}},
                 "measures": {"events": {"aggregation": "count", "default": 0}}, "behavior": {"directive": "a log"}, "adapters": [events],
-                "inference": {"provider": "local", "model": "m", "location": "local", "structured_output": "prompt_fallback"},
+                "inference": {"provider": "local", "model": "m", "endpoint": "http://127.0.0.1:8080/v1", "location": "local", "structured_output": "prompt_fallback"},
                 "storage": {"options": {"path": str(tmp_path / "log" / "log.sqlite3")}}}
         bundle = Bundle.model_validate(data)
         self.storage = SqliteStorageBackend(bundle, shared_across_threads=True)

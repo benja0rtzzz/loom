@@ -71,7 +71,6 @@ adapters:
       type: none
     trigger:
       mode: poll
-      interval: 5m
     normalize:
       mode: declarative
       identity:
@@ -85,7 +84,7 @@ adapters:
         cpu_pct: { path: "$.cpu.pct" }
       tags: ["fleet"]
     catalog:                        # discovered field-schema snapshot, pinned to revision
-      host_metric: { hostname: string, disk_pct_used: float, cpu_pct: float }
+      host_metric: { hostname: string, disk_pct_used: number, cpu_pct: number }
     options:
       command: ["tap-host-metrics"]
 
@@ -98,7 +97,6 @@ adapters:
       secret_ref: "vault://fleet/liveness-token"
     trigger:
       mode: poll
-      interval: 5m
     normalize:
       mode: passthrough
       timestamp_from: "$.ts"
@@ -150,6 +148,7 @@ capabilities:
 inference:
   provider: local
   model: "foundation-models:on-device"
+  endpoint: "http://127.0.0.1:8080/v1"   # a local OpenAI-compatible server; 'local' has no default endpoint
   location: local
   structured_output: prompt_fallback
 
@@ -163,8 +162,8 @@ limits:
 output_schema:
   fields:
     affected_hosts:
-      type: list
-      item_type: str
+      type: array
+      item_type: string
       description: "Hostnames implicated this cycle."
     severity:
       type: enum
@@ -190,12 +189,13 @@ observability:
 
 # --- export (dict[str, ExportProjection], ADR 0009) --------------------------
 # audit defaults to `payloads: full` (no audit: block above), so every column
-# below -- including the two payload columns -- is a legal row reference.
+# below -- including the two payload columns -- is a legal row reference. Only a
+# `proposed` row carries `model_output` (the proposal), so the filter reads those;
+# `context_ref` is the id of the cycle that made the proposal, not its text.
 export:
   restart_decisions:
     where:
-      checkpoint_stage: [executed]
-      outcome: [success]
+      checkpoint_stage: [proposed]
     row:
       prompt: context_ref
       completion: model_output
