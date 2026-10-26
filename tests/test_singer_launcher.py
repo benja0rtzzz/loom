@@ -54,6 +54,9 @@ from loom.secrets import FileSecretBackend
 from loom.storage import SkipRecord, SqliteStorageBackend
 
 from .support import make_bundle
+from .parse_cache import parsed_once  # noqa: F401  (a fixture)
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
+from .cheap_spawns import spawn_without_fork  # noqa: F401  (a fixture)
 
 # --- the fixture tap ---------------------------------------------------------------
 

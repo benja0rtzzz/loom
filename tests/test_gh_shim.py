@@ -1,6 +1,6 @@
 """No test reaches the real tracker (`gh_shim`, tests/conftest.py).
 
-The doors (scripts/tracker.sh, pr-open.sh, pr-land.sh) are tested against a stub handed
+The doors (scripts/tracker.sh, unit.sh, land.sh) are tested against a stub handed
 in through `GH`. These cases pin what stands behind that: a bare `gh` is the shim, a
 call to it is logged and refused, and the environment carries nothing a real `gh`
 could write with. The teardown that fails a test which called it is the conftest's;

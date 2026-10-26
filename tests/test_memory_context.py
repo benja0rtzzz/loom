@@ -23,6 +23,7 @@ from loom.memory.policies.context import COLD_HEADER, COLD_TRUNCATED
 from loom.storage import SqliteStorageBackend
 
 from .support import make_bundle
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 _NOW = datetime(2026, 7, 26, 12, 0, 0, tzinfo=timezone.utc)
 _OLD = _NOW - timedelta(days=3)

@@ -1,6 +1,6 @@
 """scripts/tooling_map.py: the map from the paths the tooling group covers to the test files that exercise them.
 
-The landing (scripts/pr_land.py) runs only the mapped files for what a PR changed and what main gained since its merge
+The landing (scripts/land_door.py) runs only the mapped files for what a PR changed and what main gained since its merge
 base. These tests keep the map complete, so a missing entry fails here and not in a landing that ran too little: every
 real path under the triggers has an entry, every entry names a real path and real tooling test files, every tooling
 test file is reached from some path, and every file another test reads is mapped to that test. `select` is the
@@ -56,7 +56,7 @@ def _tooling_tests() -> list[str]:
 
 def test_the_listing_reads_the_tree():
     paths = _under_the_triggers()
-    assert len(paths) > 30 and "scripts/pr_land.py" in paths and ".githooks/commit-msg" in paths, "the scan found no tree: it would pass vacuously"
+    assert len(paths) > 30 and "scripts/land_door.py" in paths and ".githooks/commit-msg" in paths, "the scan found no tree: it would pass vacuously"
 
 
 def test_every_trigger_path_has_an_entry():
@@ -103,7 +103,7 @@ def test_the_cap_files_map_to_their_test():
     """tests/test_danger.py::test_every_cap_is_still_set reads every file danger.CAPS and danger.MINS name: a PR that
     changes one runs that test, or a renamed cap constant would show up only at goal end."""
     caps = sorted({*danger.CAPS, *danger.MINS})
-    assert len(caps) > 5 and "scripts/pr_open.py" in caps, "the table is empty or moved: this would pass vacuously"
+    assert len(caps) > 5 and "scripts/unit_door.py" in caps, "the table is empty or moved: this would pass vacuously"
     chosen = {path: _pick([path]) for path in caps}
     missed = [path for path, picked in chosen.items() if not (picked.whole or "tests/test_danger.py" in picked.files)]
     assert missed == [], f"add tests/test_danger.py to each entry in scripts/tooling_map.py: {missed}"
@@ -159,7 +159,7 @@ def test_a_marked_test_runs_itself():
 
 
 def test_a_deleted_file_is_not_run():
-    """The PR deletes a tooling test: it is gone from the tree, the map's own test runs and refuses an entry that still names it."""
+    """The goal deletes a tooling test: it is gone from the tree, the map's own test runs and refuses an entry that still names it."""
     chosen = _pick(["tests/test_old.py"], marked={"tests/test_old.py"}, gone={"tests/test_old.py"})
     assert chosen.runs and chosen.files == ("tests/test_tooling_map.py",)
     mapped = _pick(["scripts/danger_calibrate.py"], gone={"tests/test_danger_calibrate.py"})

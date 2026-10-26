@@ -17,6 +17,8 @@ import pytest
 from loom.tools import children
 from loom.tools.children import Parent, ParentRefused, ParentUnreachable, report_to_parent
 
+from .one_certificate import one_certificate  # noqa: F401  (a fixture)
+
 RECORDS = [{"task": "t1"}, {"task": "t2"}]
 STORED = {"records": [{"index": 0, "status": "stored", "reason": None}, {"index": 1, "status": "stored", "reason": None}]}
 

@@ -67,6 +67,13 @@ def _env(tmp_path, monkeypatch):
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "cfg"))
 
 
+@pytest.fixture(autouse=True)
+def _scratch_root(tmp_path, monkeypatch):
+    """The sweep's scratch is looked for under this test's own TMPDIR, never the machine's (a hook's sweep reads TMPDIR)."""
+    (tmp_path / "tmp").mkdir(exist_ok=True)
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "tmp"))
+
+
 # --- Stop ---------------------------------------------------------------------------------
 
 

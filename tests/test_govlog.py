@@ -784,7 +784,7 @@ def test_a_committed_unit_is_not_dropped(tmp_path, moves):
     result = log.run("unit", "drop", "A6a")
     assert result.returncode == 1
     assert ("unit 'A6a': its commit is on the goal branch, so it is not dropped: bounce it and republish the fix, "
-            "or rework it with `scripts/pr-open.sh <goal> --amend`") in result.stderr
+            "or rework it with `scripts/unit.sh <goal> --amend`") in result.stderr
     assert _get(log, "A6a") == before and [u["unit"] for u in log.units()] == ["A6a"]
 
 
@@ -814,7 +814,7 @@ def test_a_unit_publishes_with_no_pr(tmp_path):
     assert (_get(log, "A6a")["status"], _get(log, "A6a")["pr"]) == ("landed", None)  # closed, and still no PR names it
     log.ok("unit", "set", "B1", *_UNIT_IDENTITY)
     before = _get(log, "B1")
-    result = log.run("unit", "set", "B1", "--pr", "221")  # no flag names a PR: `unit pr` records the goal's, once it is open
+    result = log.run("unit", "set", "B1", "--pr", "221")  # no flag names a PR: a unit's row names its commit only
     assert result.returncode == 2 and "unrecognized arguments: --pr 221" in result.stderr
     assert _get(log, "B1") == before
 
@@ -890,7 +890,7 @@ def test_a_bounced_unit_needs_a_new_commit(tmp_path, moves, last):
     result = log.run("unit", last[0], "A6a", *last[1:])
     assert result.returncode == 1
     assert ("unit 'A6a': its review bounced that commit: publish and close only with the fix's own "
-            "(`scripts/pr-open.sh <goal> --amend`, then --head-sha <the fix>)") in result.stderr
+            "(`scripts/unit.sh <goal> --amend`, then --head-sha <the fix>)") in result.stderr
     assert _get(log, "A6a") == before and [u["unit"] for u in log.units()] == ["A6a"]
 
 

@@ -32,6 +32,7 @@ from loom.storage import workspace_dir
 from loom.tools.files import FileAlreadyExists, PathEscapesDirectory, write_text_file
 
 from .support import make_bundle, wire
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 
 # --- unit tests: the function itself, no bundle/registry involved --------------

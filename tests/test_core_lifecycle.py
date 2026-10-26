@@ -22,6 +22,7 @@ from loom.storage import ObjectiveLifecycle, ObjectiveStatus, StatusRecord, Term
 from .children_support import QUIET
 from .support import envelope, make_bundle, wire
 from .test_core_loop import _ScriptedTransport
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 ACTOR = Principal(id="test", kind=PrincipalKind.service)
 T0 = datetime(2026, 3, 1, 9, 0, tzinfo=timezone.utc)

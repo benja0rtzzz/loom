@@ -26,6 +26,7 @@ from loom.contracts import (
 from loom.storage import SqliteStorageBackend
 
 from .support import make_bundle
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 NOW = datetime(2026, 7, 30, 12, 0, 0, tzinfo=timezone.utc)
 

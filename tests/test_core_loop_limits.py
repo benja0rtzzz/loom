@@ -31,6 +31,8 @@ from loom.safety.executor import Executor
 from loom.safety.registry import Registry
 from loom.storage import LimitsCap, SqliteStorageBackend
 
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
+
 _NOW = datetime(2026, 9, 26, 12, 0, tzinfo=timezone.utc)
 _ACTOR = Principal(id="scheduler", kind=PrincipalKind.schedule, roles=[], authenticated=True)
 

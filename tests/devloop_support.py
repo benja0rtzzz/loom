@@ -56,7 +56,7 @@ from loom_devloop import proc, records, sandbox
 
 from .children_support import Host, left_running, open_store, serving
 from .support import copy_tree
-from .doors import BUDGET_FILE, CHECKLIST, GOOD_VIEW, MAIN_PYPROJECT, Lane, Memory, clean_env, issue_body, pr_land, pr_open, run_door
+from .doors import BUDGET_FILE, CHECKLIST, GOOD_VIEW, MAIN_PYPROJECT, Lane, Memory, clean_env, issue_body, land_door, unit_door, run_door
 from .test_core_loop import _ScriptedTransport as Scripted
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -69,7 +69,7 @@ GOAL_TITLE = "The dev loop on Claude Code"
 GOAL_BRANCH = "goal/2-the-dev-loop-on-claude-code"
 
 QUIET = {"proposals": [], "output": {"recommendation": "nothing", "rationale": "nothing to do"}}
-RULE_SOURCES = [".githooks/commit-msg", "scripts/pr_open.py", "kinds.toml"]  # where the commit rules a worker is told are read from
+RULE_SOURCES = [".githooks/commit-msg", "scripts/unit_door.py", "kinds.toml"]  # where the commit rules a worker is told are read from
 
 
 def proposal(method: str, **params: Any) -> dict[str, Any]:
@@ -97,15 +97,16 @@ def review_request() -> dict[str, Any]:
     return proposal("review", child="reviewer", task=[{"kind": "review_request"}])
 
 
-def bounce(findings: list[str], unit: str = UNIT, lines: list[str] | None = None) -> dict[str, Any]:
+def bounce(findings: list[str], unit: str = UNIT, lines: list[str] | None = None, *, tag: str | None = None) -> dict[str, Any]:
+    """A bounce starts a FRESH worker child (ADR 0015 rule 2): under a tag of its own, never the unit's first worker's."""
     lane = unit.partition("/")[0]
     task = {"kind": "bounce", "unit": unit, "lane": lane, "goal": 2, "worktree": unit.replace("/", "-"), "lines": lines or [CHECKLIST[0]], "findings": findings}
-    return proposal("bounce", child="worker", tag=unit.replace("/", "-"), task=[task])
+    return proposal("bounce", child="worker", tag=tag or f"{unit.replace('/', '-')}-fix", task=[task])
 
 
-def verdict_of(findings: list[str]) -> str:
-    """A judge's final message: the JSON verdict it was asked for."""
-    return json.dumps({"findings": findings, "mutations": ["dropped the guard"]})
+def units_verdict_of(findings: dict[str, list[str]]) -> str:
+    """A judge's final message for the goal's review: one entry per unit, its findings and a mutation (the JSON it was asked for)."""
+    return json.dumps({"units": [{"unit": unit, "findings": found, "mutations": ["dropped the guard"]} for unit, found in findings.items()]})
 
 
 def the_report(covers: list[str] | None = None, message: str | None = None) -> str:
@@ -272,23 +273,11 @@ def issue_item(number: int, title: str, body: str, *, state: str = "open") -> di
             "html_url": f"https://github.com/o/r/issues/{number}"}
 
 
-HOLD_LABEL = "needs-maintainer"  # what the land door puts on a PR it holds
-
-
-def pull_item(number: int, head_ref: str, *, merged: bool = False, state: str | None = None, held: bool = False) -> dict[str, Any]:
-    merged_at = "2026-10-18T10:00:00Z" if merged else None
-    return {"number": number, "title": f"goal {number}", "state": state or ("closed" if merged else "open"), "draft": False,
-            "base": {"ref": "main"}, "head": {"sha": "a" * 40, "ref": head_ref}, "labels": [{"name": HOLD_LABEL}] if held else [], "merged_at": merged_at,
-            "merge_commit_sha": "b" * 40 if merged else None, "created_at": "2026-10-17T10:00:00Z", "updated_at": "2026-10-18T10:00:00Z",
-            "closed_at": merged_at, "html_url": f"https://github.com/o/r/pull/{number}"}
-
-
 class GitHub:
     """GitHub's REST API as the tap reads it, on a loopback port: the goal issue's body is whatever `body()` says now (so a box a
-    door ticked is a box the next read sees), the pull requests whatever `pulls` holds."""
+    door ticked is a box the next read sees). The loop reads issues only: no pull request is read, opened or held."""
 
     def __init__(self, body, number: int = 2, title: str = GOAL_TITLE) -> None:
-        self.pulls: list[dict[str, Any]] = []
         self.state = "open"
         app = FastAPI()
 
@@ -296,13 +285,9 @@ class GitHub:
         def issues(owner: str, repo: str):
             return [issue_item(number, title, body(), state=self.state)]
 
-        @app.get("/repos/{owner}/{repo}/pulls")
+        @app.get("/repos/{owner}/{repo}/pulls")  # the tap asks for them whatever the bundle streams: none exist, none is opened or held
         def pulls(owner: str, repo: str):
-            return self.pulls
-
-        @app.get("/repos/{owner}/{repo}/pulls/{n}")
-        def pull(owner: str, repo: str, n: int):
-            return {**next(p for p in self.pulls if p["number"] == n), "merged": True, "merged_by": {"login": "the-maintainer"}}
+            return []
 
         @app.get("/repos/{owner}/{repo}/labels")
         def labels(owner: str, repo: str):
@@ -331,8 +316,8 @@ class World:
     acts on, or the test then reads back from the log.
 
     A world that `landing` has what the land door asks of a checkout (the budgets and pytest settings on main, a suite runner that prints its
-    CPU line, a PR head on origin) as well as the open door: the hold capability runs both over the `GH` stub. The two doors are the real
-    ones, their Python run in this process as tests/test_pr_open.py runs it, with git for real: a test that started a door as a process
+    CPU line) as well as the unit door: the hold capability runs the landing door over the `GH` stub. The two doors are the real
+    ones, their Python run in this process as tests/test_unit_door.py runs it, with git for real: a test that started a door as a process
     would belong to the tooling group (tests/tooling.py), and these are the product's."""
 
     def __init__(self, tmp_path: Path, lane_template: Path, host: Host, monkeypatch, *, landing: bool = False) -> None:
@@ -448,7 +433,7 @@ class World:
         landing = {"UV": str(self.lane.root / "uv-stub"), "STUB_CPU": "1.5"} if self.landing else {}
         memory = Memory(self.stub, clean_env({**self.stub.env(), **landing, "TMPDIR": str(self.lane.tmpdir)}), cwd=Path(cwd))
         self.doors.append(memory)
-        done = run_door(pr_open if name == proc.OPEN_DOOR else pr_land, [str(a) for a in argv[1:]], memory)
+        done = run_door(unit_door if name == proc.OPEN_DOOR else land_door, [str(a) for a in argv[1:]], memory)
         return proc.Done(done.returncode, done.stdout, done.stderr)
 
     async def _stop_children(self) -> list[str]:
@@ -509,8 +494,8 @@ class World:
         return next(c for c in cycles if c["cycle_id"] == cycle_id)["proposals"]
 
     def goal_commits(self, branch: str = GOAL_BRANCH) -> list[str]:
-        """The subjects of the commits the goal's branch holds on origin that main does not, oldest first."""
-        out = subprocess.run(["git", "log", "--reverse", "--format=%s", f"main..{branch}"], cwd=self.lane.origin, capture_output=True, text=True, check=True)
+        """The subjects of the commits the goal's local branch holds that local main does not, oldest first (nothing is pushed)."""
+        out = subprocess.run(["git", "log", "--reverse", "--format=%s", f"main..{branch}"], cwd=self.work_dir, capture_output=True, text=True, check=True)
         return out.stdout.splitlines()
 
     def child_store(self, alias: str, tag: str) -> Path:
@@ -606,13 +591,6 @@ class Loop:
         body = lines_body(ticked, CHECKLIST[:lines] if lines <= 3 else [f"line {n}" for n in range(lines)])
         self.put("github", issue_record(body), "issues")
 
-    def pull(self, head_ref: str = GOAL_BRANCH, *, merged: bool = False, held: bool = False) -> None:
-        item = pull_item(7, head_ref, merged=merged, held=held)
-        self.put("github", {"number": 7, "title": item["title"], "state": item["state"], "draft": False, "base": "main", "head_sha": "a" * 40,
-                            "head_ref": head_ref, "labels": [HOLD_LABEL] if held else [], "merged": merged, "merged_at": item["merged_at"], "merged_by": None,
-                            "merge_commit_sha": item["merge_commit_sha"], "created_at": item["created_at"], "updated_at": item["updated_at"],
-                            "closed_at": item["closed_at"], "url": item["html_url"]}, "pull_requests")
-
     def suite(self, file: str, *, failed: int = 0) -> None:
         self.put("suite", {"file": file, "timestamp": "2026-10-18T10:00:00Z", "tests": 3, "passed": 3 - failed, "failed": failed, "skipped": 0,
                            "errors": 0, "duration": 0.1}, "runs")
@@ -657,6 +635,8 @@ def _github_tap():
 def issue_record(body: str, number: int = 2) -> dict[str, Any]:
     """The issue record the GitHub tap emits for a body (its own function, in the shape GitHub gives the issue)."""
     return _github_tap()._issue(issue_item(number, GOAL_TITLE, body))
+
+
 
 
 # --- rigs for the handlers, each in this process ---------------------------------------------------------------------------------------------

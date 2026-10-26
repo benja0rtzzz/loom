@@ -28,6 +28,8 @@ from loom.util.time import now_utc
 
 from .support import wire
 from .test_core_loop import _FakeEmbedder
+from .parse_cache import parsed_once  # noqa: F401  (a fixture)
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 FINANCE = Path(__file__).resolve().parent / "bundles" / "bundle.finance.yaml"
 ACTOR = Principal(id="host", kind=PrincipalKind.service)

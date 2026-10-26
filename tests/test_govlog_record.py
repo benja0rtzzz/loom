@@ -2,9 +2,9 @@
 
 The record (a ruling, an escalation) and the notes (an outcome, finding, deviation, blocker) differ in length and in
 what a note needs; a ruling is in force until struck or homed, an escalation open until answered, a finding or blocker
-open until struck or cited by a landed PR; a goal's end deletes what is done and carries what is open. Every case
+open until struck or cited by a landed goal commit; a goal's end deletes what is done and carries what is open. Every case
 drives `govlog.main` in this process against a log under `tmp_path` (the live log is never opened); `gh` is a fake
-`govloop.gh_json`. One case runs a door as a process: pr-land.sh closing what its PR cites.
+`govloop.gh_json`; `cite` and the goal end read real checkouts (a goal commit, its units' commits).
 """
 
 from __future__ import annotations
@@ -24,8 +24,7 @@ import pytest
 from .test_agent_hooks import git
 from .test_govlog import _GOVLOG, _V5_UNITS_DDL, Log
 from .test_govloop import _OLD, _calibrate, _pause, _prompt_template, _uv, prompt_repo, ready, rows, stop, unit  # noqa: F401  (the fixtures)
-from .test_pr_doors import _BODY_SIGNALS, land, land_template  # noqa: F401  (the fixtures)
-from .test_worktrees import _template, branches, commit, put_on, repo, tip, tree  # noqa: F401  (the fixtures)
+from .test_worktrees import _template, branches, commit, land, pushed, repo, tip, tree  # noqa: F401  (the fixtures)
 
 _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT / "scripts"))
@@ -197,7 +196,6 @@ _HOMES = {
     "file empty": ("file", "", False),
     "issue verbatim": ("issue", f"Decided: {WORDS}.", True),
     "issue paraphrased": ("issue", "Decided to ship the narrow door.", False),
-    "pr verbatim": ("pr", f"Decided: {WORDS}.", True),
 }
 
 
@@ -206,11 +204,9 @@ def test_their_words_must_be_in_the_home(tmp_path, monkeypatch, where, home_text
     log = Log(tmp_path)
     ruling = maintainer(log, "narrow door", WORDS)
     root = checkout(tmp_path, **{"docs.md": home_text}) if where == "file" else None
-    calls = gh_says(monkeypatch, **({"issue-view-12": {"body": home_text}} if where == "issue" else {}),
-                    **({"pr-view-12": {"body": home_text, "state": "MERGED"}} if where == "pr" else {}))
+    calls = gh_says(monkeypatch, **({"issue-view-12": {"body": home_text}} if where == "issue" else {}))
     result = home(log, ruling, "docs.md" if where == "file" else "#12", root)
-    assert calls == {"file": [], "issue": [["issue", "view", "12", "--json", "body"]],
-                     "pr": [["issue", "view", "12", "--json", "body"], ["pr", "view", "12", "--json", "body"]]}[where]
+    assert calls == {"file": [], "issue": [["issue", "view", "12", "--json", "body"]]}[where]
     assert (result.returncode == 0) is homed, result.stderr
     if homed:
         assert state(log, "narrow door") == ("docs.md" if where == "file" else "#12", WORDS)
@@ -246,7 +242,7 @@ def test_a_home_is_committed_text(tmp_path):
     for to, why in [("loose.md", "is not a file committed at HEAD"), ("staged.md", "is not a file committed at HEAD"),
                     ("gone.md", "is not a file committed at HEAD"), ("sub", "is not a file committed at HEAD"),
                     ("edited.md", "does not contain the maintainer's words"), ("docs.md", "does not contain the maintainer's words"),
-                    ("../outside.md", "neither an issue or PR number nor a path"), ("/etc/hosts", "neither"), ("docs/..", "neither")]:
+                    ("../outside.md", "neither an issue number nor a path"), ("/etc/hosts", "neither"), ("docs/..", "neither")]:
         refused(home(log, ruling, to, root), why)
     assert state(log, "narrow door") == (None, "ship the narrow door")
 
@@ -362,7 +358,17 @@ def test_who_may_answer_what(tmp_path):
     assert state(log, "which door?")[0] is None
 
 
-# --- cite: a landed PR closes the findings and blockers it names ---------------------------------------------------------
+# --- cite: a landed goal commit closes the findings and blockers it names ------------------------------------------------
+
+
+def cite(log: Log, repo: Path, *args: str):
+    """`cite` for the checkout's tip, the goal commit a landing made: its sha names it."""
+    return log.ok("cite", "--commit", tip(repo), "--repo", str(repo), *args)
+
+
+def cite_run(log: Log, repo: Path, *args: str):
+    return log.run("cite", "--commit", tip(repo), "--repo", str(repo), *args)
+
 
 
 @pytest.mark.parametrize("text, found", [
@@ -384,7 +390,7 @@ def test_a_text_cites_by_its_words(text, found):
     assert govrecord.cited_ids(text) == found
 
 
-def test_a_citation_closes_with_the_pr(tmp_path):
+def test_a_citation_closes_at_goal_commit(tmp_path, repo):
     log = Log(tmp_path)
     log.add("loom", "finding", "a finding")                    # 1
     log.add("loom", "blocker", "a blocker")                    # 2
@@ -393,83 +399,65 @@ def test_a_citation_closes_with_the_pr(tmp_path):
     log.add("loom", "ruling", "a ruling", "--by", "governor")  # 5
     log.add("oka", "finding", "another project's")             # 6
     log.ok("strike", "3", "--reason", "void", "--by", "governor")
-    said = log.ok("cite", "--pr", "7", "--text", " ".join(f"govlog {i}" for i in (1, 2, 3, 4, 5, 6, 99))).stdout
-    assert {e["id"]: e["resolved_by"] for e in every(log)} == {1: "#7", 2: "#7", 3: None, 4: None, 5: None, 6: None}
-    for line in ("govlog 1: finding closed by #7", "govlog 2: blocker closed by #7", "govlog 3: was struck",
+    said = cite(log, repo, "--text", " ".join(f"govlog {i}" for i in (1, 2, 3, 4, 5, 6, 99))).stdout
+    by = tip(repo)[:7]
+    assert {e["id"]: e["resolved_by"] for e in every(log)} == {1: by, 2: by, 3: None, 4: None, 5: None, 6: None}
+    for line in (f"govlog 1: finding closed by {by}", f"govlog 2: blocker closed by {by}", "govlog 3: was struck",
                  "govlog 4: is an entry of kind outcome, and a citation closes a finding or a blocker only", "govlog 5: is an entry of kind ruling",
                  "govlog 6: belongs to project oka, not loom", "govlog 99: no such entry"):
         assert f"govlog: {line}" in said
 
 
-def test_the_first_citation_stands(tmp_path):
+def test_the_first_citation_stands(tmp_path, repo):
     log = Log(tmp_path)
     log.add("loom", "finding", "a problem")
-    log.ok("cite", "--pr", "7", "--text", "govlog 1")
-    again = log.ok("cite", "--pr", "#9", "--text", "also govlog 1")
-    assert "was already closed by #7; the first citation stands" in again.stdout
-    assert state(log, "a problem")[0] == "#7"
-    refused(log.run("cite", "--pr", "seven", "--text", "govlog 1"), "--pr must be a PR number")
+    cite(log, repo, "--text", "govlog 1")
+    first = tip(repo)[:7]
+    git(repo, "commit", "-q", "--allow-empty", "-m", "a later landing")
+    again = cite(log, repo, "--text", "also govlog 1")
+    assert f"was already closed by {first}; the first citation stands" in again.stdout
+    assert state(log, "a problem")[0] == first
+    refused(log.run("cite", "--commit", "seven", "--repo", str(repo), "--text", "govlog 1"), "--commit must name a commit")
 
 
-def test_a_text_citing_nothing_opens_no_log(tmp_path):
+def test_a_text_citing_nothing_opens_no_log(tmp_path, repo):
     log = Log(tmp_path)
-    assert "cites no entry" in log.ok("cite", "--pr", "7", "--text", "```\ngovlog 1\n```").stdout
+    assert "cites no entry" in cite(log, repo, "--text", "```\ngovlog 1\n```").stdout
     assert not log.db.exists()  # a landing that cites nothing touches nothing
 
 
-def test_a_file_is_read_whole(tmp_path):
+def test_a_file_is_read_whole(tmp_path, repo):
     log = Log(tmp_path)
     log.add("loom", "finding", "in the body")
     log.add("loom", "finding", "in the message")
     (tmp_path / "body.md").write_text("Refs #214\n\n```\ngovlog 1\n```\n", encoding="utf-8")
     (tmp_path / "msg.txt").write_text("fix(#214): the second\r\n\r\nFixes govlog 2\r\n", encoding="utf-8")
-    log.ok("cite", "--pr", "7", "--file", str(tmp_path / "body.md"), "--file", str(tmp_path / "msg.txt"))
-    assert [e["resolved_by"] for e in log.entries()] == [None, "#7"]
-    refused(log.run("cite", "--pr", "7", "--file", str(tmp_path / "gone.md")), "cannot read")
-    assert "No such file" in log.run("cite", "--pr", "7", "--file", str(tmp_path / "gone.md")).stderr
+    cite(log, repo, "--file", str(tmp_path / "body.md"), "--file", str(tmp_path / "msg.txt"))
+    assert [e["resolved_by"] for e in log.entries()] == [None, tip(repo)[:7]]
+    refused(cite_run(log, repo, "--file", str(tmp_path / "gone.md")), "cannot read")
+    assert "No such file" in cite_run(log, repo, "--file", str(tmp_path / "gone.md")).stderr
 
 
-def test_a_recurrence_is_logged_after_close(tmp_path):
+def test_a_recurrence_is_logged_after_close(tmp_path, repo):
     log = Log(tmp_path)
     twin = ("add", "--project", "loom", "--kind", "finding", "--summary", "the cache is stale", "--ref", "#9")
     log.ok(*twin)
     refused(log.run(*twin), "duplicate of entry 1")  # while it is open
-    log.ok("cite", "--pr", "7", "--text", "govlog 1")
+    cite(log, repo, "--text", "govlog 1")
     assert "logged entry 2" in log.ok(*twin).stdout  # closed: this is a new occurrence
     refused(log.run(*twin), "duplicate of entry 2")
     log.ok("strike", "2", "--reason", "void", "--by", "governor")
     assert "logged entry 3" in log.ok(*twin).stdout  # struck: the same
 
 
-def test_an_open_fence_ends_with_its_text(tmp_path):
+def test_an_open_fence_ends_with_its_text(tmp_path, repo):
     log = Log(tmp_path)
     log.add("loom", "finding", "in the example")
     log.add("loom", "finding", "in the message")
     (tmp_path / "body.md").write_text("Refs #214\n\n```\nan example never closed\ngovlog 1\n", encoding="utf-8")
     (tmp_path / "msg.txt").write_text("fix(#214): the second, govlog 2\n", encoding="utf-8")
-    log.ok("cite", "--pr", "7", "--file", str(tmp_path / "body.md"), "--file", str(tmp_path / "msg.txt"))
-    assert [e["resolved_by"] for e in log.entries()] == [None, "#7"]
-
-
-def test_a_landing_closes_what_it_cites(land, tmp_path):
-    """pr-land.sh as a process: after the merge, the PR's body and its commit message are read, each alone; a log it cannot
-    write leaves the landing done, with a warning; a dry run closes nothing."""
-    log = Log(tmp_path / "gl")
-    for summary in ("fixed by the message", "fixed by the body", "left open"):
-        log.add("loom", "finding", summary)
-    land.push_head(subject="feat(#7): the fix for govlog 1")
-    land.set_view(body=_BODY_SIGNALS + "\nAlso govlog 2.\n```\nan example left open")  # a fence open to the end of the body
-    held_back = land.run("7", "--dry-run", env={"GOVLOG_DB": str(log.db)})
-    assert held_back.returncode == 0 and [e["resolved_by"] for e in log.entries()] == [None, None, None]  # nothing merged
-    (tmp_path / "file").write_text("not a folder")
-    broken = land.run("7", env={"GOVLOG_DB": str(tmp_path / "file" / "log.sqlite")})  # a log that cannot be written
-    assert broken.returncode == 0, broken.stderr
-    assert "PR #7 landed, but the entries it cites were not closed" in broken.stderr and "PR #7 landed" in broken.stdout
-    assert ("pr", "merge") in land.stub.verbs()
-    done = land.run("7", env={"GOVLOG_DB": str(log.db)})
-    assert done.returncode == 0, done.stderr
-    assert "govlog 1: finding closed by #7" in done.stdout and "govlog 2: finding closed by #7" in done.stdout
-    assert [e["resolved_by"] for e in log.entries()] == ["#7", "#7", None]
+    cite(log, repo, "--file", str(tmp_path / "body.md"), "--file", str(tmp_path / "msg.txt"))
+    assert [e["resolved_by"] for e in log.entries()] == [None, tip(repo)[:7]]
 
 
 # --- a goal's end: what is done goes, what is open stays ---------------------------------------------------------------
@@ -593,55 +581,49 @@ def test_prune_keeps_what_a_goal_end_carries(tmp_path):
 # --- a goal's end closes what a hand-merged PR cites, and cleans up after the goal --------------------------------------
 
 
-def merged_pr(number: int, body: str, *commits: tuple) -> dict:
-    return {"number": number, "title": f"feat(#214): change {number}", "state": "MERGED", "labels": [], "body": body,
-            "commits": [{"messageHeadline": head, "messageBody": rest} for head, rest in commits]}
-
-
 def aged(log: Log) -> None:
     """Every entry and unit so far is from before the stop, so the goal end's prune deletes it once it is done."""
     log.sql("UPDATE entries SET created_at = ?", (_OLD,))
     log.sql("UPDATE units SET updated_at = ?", (_OLD,))
 
 
-def test_a_goal_end_closes_a_held_merge(tmp_path):
-    """The maintainer merges a held PR by hand, so no landing closed what it cites: the goal end reads the goal's merged PRs,
-    their bodies and their commits' messages, and the first citation stands. (The report lists what the prune deleted.)"""
+def test_a_goal_end_closes_its_citations(repo, tmp_path):
+    """The goal's landed commit and its unit's commit name findings they fix: the goal end reads them with git (no gh), closes
+    what is open and names the goal commit's sha7. The first citation stands, a citation in a fenced block is an example, and
+    a finding no goal commit cites stays open. (The report lists what the prune deleted.)"""
     log = Log(tmp_path)
-    for summary in ("fixed by the hold", "fixed by its commit", "fixed by a landing", "left open", "cited by another goal", "cited as code"):
-        log.add("loom", "finding", summary)
+    for summary in ("fixed by the landing", "fixed by a unit's commit", "fixed by an earlier citation", "left open",
+                    "cited by another goal", "cited as code"):
+        log.add("loom", "finding", summary)  # 1 to 6
     ready(log)
-    log.ok("cite", "--pr", "7", "--text", "govlog 3")  # the landing closed this one
-    held = merged_pr(301, "Refs #214\n\nFixes govlog 1 and govlog 3.\n\n```\ngovlog 6\n```\n", ("feat(#214): a", "Unit: gates/214-a\n\nFixes govlog 2."))
+    cite(log, repo, "--text", "govlog 3")  # closed by the checkout's tip before the landing
+    early, base = tip(repo)[:7], tip(repo)
+    message = "goal(#214): the goal\n\nFixes govlog 1 and govlog 3.\n\n```\ngovlog 6\n```\n\nUnit: gates/214-a\nGoal: 214\n"
+    landed = git(repo, "commit-tree", "HEAD^{tree}", "-p", base, "-m", message).strip()
+    git(repo, "reset", "-q", "--keep", landed)
+    unit = git(repo, "commit-tree", "HEAD^{tree}", "-p", base, "-m", "feat(#214): a\n\nFixes govlog 2.").strip()
+    git(repo, "update-ref", "refs/heads/goal/214-a", unit)
     aged(log)
-    result = stop(log, tmp_path, prs=[held, merged_pr(302, "Refs #999\n\nFixes govlog 5.\n")])
-    assert "govlog 1: finding closed by #301" in result.stdout and "govlog 2: finding closed by #301" in result.stdout
-    assert "govlog 3" not in result.stdout, "the landing's close is not news"
-    assert {e["summary"]: e["resolved_by"] for e in log.entries() if e["kind"] == "finding"} == {s_: None for s_ in ("left open", "cited by another goal", "cited as code")}
+    result = stop(log, tmp_path, prs=None, repo=repo)
+    by = landed[:7]
+    assert f"govlog 1: finding closed by {by}" in result.stdout and f"govlog 2: finding closed by {by}" in result.stdout
+    assert "govlog 3" not in result.stdout, "the earlier citation's close is not news"
+    assert {e["summary"]: e["resolved_by"] for e in log.entries() if e["kind"] == "finding"} == {
+        "left open": None, "cited by another goal": None, "cited as code": None}, "the closed ones are pruned at the goal's end"
     report = (log.db.parent / "reports" / "goal-214.md").read_text(encoding="utf-8")
-    assert re.search(r"fixed by the hold .*; closed by #301 ", report) and re.search(r"fixed by its commit .*; closed by #301 ", report)
-    assert re.search(r"fixed by a landing .*; closed by #7 ", report), "the first citation stands"
+    assert re.search(rf"fixed by the landing .*; closed by {by} ", report) and re.search(rf"fixed by a unit's commit .*; closed by {by} ", report)
+    assert re.search(rf"fixed by an earlier citation .*; closed by {early} ", report), "the first citation stands"
 
 
-_GH_FAILS = {"an error": 'echo "no answer for $*" >&2; exit 1', "a revoked credential": 'echo "HTTP 401: Bad credentials" >&2; exit 4',
-             "malformed JSON": "echo '[{\"number\": 1'", "not a list": "echo '{\"message\": \"Bad credentials\"}'"}
-
-
-@pytest.mark.parametrize("how", _GH_FAILS)
-def test_a_goal_end_gh_down_leaves_open(tmp_path, how):
-    """gh down (or its answer unreadable): what the merged PRs cite stays open and a notice-level finding says so; the stop stands."""
+def test_a_goal_end_needs_a_goal_commit(repo, tmp_path):
+    """Only a goal commit names what a goal closes: a plain commit that cites a finding closes nothing."""
     log = Log(tmp_path)
-    log.add("loom", "finding", "cited by a hold")
+    log.add("loom", "finding", "cited by a plain commit")
     ready(log)
-    stub = tmp_path / "gh-stub"
-    stub.write_text(f'#!/bin/sh\ncase "$1 $2" in\n"issue view") echo \'{{"state": "CLOSED", "body": ""}}\';;\n*) {_GH_FAILS[how]};;\nesac\n')
-    stub.chmod(0o755)
-    done = log.run("run", "stop", "--goal", "214", "--reason", "done", "--repo", str(tmp_path), env={"GH": str(stub), **_calibrate(tmp_path)})
-    assert done.returncode == 0, done.stderr
-    assert "the merged PRs were not read for citations, so what they cite stays open" in done.stdout
-    assert [e["resolved_by"] for e in log.entries() if e["summary"] == "cited by a hold"] == [None]
-    (finding,) = [e for e in log.entries() if e["kind"] == "finding" and "not read for citations" in e["summary"]]
-    assert (finding["severity"], finding["ref"]) == ("notice", "#214") and rows(log, "SELECT state FROM runs") == [("consolidating",)]
+    git(repo, "commit", "-q", "--allow-empty", "-m", "feat(#214): plain\n\nFixes govlog 1.")
+    aged(log)
+    result = stop(log, tmp_path, prs=None, repo=repo)
+    assert result.returncode == 0 and [e["resolved_by"] for e in log.entries() if e["kind"] == "finding"] == [None]
 
 
 def unit_row(log: Log, name: str, path: Path, branch: str, goal: str = "214") -> None:
@@ -652,15 +634,15 @@ def unit_row(log: Log, name: str, path: Path, branch: str, goal: str = "214") ->
 
 
 def cleaned_goal(repo: Path, log: Log) -> dict:
-    """Goal 214 ended: a finished unit, a dirty one, its local goal branch; goal 215's finished unit beside them."""
+    """Goal 214 ended: a finished unit, a dirty one, its local goal branch; goal 215's finished unit beside them. Goal 214's commit
+    is on origin's main, so its goal branch is finished; goal 215's is not landed."""
     ready(log)
     own, dirty, other = tree(repo, "a", "gates/214-a"), tree(repo, "dirty", "gates/214-dirty"), tree(repo, "b", "gates/215-b")
-    commit(own, "a")
-    commit(other, "b")
-    put_on(repo, "goal/214-x", "gates/214-a")
-    put_on(repo, "goal/215-y", "gates/215-b")
-    git(repo, "branch", "goal/214-x", "origin/goal/214-x")  # the door's own copy
-    git(repo, "branch", "goal/215-y", "origin/goal/215-y")
+    commit(own, "a", unit="gates/214-a")
+    commit(other, "b", unit="gates/215-b")
+    git(repo, "branch", "goal/214-x")
+    git(repo, "branch", "goal/215-y")
+    pushed(repo, land(repo, "214", "gates/214-a", "gates/214-dirty"))
     (dirty / "stray.txt").write_text("x\n")
     for name, path, branch, goal in (("A", own, "gates/214-a", "214"), ("D", dirty, "gates/214-dirty", "214"), ("B", other, "gates/215-b", "215")):
         unit_row(log, name, path, branch, goal)
@@ -684,7 +666,6 @@ def test_a_goal_end_cleans_up_after_it(repo, tmp_path):
     assert "govlog: cleanup: removed worktree a and branch gates/214-a" in result.stdout and "govlog: cleanup: removed branch goal/214-x" in result.stdout
     assert not trees["own"].exists() and trees["dirty"].is_dir() and trees["other"].is_dir()
     assert branches(repo) == {"main", "gates/214-dirty", "gates/215-b", "goal/215-y"}, "goal 215's own are none of this goal's"
-    assert git(repo, "ls-remote", "--heads", "origin", "goal/214-x").strip(), "origin's goal branch stays"
     assert not [e for e in log.entries() if "worktree" in e["summary"] or "branch" in e["summary"]], "the cleanup logs nothing"
     pruned = re.search(r"pruned (\d+) entries and (\d+) closed units", result.stdout)
     last = cleanup_of(log)
@@ -729,14 +710,15 @@ def test_a_goal_end_tells_what_was_refused(repo, tmp_path, monkeypatch):
     assert not trees["own"].exists() and "gates/214-a" not in branches(repo) and trees["dirty"].is_dir()
 
 
-def test_a_goal_end_without_origin(repo, tmp_path):
+def test_a_goal_end_needs_no_origin(repo, tmp_path):
+    """The sweep reads the refs this checkout holds and fetches nothing: an origin that is gone changes nothing."""
     log = Log(tmp_path)
     trees = cleaned_goal(repo, log)
     shutil.rmtree(tmp_path / "origin.git")
-    result = stop(log, tmp_path, prs=[], repo=repo)
-    assert result.returncode == 0 and "govlog: cleanup: note: origin gave no answer (" in result.stdout and trees["own"].is_dir()
-    last = cleanup_of(log)
-    assert "- Removed (0): none\n" in last and "- note: origin gave no answer (" in last
+    result = stop(log, tmp_path, prs=None, repo=repo)
+    assert result.returncode == 0 and "govlog: cleanup: removed worktree a and branch gates/214-a" in result.stdout
+    assert not trees["own"].exists() and trees["dirty"].is_dir()
+    assert "- Removed (2): worktree a and branch gates/214-a; branch goal/214-x\n" in cleanup_of(log)
 
 
 @pytest.mark.parametrize(("code", "seconds", "note"), [
@@ -755,20 +737,8 @@ def test_a_cleanup_that_cannot_run_is_a_note(tmp_path, monkeypatch, code, second
 
 # --- the sitting brief --------------------------------------------------------------------------------------------------
 
-_PRS = [{"number": 301, "title": "feat(#214): a", "state": "MERGED", "labels": [], "body": "Refs #214\n", "createdAt": "2999-01-02T00:00:00Z"},
-        {"number": 302, "title": "feat(#214): b", "state": "OPEN", "labels": [{"name": "needs-maintainer"}], "body": "Refs #214\n",
-         "createdAt": "2999-01-02T00:00:00Z"},
-        {"number": 303, "title": "feat(#214): older", "state": "MERGED", "labels": [], "body": "Refs #214\n", "createdAt": "2000-01-01T00:00:00Z"},
-        {"number": 304, "title": "feat(#214): c", "state": "MERGED", "labels": [{"name": "review-later"}], "body": "Refs #214\n",  # a retired label
-         "createdAt": "2999-01-02T00:00:00Z"},
-        {"number": 305, "title": "feat(#214): d", "state": "OPEN", "labels": [], "body": "Refs #214\n", "createdAt": "2999-01-02T00:00:00Z"},
-        {"number": 306, "title": "feat(#214): e", "state": "CLOSED", "labels": [], "body": "Refs #214\n", "createdAt": "2999-01-02T00:00:00Z"},
-        {"number": 307, "title": "feat(#214): f", "state": "CLOSED", "labels": [], "body": "Refs #214\n", "createdAt": "2999-01-02T00:00:00Z"}]
-
-
-def test_the_brief_has_four_sections(tmp_path, monkeypatch):
+def test_the_brief_has_four_sections(tmp_path):
     log = Log(tmp_path)
-    gh_says(monkeypatch, **{"pr-list": _PRS})
     root = checkout(tmp_path, **{"t.md": "do it that way"})
     log.add("loom", "ruling", "the governor chose", "--by", "governor")                          # 1
     maintainer(log, "keep the lock beside the log", 'Keep it "beside"\nthe log.')               # 2
@@ -779,12 +749,12 @@ def test_the_brief_has_four_sections(tmp_path, monkeypatch):
     log.add("loom", "finding", "the cache is stale", "--ref", "#240")                           # 6
     log.add("loom", "blocker", "gh is down", "--ref", "unit GR")                                # 7
     log.add("loom", "finding", "fixed already", "--ref", "#241")                                # 8
-    log.ok("cite", "--pr", "5", "--text", "govlog 8")
+    log.ok("cite", "--commit", "HEAD", "--repo", str(root), "--text", "govlog 8")
     unit(log, "U1")
     log.ok("unit", "set", "U1", "--status", "waiting-maintainer", "--blocked-on", "a decision on the cap")
     log.ok("run", "start", "--goal", "214", "--session", "s1")
     log.sql("UPDATE runs SET started_at = '2026-10-01T00:00:00Z'")
-    text = log.ok("review", "--for", "maintainer", "--project", "loom").stdout
+    text = log.ok("review", "--for", "maintainer", "--project", "loom", "--repo", str(root)).stdout
     needs, force, problems, since = [part.split("\n", 1)[1] for part in text.split("\n## ")[1:]]
     assert text.startswith("# Sitting brief: the governor log at ") and "## Needs you (3)" in text
     assert "- loom urgent escalation 4 (" in needs and ", oka#29): pick a door Status: open." in needs and text.count("pick a door") == 1
@@ -794,33 +764,34 @@ def test_the_brief_has_four_sections(tmp_path, monkeypatch):
     assert "## Your rulings in force (1)" in text and "## Open problems (2)" in text
     assert "- loom finding 6 (" in problems and "- loom blocker 7 (" in problems and "fixed already" not in text
     assert "0 outcomes, 2 findings, 0 deviations, 1 blocker, 3 rulings, 2 escalations" in since
-    assert since.strip().endswith("Its pull requests: 2 landed, 1 held for you, 1 still open, 2 closed without landing.") and "older" not in since
+    assert since.strip().endswith("Its goal commit: not landed.") and "older" not in since
     assert text.splitlines()[0].endswith("Z (loom)") and re.search(r"urgent escalation 4 \(\d{4}-\d\d-\d\d, oka#29\)", needs)
     assert all(not e["reviewed_at"] for e in log.entries())  # it marks nothing
 
 
-def test_one_meaning_of_waiting(tmp_path, monkeypatch):
+def test_one_meaning_of_waiting(tmp_path):
     """An urgent entry waits until the maintainer reads or strikes it, whatever its resolution: the session start and the
     sitting read govloop.waiting, as the resume gate does."""
     log = Log(tmp_path)
-    gh_says(monkeypatch)
+    root = checkout(tmp_path, **{"README.md": "x"})
     log.add("loom", "finding", "read already", "--severity", "urgent")                       # 1
     log.ok("review", "--mark", "--by", "maintainer")                                         # they read what is there
     log.add("loom", "outcome", "struck by them", "--severity", "urgent")                     # 2
     log.ok("strike", "2", "--reason", "void", "--by", "maintainer")
     log.add("loom", "escalation", "pick a door", "--severity", "urgent")                     # 3: open
-    log.add("loom", "finding", "stale cache", "--severity", "urgent")                        # 4: closed by a PR
+    log.add("loom", "finding", "stale cache", "--severity", "urgent")                        # 4: closed by the goal commit
     log.add("loom", "escalation", "which cap", "--severity", "urgent")                       # 5: answered
     ruling = maintainer(log, "the cap is three hundred")                                     # 6
-    log.ok("cite", "--pr", "7", "--text", "govlog 4")
+    log.ok("cite", "--commit", "HEAD", "--repo", str(root), "--text", "govlog 4")
+    head = git(root, "rev-parse", "--short=7", "HEAD").strip()
     log.ok("answer", "5", "--by", str(ruling))
     with _GOVLOG.transaction(log.db) as conn:
         assert [r["id"] for r in govloop.waiting(conn)] == [3, 4, 5] and govloop.waiting(conn, "oka") == []
-    hook, brief = agent_hooks._read_log(log.db), log.ok("review", "--for", "maintainer").stdout
-    for line in ("3 urgent escalation [open]: pick a door", "4 urgent finding [closed by #7]: stale cache",
+    hook, brief = agent_hooks._read_log(log.db), log.ok("review", "--for", "maintainer", "--repo", str(root)).stdout
+    for line in ("3 urgent escalation [open]: pick a door", f"4 urgent finding [closed by {head}]: stale cache",
                  "5 urgent escalation [answered by ruling 6]: which cap"):
         assert line in hook
-    for line in ("urgent escalation 3 (", "pick a door Status: open.", "urgent finding 4 (", "stale cache Status: closed by #7.",
+    for line in ("urgent escalation 3 (", "pick a door Status: open.", "urgent finding 4 (", f"stale cache Status: closed by {head}.",
                  "urgent escalation 5 (", "which cap Status: answered by ruling 6."):
         assert line in brief
     assert "## Needs you (3)" in brief and "open escalation" not in brief  # an answered one is never open
@@ -846,23 +817,22 @@ def test_a_citation_never_clears_the_stop(tmp_path, prompt_repo):
     log.ok("run", "start", "--goal", "214", "--session", "s")
     _pause(log, prompt_repo)
     log.add("loom", "finding", "a critical finding", "--severity", "urgent")  # entry 1 is the pause's own line
-    log.ok("cite", "--pr", "7", "--text", "govlog 2")
+    log.ok("cite", "--commit", "HEAD", "--repo", str(prompt_repo), "--text", "govlog 2")
     resume = ("run", "resume", "--repo", str(prompt_repo), "--session", "s2")
     refused(log.run(*resume), "1 urgent entry wait")  # closed, and still unread by the maintainer
     log.ok("review", "--mark", "--by", "maintainer")
     assert "automatic resume 1" in log.ok(*resume).stdout
 
 
-def test_the_brief_counts_the_live_run(tmp_path, monkeypatch):
+def test_the_brief_counts_the_live_run(tmp_path):
     log = Log(tmp_path)
-    gh_says(monkeypatch, **{"pr-list": []})
     log.ok("run", "start", "--goal", "100", "--session", "s")
     log.ok("run", "start", "--goal", "214", "--session", "s")
     log.sql("UPDATE runs SET state = 'stopped', started_at = '2026-09-01T00:00:00Z' WHERE goal = '100'")
     log.sql("UPDATE runs SET started_at = '2026-10-01T00:00:00Z' WHERE goal = '214'")
 
     def counted() -> str:
-        return " ".join(re.findall(r"The run for goal (\d+)", log.ok("review", "--for", "maintainer").stdout))
+        return " ".join(re.findall(r"The run for goal (\d+)", log.ok("review", "--for", "maintainer", "--repo", str(tmp_path)).stdout))
     assert counted() == "214"  # the one that is live
     log.sql("UPDATE runs SET state = 'stopped' WHERE goal = '214'")
     assert counted() == "214"  # none live: the latest
@@ -870,9 +840,8 @@ def test_the_brief_counts_the_live_run(tmp_path, monkeypatch):
     assert counted() == "100"  # a run that is winding down is live
 
 
-def test_the_brief_is_bounded(tmp_path, monkeypatch):
+def test_the_brief_is_bounded(tmp_path):
     log = Log(tmp_path)
-    gh_says(monkeypatch)
     assert govrecord.SHOWN == agent_hooks._LOG_SHOWN  # bounded like the session start
     log.ok("list")  # the file and its schema
     with closing(sqlite3.connect(log.db)) as conn, conn:
@@ -886,17 +855,22 @@ def test_the_brief_is_bounded(tmp_path, monkeypatch):
     assert "No run has started" in text
 
 
-def test_the_brief_says_when_gh_is_down(tmp_path, monkeypatch):
+def test_the_brief_names_the_goal_commit(repo, tmp_path):
+    """A run's goal commit is said to stand: landed on local main, pushed to origin's main, or not landed at all."""
     log = Log(tmp_path)
-    ready(log)
-    gh_says(monkeypatch)
-    assert "Its pull requests: not counted (no answer for pr-list)" in log.ok("review", "--for", "maintainer").stdout
+    log.ok("run", "start", "--goal", "214", "--session", "s")
 
-    def down(args, cwd):
-        raise govloop.Unavailable("e" * 300)
-    monkeypatch.setattr(govloop, "gh_json", down)
-    assert "not counted (" + "e" * 117 + "...)" in log.ok("review", "--for", "maintainer").stdout  # what gh said, cut
-    quiet = Log(tmp_path / "quiet").ok("review", "--for", "maintainer").stdout
+    def said() -> str:
+        return log.ok("review", "--for", "maintainer", "--repo", str(repo)).stdout
+    assert "Its goal commit: not landed." in said()
+    sha = land(repo, "214", "gates/214-a")
+    assert f"Its goal commit: landed locally as {sha[:7]}." in said()
+    pushed(repo, sha)
+    assert f"Its goal commit: pushed as {sha[:7]}." in said()
+
+
+def test_the_brief_is_quiet_on_an_empty_log(tmp_path):
+    quiet = Log(tmp_path).ok("review", "--for", "maintainer", "--repo", str(tmp_path)).stdout
     assert "Nothing waits for you." in quiet and "No ruling of yours is in force." in quiet and "No finding or blocker is open." in quiet
 
 
@@ -906,9 +880,8 @@ def test_the_brief_takes_no_stamp_flags(tmp_path, flag):
     refused(log.run("review", "--for", "maintainer", flag), "marks nothing")
 
 
-def test_the_brief_cuts_hostile_text(tmp_path, monkeypatch):
+def test_the_brief_cuts_hostile_text(tmp_path):
     log = Log(tmp_path)
-    gh_says(monkeypatch)
     maintainer(log, "line one\x1b[31m red", "an \u202eevil\u200b\tquote")
     log.add("pro\u202eject\x1b[31m", "ruling", "from another project", "--by", "maintainer", "--quote", "their own words")
     text = log.ok("review", "--for", "maintainer").stdout
@@ -926,14 +899,14 @@ def test_the_brief_cuts_hostile_text(tmp_path, monkeypatch):
 def test_the_hook_says_where_entries_stand(tmp_path):
     log = Log(tmp_path)
     log.add("loom", "finding", "still open", "--severity", "notice")
-    log.add("loom", "finding", "closed by a PR", "--severity", "notice")
+    log.add("loom", "finding", "closed by a commit", "--severity", "notice")
     log.add("loom", "escalation", "answered", "--severity", "notice")
     log.add("loom", "ruling", "homed", "--by", "governor", "--severity", "notice")
     log.add("loom", "ruling", "in force", "--by", "governor", "--severity", "notice")
     log.add("loom", "outcome", "noted", "--severity", "notice")
     log.add("loom", "finding", "a long ref", "--severity", "notice", "--ref", "r" * 70)
     ruling = maintainer(log, "theirs")
-    log.ok("cite", "--pr", "7", "--text", "govlog 2")
+    log.ok("cite", "--commit", "HEAD", "--repo", str(checkout(tmp_path, **{"README.md": "x"})), "--text", "govlog 2")
     log.ok("answer", "3", "--by", str(ruling))
     log.ok("home", "4", "--to", "docs/h.md")
     text = agent_hooks._read_log(log.db)
@@ -941,7 +914,7 @@ def test_the_hook_says_where_entries_stand(tmp_path):
     assert "  1 notice finding [open]: still open (#1)" in lines and "  5 notice ruling [in force]: in force" in lines  # no ref, no brackets
     assert "  6 notice outcome: noted (#1)" in lines  # an outcome has no standing to state
     assert f"  7 notice finding [open]: a long ref ({'r' * 57}...)" in lines  # a ref is cut at 60
-    for gone in ("closed by a PR", "answered", "homed"):
+    for gone in ("closed by a commit", "answered", "homed"):
         assert gone not in text
     long = "z" * 400
     log.add("loom", "escalation", long, "--severity", "urgent")
@@ -1063,11 +1036,11 @@ def test_the_loop_text_says_the_cycle():
                    "line breaks, spacing and a blockquote's `>` do not matter", "is homed only by the maintainer, giving them (`--by maintainer --quote`)",
                    "needs the ref alone", "urgent entries, never cut, which wait until the maintainer reads or strikes them whatever their status",
                    "`govlog.py answer <id> --by <ruling id>`", "open until struck or cited", "every `govlog <id>`",
-                   "naming the PR", "the goal end does the same for a hold the maintainer merged", "The first citation stands",
+                   "naming the goal commit", "The first citation stands",
                    "a fenced code block, a URL and a path cite nothing", "`govlog.py review --for maintainer`",
                    f"each section cut at {govrecord.SHOWN} lines", "open escalation entries; units waiting on the maintainer); Your rulings in force",
                    "Your rulings in force (each with its quote, oldest first)", "Open problems (open findings and blockers, with their refs)",
-                   "Since the run started (counts by kind, the goal's PRs landed or held)", "`review --mark` stamps entries read as before"):
+                   "Since the run started (counts by kind, the goal's landings)", "`review --mark` stamps entries read as before"):
         assert needle in said, f"goal-loop.md no longer says '{needle}'"
     end = section(_LOOP, "Goal end")
     for needle in ("a \"Carried\" section", "every outcome and deviation", "a finding or blocker closed or struck",

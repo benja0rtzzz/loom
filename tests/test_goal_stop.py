@@ -16,9 +16,9 @@ from pathlib import Path
 
 import pytest
 
-from .test_agent_hooks import git, hook_command, spawn
+from .test_agent_hooks import hook_command, spawn
 from .test_govlog import Log
-from .test_govloop import BODIES, _gh, finished, ready, unit
+from .test_govloop import BODIES, _gh, finished, goal_repo, land_goal, origin_has, ready, unit
 
 _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT / "scripts"))
@@ -34,10 +34,12 @@ _LONG_AGO = "2020-01-01T00:00:00Z"
 
 @pytest.fixture
 def board(tmp_path, monkeypatch):
-    """A governor run for a goal, session s1, board verified, and GOVLOG_DB pointing at it."""
-    monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
+    """A governor run for a goal, session s1, board verified, GOVLOG_DB pointing at it, and the project a real checkout
+    (`log.repo`): the hook reads the goal's landing from its git, never from the test runner's checkout."""
     log = Log(tmp_path)
     ready(log)
+    log.repo = goal_repo(tmp_path / "repo")
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(log.repo))
     monkeypatch.setenv("GOVLOG_DB", str(log.db))
     monkeypatch.setenv("GH", _gh(tmp_path / "no-gh")["GH"])  # a gh with no answer, unless a case gives one (`gh_says`)
     return log
@@ -110,7 +112,7 @@ def test_what_keeps_a_run_going(board, name, rows, says):
     assert (out is None) if says is None else (out["decision"] == "block" and says in out["reason"])
 
 
-# --- the flow: review, bounce, the goal PR, the demo (ADR 0015) ------------------------------------------------------
+# --- the flow: review, bounce, the landing, the demo (ADR 0015) ------------------------------------------------------
 
 
 def test_a_clean_review_lets_a_unit_close(board):
@@ -128,7 +130,7 @@ def test_a_bounced_unit_is_respawned(board):
     board.ok("unit", "set", "A1", "--review", "bounced", "--status", "bounced")
     why = stop()["reason"]
     assert why.startswith("continue: unit A1 was bounced by its review: respawn its worker with the findings")
-    assert "unit set A1 --status running" in why and "`scripts/pr-open.sh 214 --amend`, then `unit set A1 --status published --head-sha <the fix>`" in why
+    assert "unit set A1 --status running" in why and "`scripts/unit.sh 214 --amend`, then `unit set A1 --status published --head-sha <the fix>`" in why
     unit(board, "A1", "--status", "running", "--next", "fix the findings")  # respawned: a fresh worker is the worker's to finish
     assert stop() is None
     unit(board, "A1", "--status", "published", "--head-sha", "def5678abc")  # the fix is on the branch
@@ -138,7 +140,7 @@ def test_a_bounced_unit_is_respawned(board):
     assert stop() is None
 
 
-# The reviewer: a unit of its own, running, naming the commit it reads. A unit has no PR to name before the goal's is open.
+# The reviewer: a unit of its own, running, naming the commit it reads.
 def judge(board, name: str, sha: str = "abc1234def", *extra: str, issue: str = "214") -> None:
     unit(board, name, "--status", "running", "--head-sha", sha, "--next", "reviewing", *extra, issue=issue)
 
@@ -182,22 +184,24 @@ def test_a_reviewer_names_a_commit(board, unit_sha, judge_sha):
 
 
 _TICKED = {"state": "OPEN", "body": "## Checklist\n- [x] a\n- [x] b\n"}
+_REVIEW = ("continue: every checklist line of #214 is ticked and every unit is closed, and goal #214 is not landed: pick the critical "
+           "parts with `scripts/danger.py outcome --base main --head goal/214-the-board`")
 
 
-def test_the_goal_pr_opens_when_ready(board, tmp_path, monkeypatch):
+def test_the_review_is_owed_once_ready(board, tmp_path, monkeypatch):
     unit(board, "A1", *_NONE)
     board.ok("unit", "close", "A1")
     folder = gh_says(tmp_path, monkeypatch, issue_view=_TICKED)
     why = stop()["reason"]
-    assert why.startswith("continue: every checklist line of #214 is ticked and every unit is closed: open the goal PR with "
-                          "`scripts/pr-open.sh 214 --open`, then record it with `scripts/govlog.py unit pr --goal 214 --pr <the PR>`")
+    assert why.startswith(_REVIEW)
+    assert "run one review, publish each confirmed fix as a unit, then land with `scripts/land.sh 214 --outcome" in why
     assert (folder / "gh-calls").read_text().splitlines() == ["issue view 214 --json state,body"]
 
 
 @pytest.mark.parametrize(("how", "issue"), [("a line is unticked", {"state": "OPEN", "body": "## Checklist\n- [x] a\n- [ ] b\n"}),
                                             ("the issue is closed", {"state": "CLOSED", "body": "## Checklist\n- [x] a\n"}),
                                             ("gh has no answer", None)])
-def test_the_goal_pr_waits_for_a_line(board, tmp_path, monkeypatch, how, issue):
+def test_the_review_waits_for_a_line(board, tmp_path, monkeypatch, how, issue):
     unit(board, "A1", *_NONE)
     board.ok("unit", "close", "A1")
     gh_says(tmp_path, monkeypatch, **({"issue_view": issue} if issue else {}))
@@ -205,25 +209,25 @@ def test_the_goal_pr_waits_for_a_line(board, tmp_path, monkeypatch, how, issue):
 
 
 @pytest.mark.parametrize(("body", "count"), BODIES.values(), ids=list(BODIES))
-def test_goal_pr_reads_boxes_as_doors_do(board, monkeypatch, body, count):
-    """The door refuses `--open` while it reads an unticked line, so the hook says to open the PR exactly when it reads none."""
+def test_review_reads_boxes_as_doors_do(board, monkeypatch, body, count):
+    """The landing door refuses while it reads an unticked line, so the hook says to review exactly when it reads none."""
     unit(board, "A1", *_NONE)
     board.ok("unit", "close", "A1")
     monkeypatch.setattr(govloop, "gh_json", lambda args, repo: {"state": "OPEN", "body": body})
     out = stop()
-    assert (out is None) if count else out["reason"].startswith("continue: every checklist line of #214 is ticked")
+    assert (out is None) if count else out["reason"].startswith(_REVIEW)
 
 
-def test_a_running_unit_holds_the_pr(board, tmp_path, monkeypatch):
+def test_a_running_unit_holds_the_review(board, tmp_path, monkeypatch):
     unit(board, "A1", *_NONE)
     board.ok("unit", "close", "A1")
     unit(board, "B1", "--next", "still working")
     folder = gh_says(tmp_path, monkeypatch, issue_view=_TICKED)
-    assert stop() is None  # a worker is running: the PR waits for it
+    assert stop() is None  # a worker is running: the review waits for it
     assert not (folder / "gh-calls").exists(), "the issue is read only once no unit of the goal is open"
     board.sql("UPDATE units SET updated_at = ? WHERE unit = 'B1'", (_LONG_AGO,))
     why = stop()["reason"]
-    assert why.startswith("continue: unit B1 has not checkpointed") and "open the goal PR" not in why
+    assert why.startswith("continue: unit B1 has not checkpointed") and "pick the critical parts" not in why
 
 
 def test_no_unit_asks_gh_nothing(board, tmp_path, monkeypatch):
@@ -231,20 +235,29 @@ def test_no_unit_asks_gh_nothing(board, tmp_path, monkeypatch):
     assert stop() is None and not (folder / "gh-calls").exists()
 
 
-def test_after_the_goal_pr_the_demo(board, tmp_path, monkeypatch):
+def test_a_landed_goal_is_the_demo(board, tmp_path, monkeypatch):
     unit(board, "A1", *_NONE)
     board.ok("unit", "close", "A1")
-    gh_says(tmp_path, monkeypatch, issue_view=_TICKED, pr_view_7={"state": "OPEN", "headRefName": "goal/214-the-board"})
-    assert "open the goal PR with `scripts/pr-open.sh 214 --open`" in stop()["reason"]
-    board.ok("unit", "pr", "--goal", "214", "--pr", "7", "--repo", str(tmp_path))
-    why = stop(active=True)["reason"]  # the PR named on the units is progress: the chain goes on to the demo
-    assert why.startswith("continue: the goal PR #7 is open and nothing is owed: the demo is next. Record the run with "
-                          "`scripts/govlog.py run stop --goal 214 --reason demo-ready`, then lead the maintainer through the running app")
-    board.ok("run", "stop", "--goal", "214", "--reason", "demo-ready", "--repo", str(tmp_path))
+    gh_says(tmp_path, monkeypatch, issue_view=_TICKED)
+    assert stop()["reason"].startswith(_REVIEW)
+    sha = land_goal(board.repo)
+    why = stop(active=True)["reason"]  # the landing moved the phase: the chain goes on to the demo
+    assert why == (f"continue: goal #214 is landed locally as {sha[:7]}: lead the maintainer's demo; they push. Record the run first "
+                   "with `scripts/govlog.py run stop --goal 214 --reason demo-ready`")
+    board.ok("run", "stop", "--goal", "214", "--reason", "demo-ready", "--repo", str(board.repo))
     assert stop() is None  # the run is stopped: the maintainer's demo is not the governor's loop
 
 
-def test_a_goal_pr_nudge_never_loops(board, tmp_path, monkeypatch):
+def test_a_pushed_goal_owes_nothing(board, tmp_path, monkeypatch):
+    unit(board, "A1", *_NONE)
+    board.ok("unit", "close", "A1")
+    folder = gh_says(tmp_path, monkeypatch, issue_view=_TICKED)
+    origin_has(board.repo, land_goal(board.repo))
+    assert stop() is None  # origin holds the landing: nothing is owed, and gh is not asked
+    assert not (folder / "gh-calls").exists()
+
+
+def test_a_review_nudge_never_loops(board, tmp_path, monkeypatch):
     unit(board, "A1", *_NONE)
     board.ok("unit", "close", "A1")
     gh_says(tmp_path, monkeypatch, issue_view=_TICKED)
@@ -324,9 +337,7 @@ def test_a_tripped_check_says_escalate(board):
 @pytest.fixture
 def closing_goal(board, tmp_path, monkeypatch):
     """A goal whose run is `consolidating`, in a repo whose memory directory the hook reads."""
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    git(repo, "init", "-q", "-b", "main")
+    repo = board.repo
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "cfg"))
     memory = tmp_path / "cfg" / "projects" / "".join(c if c.isalnum() else "-" for c in str(repo)) / "memory"
     memory.mkdir(parents=True)

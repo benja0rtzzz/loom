@@ -28,6 +28,9 @@ from loom.safety.measures import MeasureCardinalityError, MeasureComputationErro
 from loom.storage.rollup import RollupStateCorruption
 from loom.tools.codex_cli import CodexCliError, CodexCliNotFound, CodexCliTimeout
 
+from .parse_cache import parsed_once  # noqa: F401  (a fixture)
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
+
 _VALID_BUNDLE = "tests/bundles/bundle.fleet.yaml"
 
 # Every runtime exception class the codebase raises (CLAUDE.md brief 04-loom-error

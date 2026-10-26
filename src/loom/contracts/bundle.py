@@ -1342,7 +1342,10 @@ class Capability(BaseModel):
         "and the model never sees it, so it is not a param: a `workspace` key in "
         "`params_schema` is refused, and so is a method name that is not a plain name (the "
         "bundle's own name must always be one). The handler must accept `workspace=`, "
-        "checked when the registry is built (ADR 0008 §1).",
+        "checked when the registry is built (ADR 0008 §1). In a run a harness drives over a "
+        "folder it was given (the native harness over a worker's worktree), every workspace "
+        "method gets that one folder instead, and the model, which works in it, may see its "
+        "path.",
     )
     reference: str | None = Field(
         default=None,

@@ -26,6 +26,7 @@ from loom.safety.notify import FiredNotification
 from loom.secrets import SecretBackend
 
 from .support import make_bundle
+from .one_certificate import one_certificate  # noqa: F401  (a fixture)
 
 _NOW = datetime(2026, 8, 6, 12, 0, 0, tzinfo=timezone.utc)
 

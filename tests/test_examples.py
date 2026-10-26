@@ -24,6 +24,9 @@ import pytest
 from loom.config import describe_agent, load_config
 from loom.contracts import Bundle, UnusedMeasureWarning
 
+from .parse_cache import parsed_once  # noqa: F401  (a fixture)
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
+
 _BUNDLES = Path(__file__).resolve().parent / "bundles"
 
 

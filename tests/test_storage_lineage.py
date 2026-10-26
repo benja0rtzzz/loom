@@ -23,6 +23,7 @@ from loom.storage import (
 )
 
 from .support import make_bundle
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 T0 = datetime(2026, 3, 1, 9, 0, tzinfo=timezone.utc)
 

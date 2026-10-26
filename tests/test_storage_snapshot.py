@@ -20,6 +20,7 @@ from loom.safety import measures as safety_measures
 from loom.storage import SqliteStorageBackend, rollup
 
 from .support import make_bundle
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 NOW = datetime(2026, 7, 26, 12, 0, tzinfo=timezone.utc)
 

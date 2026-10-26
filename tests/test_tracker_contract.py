@@ -26,6 +26,9 @@ from pathlib import Path
 
 import pytest
 
+from .cheap_spawns import spawn_without_fork  # noqa: F401  (a fixture)
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
+
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _TRACKER_SH = _REPO_ROOT / "scripts" / "tracker.sh"
 sys.path.insert(0, str(_REPO_ROOT / "scripts"))
@@ -213,10 +216,10 @@ def _fake_gh_env(tmp_path: Path, **extra: str) -> dict:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     gh = bin_dir / "gh"
-    gh.write_text("#!/usr/bin/env bash\nset -euo pipefail\n" + _FAKE_GH_SCRIPT, encoding="utf-8")
+    gh.write_text("#!/bin/bash\nset -euo pipefail\n" + _FAKE_GH_SCRIPT, encoding="utf-8")  # (no `env` in front of it: a second program to start for every call)
     gh.chmod(0o755)
     log = tmp_path / "calls.log"
-    env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_GH_LOG": str(log)}
+    env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_GH_LOG": str(log), "GH": str(gh)}  # (named in full: `spawn_without_fork` starts it without a fork)
     env.update(extra)
     return env
 
@@ -333,7 +336,7 @@ Claude Code codes.
 ## Checklist (proof: a test that fails without it)
 - [ ] Adapters: GitHub (PRs, labels, issues), git (worktrees, staged trees), the suite's results.
 - [ ] Objective: a goal's open checklist lines reach zero; terminal objectives (done, reopened) go live.
-- [ ] Capabilities: start a worker (Claude Code in a worktree, its session kept for bounces), one reviewer per PR, bounce, land (pr-land's rules as its condition), hold.
+- [ ] Capabilities: start a worker (Claude Code in a worktree, its session kept for bounces), one reviewer per PR, bounce, land (land's rules as its condition), hold.
 - [ ] Claude Code as the model for judgment calls (the `claude-cli` transport).
 - [ ] The `loom` Claude Code plugin: an MCP server over Loom's API, hooks sending session events as observations, the routine's skills.
 - [ ] Workers and reviewers as children (`agents:`) or as capabilities: decided with the maintainer in this spec before code.
@@ -805,7 +808,7 @@ def test_create_forwards_milestone_to_gh(tmp_path):
 
 def test_create_forwards_the_gates_label(tmp_path):
     """A goal that may change how we work is filed with `--label gates`; the door passes the label to gh untouched
-    (the PR door reads it on the goal), and a goal filed without it carries none."""
+    (the landing door reads it on the goal), and a goal filed without it carries none."""
     body = tmp_path / "body.md"
     body.write_text(_HEALTHY, encoding="utf-8")
     env = _fake_gh_env(tmp_path)
@@ -1038,7 +1041,7 @@ def test_comment_is_refused(tmp_path, args):
     r = _run(args, env=_fake_gh_env(tmp_path))
     assert r.returncode == 1
     assert "there are no comments, on an issue or a PR" in r.stderr
-    assert "the PR's body through scripts/pr-open.sh" in r.stderr, "it says where the text goes"
+    assert "the goal commit's message" in r.stderr, "it says where the text goes"
     assert not _calls(tmp_path), "nothing reaches gh"
 
 
@@ -1502,6 +1505,15 @@ def test_gh_binary_follows_GH(tmp_path):
     assert any(c.startswith("api graphql") for c in _calls(tmp_path))
 
 
+def test_gh_is_found_on_path(tmp_path):
+    """With no GH named, the door runs the `gh` its PATH finds (the other cases name the stub, to be started the cheap way)."""
+    env = _fake_gh_env(tmp_path)
+    del env["GH"]
+    r = _run(["edits", "7", "--count"], env=env)
+    assert r.returncode == 0, r.stderr
+    assert any(c.startswith("api graphql") for c in _calls(tmp_path))
+
+
 # --- editing and closing a milestone: found by its title in one read of the open milestones ----------
 _OPEN = ["Loom builds Loom", "Release, Loom for a few people"]  # numbered 1 and 2 by `_open`
 
@@ -1735,7 +1747,7 @@ def test_milestone_alt_spelling_refused(tmp_path, cmd, arg_form):
 # backtick, `;` `|` `&`) or the next mktemp, so every call of a line is read.
 _MKTEMP_CALL = re.compile(r"(?<![\w.-])(?:[\w.~/-]*/)?mktemp(?![\w.-])(?P<args>(?:(?!mktemp)[^)\n;|&`])*)")
 # What a call may pass: `-d`, then one quoted template, then redirects. The directory is ${TMPDIR:-/tmp}, or
-# the shell pr-land.sh's `${tmp:-${TMPDIR:-/tmp}}`; the name has no path and ends in six X's (no suffix, no `-t`, no `-p`).
+# the shell land.sh's `${tmp:-${TMPDIR:-/tmp}}`; the name has no path and ends in six X's (no suffix, no `-t`, no `-p`).
 _TMPDIR = r"(?:\$\{TMPDIR:-/tmp\}|\$\{tmp:-\$\{TMPDIR:-/tmp\}\})"
 _ARGS = re.compile(rf'\s*(?:-d\s+)?"{_TMPDIR}/[^"/]*XXXXXX"(?:\s+\d*>>?\S+)*\s*(?:#.*)?')
 
@@ -1763,7 +1775,7 @@ def _refused(text: str) -> bool:
 _GOOD_MKTEMPS = [
     'f="$(mktemp "${TMPDIR:-/tmp}/x.XXXXXX")"',
     'd="$(mktemp -d "${TMPDIR:-/tmp}/x.XXXXXX")" || die "no"',
-    'f="$(mktemp "${tmp:-${TMPDIR:-/tmp}}/x.XXXXXX")"',  # the wrapped form the shell pr-land.sh had
+    'f="$(mktemp "${tmp:-${TMPDIR:-/tmp}}/x.XXXXXX")"',  # the wrapped form the shell land.sh had
     'f="$(mktemp "${TMPDIR:-/tmp}/XXXXXXXX")"',  # more than six
     'f=`mktemp "${TMPDIR:-/tmp}/x.XXXXXX"`',
     'f="$(/usr/bin/mktemp "${TMPDIR:-/tmp}/x.XXXXXX")"',

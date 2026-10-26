@@ -64,8 +64,8 @@ _DENIED = [
     "gh api graphql -Fnumber=7",
     "gh api repos/o/r/issues --field=title=x",
     "gh api repos/o/r/issues --raw-field=title=x",
-    # The guard reads command words, not quoting, and keeps doing so (a maintainer ruling, 2026-10-15): a boundary
-    # character inside quotes starts a call, so an example that carries one is refused.
+    # Outside a reader's arguments and file-editing Python (the spec of 2026-10-21) the guard still reads command words, not
+    # quoting: a boundary character inside quotes starts a call, so an example that carries one is refused.
     'echo "x; gh issue close 5"',
     # A quoted word of the command is no way past the rule: the same write, refused with the same reason.
     '"gh" issue create --title x --body y',
@@ -89,83 +89,100 @@ _DENIED = [
     "$'gh' issue create --title x",
 ]
 
-# Denied: raw PR publish/land, each paired with the door its reason must name.
+# Denied: every writing `gh pr` subcommand, in the spellings the guard reads. Loom opens no pull requests, so one message says so for all of them.
+_NO_PRS = "Loom opens no pull requests"
 _PR_DENIED = [
-    ("gh pr create --base main --title x --body y", "pr-open.sh"),
-    ("git push -u origin HEAD && gh pr create --fill", "pr-open.sh"),
-    ("gh pr merge 7 --rebase --delete-branch", "pr-land.sh"),
-    ("echo ok; gh pr merge 7 --squash", "pr-land.sh"),
-    ("true || gh pr merge 7", "pr-land.sh"),
+    # the bare form of each writing subcommand
+    "gh pr create --base main --title x --body y",
+    "gh pr merge 7 --rebase --delete-branch",
+    "gh pr edit 7 --body x",
+    "gh pr comment 7 --body x",
+    "gh pr review 7 --approve",
+    "gh pr close 7",
+    "gh pr reopen 7",
+    "gh pr ready 7",
+    "gh pr update-branch 7",
+    "gh pr revert 7",
+    "gh pr lock 7",
+    "gh pr unlock 7",
+    # a label or title edit, a plain close and reopen are writes too
+    "gh pr edit 7 --add-label needs-maintainer",
+    "gh pr edit 7 --add-label x --remove-label y",
+    "gh pr edit 7 --title t",
+    "gh pr edit 7 --add-label x && echo -b y",
+    "gh pr edit 7 --add-label bug --title t",
+    "gh pr close 7 --delete-branch",
+    "gh pr close 7 -d",
+    "gh pr close 7 && echo -c y",
+    "gh pr reopen 7 --delete-branch",
+    "git push -u origin HEAD && gh pr create --fill",
+    "true && gh pr comment 7 -F f",
+    "gh pr review 7 --comment -b x",
+    "echo x; gh pr edit 7 --add-label y --body z",
+    "gh pr edit 7 -b x",
+    "gh pr edit 7 --body-file f",
+    "gh pr edit 7 --title t -F f",
+    # the attached and `=` spellings of the same flags
+    "gh pr edit 7 -bfoo",
+    "gh pr edit 7 -Ffile",
+    "gh pr edit 7 -b=foo",
+    "gh pr edit 7 --body=foo",
+    "gh pr edit 7 --body-file=f",
+    "gh pr edit 7 --title t -bfoo",
+    "true && gh pr edit 7 --add-label y -Ff",
+    # close and reopen with a comment flag, in every spelling
+    "gh pr close 7 --comment x",
+    "gh pr close 7 -c x",
+    "gh pr close 7 --comment=x",
+    "gh pr close 7 -cfoo",
+    "gh pr close 7 --delete-branch --comment x",
+    "gh pr close 7 -dc x",
+    "true && gh pr close 7 -c f",
+    "gh pr reopen 7 -c x",
+    "gh pr reopen 7 --comment x",
+    "gh pr reopen 7 --comment=x",
+    "gh pr reopen 7 -cfoo",
     # behind a wrapper, a group or a path, a raw gh write is still a call
-    ("timeout 9 gh pr merge 1", "pr-land.sh"),
-    ("{ gh pr merge 1; }", "pr-land.sh"),
-    ("sleep 1 & gh pr merge 1", "pr-land.sh"),
-    ("uv run --offline bash -c 'gh pr merge 1'", "pr-land.sh"),
-    ("/opt/homebrew/bin/gh pr create --fill", "pr-open.sh"),
-    ('echo "x; gh pr merge 7"', "pr-land.sh"),  # a boundary character inside quotes, as in _DENIED
-    # A quoted word or wrapper before the gh write: the same door, the same reason.
-    ('"gh" pr merge 7 --squash', "pr-land.sh"),
-    ("'gh' pr create --fill", "pr-open.sh"),
-    ('"/usr/local/bin/gh" pr create --fill', "pr-open.sh"),
-    ('gh "pr" merge 7', "pr-land.sh"),
-    ('gh pr "merge" 7', "pr-land.sh"),
-    ('g"h" pr merge 7', "pr-land.sh"),
-    ('uv run --offline "gh" pr merge 1', "pr-land.sh"),
-    ('FOO=1 "gh" pr merge 1', "pr-land.sh"),
-    ('"timeout" 9 "gh" pr merge 1', "pr-land.sh"),
-    ('echo ok; "gh" pr merge 7', "pr-land.sh"),
-    ('"git" push -u origin HEAD && "gh" pr create --fill', "pr-open.sh"),
-    ("g\\h pr merge 7", "pr-land.sh"),
-    ("$'gh' pr merge 7", "pr-land.sh"),
-    ('$"gh" pr create --fill', "pr-open.sh"),
-]
-
-# Denied: there are no comments, and a PR body is written only by its doors; the reason says which.
-_NO_COMMENTS = "There are no comments"
-_NONE_POSTED = "posts a comment, and there are none"
-_PR_WRITE_DENIED = [
-    ("gh pr comment 7 --body x", _NO_COMMENTS),
-    ("true && gh pr comment 7 -F f", _NO_COMMENTS),
-    ("gh pr review 7 --comment -b x", _NO_COMMENTS),
-    ("gh pr review 7 --approve", _NO_COMMENTS),
-    ("gh pr edit 7 --body x", "pr-open.sh"),
-    ("gh pr edit 7 -b x", "pr-open.sh"),
-    ("gh pr edit 7 --body-file f", "pr-open.sh"),
-    ("gh pr edit 7 --title t -F f", "pr-open.sh"),
-    ("echo x; gh pr edit 7 --add-label y --body z", "pr-open.sh"),
-    # The attached and `=` spellings of the same flags (`-bfoo` was the one that slipped by).
-    ("gh pr edit 7 -bfoo", "pr-open.sh"),
-    ("gh pr edit 7 -Ffile", "pr-open.sh"),
-    ("gh pr edit 7 -b=foo", "pr-open.sh"),
-    ("gh pr edit 7 --body=foo", "pr-open.sh"),
-    ("gh pr edit 7 --body-file=f", "pr-open.sh"),
-    ("gh pr edit 7 --title t -bfoo", "pr-open.sh"),
-    ("true && gh pr edit 7 --add-label y -Ff", "pr-open.sh"),
-    # close and reopen take a comment too, in every spelling of the flag.
-    ("gh pr close 7 --comment x", _NONE_POSTED),
-    ("gh pr close 7 -c x", _NONE_POSTED),
-    ("gh pr close 7 --comment=x", _NONE_POSTED),
-    ("gh pr close 7 -cfoo", _NONE_POSTED),
-    ("gh pr close 7 --delete-branch --comment x", _NONE_POSTED),
-    ("gh pr close 7 -dc x", _NONE_POSTED),
-    ("true && gh pr close 7 -c f", _NONE_POSTED),
-    ("gh pr reopen 7 -c x", _NONE_POSTED),
-    ("gh pr reopen 7 --comment x", _NONE_POSTED),
-    ("gh pr reopen 7 --comment=x", _NONE_POSTED),
-    ("gh pr reopen 7 -cfoo", _NONE_POSTED),
-    # A quoted word or flag is the same write, with the reason the bare form gets.
-    ('"gh" pr comment 7 --body x', _NO_COMMENTS),
-    ("'gh' pr review 7 --approve", _NO_COMMENTS),
-    ('gh pr "review" 7 --approve', _NO_COMMENTS),
-    ('"gh" pr edit 7 "--body" x', "pr-open.sh"),
-    ('"gh" pr edit 7 --body-file "f"', "pr-open.sh"),
-    ('gh pr edit 7 -"b"x', "pr-open.sh"),
-    ('gh pr edit 7 "-F"f', "pr-open.sh"),
-    ('"gh" pr close 7 "--comment" x', _NONE_POSTED),
-    ("'gh' pr close 7 -c x", _NONE_POSTED),
-    ('gh pr reopen 7 -"c"x', _NONE_POSTED),
-    ('"gh" pr close 7 -d"c" x', _NONE_POSTED),
-    ("g\\h pr review 7 --approve", _NO_COMMENTS),
+    "timeout 9 gh pr merge 1",
+    "{ gh pr merge 1; }",
+    "sleep 1 & gh pr merge 1",
+    "true || gh pr merge 7",
+    "echo ok; gh pr merge 7 --squash",
+    "uv run --offline bash -c 'gh pr merge 1'",
+    "/opt/homebrew/bin/gh pr create --fill",
+    'echo "x; gh pr merge 7"',  # a boundary character inside quotes, as in _DENIED
+    # A quoted word or flag before the gh write is the same write.
+    '"gh" pr merge 7 --squash',
+    "'gh' pr create --fill",
+    '"/usr/local/bin/gh" pr create --fill',
+    'gh "pr" merge 7',
+    'gh pr "merge" 7',
+    'g"h" pr merge 7',
+    'uv run --offline "gh" pr merge 1',
+    'FOO=1 "gh" pr merge 1',
+    '"timeout" 9 "gh" pr merge 1',
+    'echo ok; "gh" pr merge 7',
+    '"git" push -u origin HEAD && "gh" pr create --fill',
+    "g\\h pr merge 7",
+    "$'gh' pr merge 7",
+    '$"gh" pr create --fill',
+    '"gh" pr comment 7 --body x',
+    "'gh' pr review 7 --approve",
+    'gh pr "review" 7 --approve',
+    '"gh" pr edit 7 "--body" x',
+    '"gh" pr edit 7 --body-file "f"',
+    'gh pr edit 7 -"b"x',
+    'gh pr edit 7 "-F"f',
+    '"gh" pr edit 7 --add-label x',
+    '"gh" pr close 7 "--comment" x',
+    "'gh' pr close 7 -c x",
+    'gh pr reopen 7 -"c"x',
+    '"gh" pr close 7 -d"c" x',
+    '"gh" pr close 7',
+    '"gh" pr reopen 7 --delete-branch',
+    "g\\h pr review 7 --approve",
+    "gh pr ready 7",
+    "timeout 9 gh pr ready 7",
 ]
 
 # Allowed: reads, the wrapper itself, and unrelated commands. The wrapper's own
@@ -189,25 +206,12 @@ _ALLOWED = [
     "gh pr list --state open",
     "gh pr diff 7 --name-only",
     "gh pr checks 7",
-    "gh pr edit 7 --add-label needs-maintainer",
-    "gh pr edit 7 --add-label x --remove-label y",
-    "gh pr edit 7 --title t",
-    # The body flag after another command is that command's, not pr edit's.
-    "gh pr edit 7 --add-label x && echo -b y",
-    "gh pr edit 7 --add-label x && echo -bfoo",
-    "gh pr edit 7 --add-label bug --title t",
-    # Closing and reopening without a comment stay open, as does a `-c` of another command.
-    "gh pr close 7",
-    "gh pr reopen 7",
-    "gh pr close 7 --delete-branch",
-    "gh pr close 7 -d",
-    "gh pr close 7 && echo -c y",
     # A read method stays a read, attached or not.
     "gh api -XGET repos/o/r/issues",
     "gh api --method=GET repos/o/r/issues",
     "scripts/tracker.sh edits 223 --count",
-    "scripts/pr-open.sh 38 --msg-file f --danger 3",
-    "scripts/pr-land.sh 7 --dry-run",
+    "scripts/unit.sh 38 --msg-file f --danger 3",
+    "scripts/land.sh 7 --dry-run",
     "git status",
     "uv run --offline pytest -q",
     # A verb named in quotes with no boundary character before it is text, not a call.
@@ -219,9 +223,6 @@ _ALLOWED = [
     '"gh" pr list --state open',
     '"gh" api -X "GET" repos/o/r/issues',
     '"gh" api repos/o/r/issues --paginate',
-    '"gh" pr edit 7 --add-label x',
-    '"gh" pr close 7',
-    '"gh" pr reopen 7 --delete-branch',
     '"git" status',
     '"git" log --oneline',
     '"/usr/bin/git" status',
@@ -258,25 +259,33 @@ def test_tracker_writes_are_denied(command):
     assert "tracker.sh" in output["permissionDecisionReason"]
 
 
-@pytest.mark.parametrize(("command", "door"), _PR_DENIED)
-def test_raw_pr_create_and_merge_are_denied(command, door):
+@pytest.mark.parametrize("command", _PR_DENIED)
+def test_raw_pr_writes_are_denied(command):
     decision = _decide(command)
     assert decision is not None, f"guard permitted a raw PR write: {command}"
     output = decision["hookSpecificOutput"]
+    assert output["hookEventName"] == "PreToolUse"
     assert output["permissionDecision"] == "deny"
-    assert door in output["permissionDecisionReason"]
+    reason = output["permissionDecisionReason"]
+    assert _NO_PRS in reason, "the reason says Loom opens no pull requests"
+    assert "scripts/unit.sh" in reason and "scripts/land.sh" in reason, "it names the two doors a unit and a goal land through"
 
 
-@pytest.mark.parametrize(("command", "door"), _PR_WRITE_DENIED)
-def test_pr_comments_and_body_edits_denied(command, door):
+_PR_WRITES = ["create", "merge", "edit", "comment", "review", "close", "reopen", "ready", "update-branch", "revert", "lock", "unlock"]
+
+
+@pytest.mark.parametrize("sub", _PR_WRITES)
+@pytest.mark.parametrize("form", ["gh pr {} 7", '"gh" pr {} 7', "timeout 9 gh pr {} 7", "true && gh pr {} 7 -x"])
+def test_every_pr_write_is_denied(sub, form):
+    """Each writing `gh pr` subcommand, bare or behind a quote or a wrapper, gets the one no-pull-requests denial."""
+    command = form.format(sub)
     decision = _decide(command)
-    assert decision is not None, f"guard permitted a capped PR write: {command}"
-    output = decision["hookSpecificOutput"]
-    assert output["permissionDecision"] == "deny"
-    assert door in output["permissionDecisionReason"]
+    assert decision is not None, f"guard permitted gh pr {sub}: {command}"
+    assert decision["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert _NO_PRS in decision["hookSpecificOutput"]["permissionDecisionReason"]
 
 
-@pytest.mark.parametrize("command", [c for c in _DENIED if "comment" in c] + [c for c, _ in _PR_WRITE_DENIED])
+@pytest.mark.parametrize("command", [c for c in _DENIED if "comment" in c] + _PR_DENIED)
 def test_no_denial_names_a_comment_door(command):
     """There is no comment door: a denial that sends the caller to one would be a dead end."""
     reason = _decide(command)["hookSpecificOutput"]["permissionDecisionReason"]
@@ -359,7 +368,7 @@ _NOT_PUSHES = [
     "git fetch origin main",
     "git log --grep push",
     "git remote -v",
-    "git add scripts/pr-open.sh",
+    "git add scripts/unit.sh",
     "echo git push",
     "grep -rn \"git push\" docs/",
     "printf 'git push\\n'",
@@ -376,96 +385,96 @@ _NOT_PUSHES = [
     'echo "git" push',
     'grep "git" push docs/',
 ]
-# A door named inside quotes, probed on the guard as it stands and pinned either way (a maintainer ruling, 2026-10-15:
-# it reads command words, not quoting, and keeps doing so). A quoted door is a call for a worker exactly when
+# A door named inside quotes, probed on the guard as it stands and pinned either way (the spec of 2026-10-21 lets it read a
+# reader's arguments and file-editing Python as text; everything else is read as command words). A quoted door is a call for a worker exactly when
 # something puts it where a call starts: a boundary character inside the quotes (`;` `&&` `|` `(`), the start of a
 # line of the quoted text or of a heredoc, a `-c` value the quote is read as, or a pipe into a shell. A door after
 # plain words, a `#` or a quote that opens the text is only text.
 _QUOTED_DOOR_CALLS = [
     'bash -c "scripts/tracker.sh close goal 3"',
-    "sh -c 'scripts/pr-open.sh 5'",
-    'echo "wait; scripts/pr-open.sh 1"',
-    'echo "ok; then scripts/pr-land.sh 7"',
+    "sh -c 'scripts/unit.sh 5'",
+    'echo "wait; scripts/unit.sh 1"',
+    'echo "ok; then scripts/land.sh 7"',
     'echo "a && scripts/tracker.sh close goal 3"',
-    'echo "a | scripts/pr-land.sh 2"',
-    'echo "(scripts/pr-open.sh 1)"',
-    "echo 'it ends; scripts/pr-land.sh 7'",
-    'echo "note:\nscripts/pr-open.sh 1"',
-    "cat <<EOF\nscripts/pr-open.sh 1\nEOF",
-    'bash -c "echo scripts/pr-open.sh"',
-    'echo "scripts/pr-open.sh 1" | bash',
+    'echo "a | scripts/land.sh 2"',
+    'echo "(scripts/unit.sh 1)"',
+    "echo 'it ends; scripts/land.sh 7'",
+    'echo "note:\nscripts/unit.sh 1"',
+    "cat <<EOF\nscripts/unit.sh 1\nEOF",
+    'bash -c "echo scripts/unit.sh"',
+    'echo "scripts/unit.sh 1" | bash',
 ]
 _QUOTED_DOOR_READS = [
-    'echo "then run scripts/pr-land.sh 7"',
-    "echo 'then run scripts/pr-land.sh 7'",
-    'echo "then scripts/pr-land.sh 7"',
-    'echo "run: scripts/pr-open.sh 1"',
+    'echo "then run scripts/land.sh 7"',
+    "echo 'then run scripts/land.sh 7'",
+    'echo "then scripts/land.sh 7"',
+    'echo "run: scripts/unit.sh 1"',
     'echo "see scripts/tracker.sh edits 1"',
-    'echo "note:\nrun scripts/pr-open.sh 1"',
-    "cat <<EOF\nrun scripts/pr-open.sh 1\nEOF",
-    'echo "done" # scripts/pr-open.sh 1',
-    'sh -c "echo then run scripts/pr-land.sh 7"',
-    'grep -n "scripts/pr-open.sh 1" docs/protocols/module-routine.md',
-    'printf "scripts/pr-land.sh 7\\n"',
+    'echo "note:\nrun scripts/unit.sh 1"',
+    "cat <<EOF\nrun scripts/unit.sh 1\nEOF",
+    'echo "done" # scripts/unit.sh 1',
+    'sh -c "echo then run scripts/land.sh 7"',
+    'grep -n "scripts/unit.sh 1" docs/protocols/module-routine.md',
+    'printf "scripts/land.sh 7\\n"',
 ]
 # The Python files the wrappers run are doors too (the logic moved there, and a shell never has to be asked for): each
 # invocation form of the wrappers, with python, python3 or `uv run ... python` in front, and the module spelling.
 _PYTHON_DOOR_CALLS = [
-    "scripts/pr_open.py 214 --amend",
+    "scripts/unit_door.py 214 --amend",
     "python3 scripts/\"tracker\".py edits 1",
-    "./scripts/pr_land.py 235 --record",
+    "./scripts/land_door.py 235 --record",
     "/abs/path/scripts/tracker.py edits 1",
-    "\"$ROOT/scripts/pr_open.py\" 1",
-    "python scripts/pr_land.py 235 --outcome x",
+    "\"$ROOT/scripts/unit_door.py\" 1",
+    "python scripts/land_door.py 235 --outcome x",
     "python3 scripts/tracker.py create goal --title x",
-    "python3.11 scripts/pr_open.py 1",
+    "python3.11 scripts/unit_door.py 1",
     "/usr/bin/python3 scripts/tracker.py edits 1",
-    ".venv/bin/python scripts/pr_land.py 7",
+    ".venv/bin/python scripts/land_door.py 7",
     "python -u scripts/tracker.py edit 1 --body-file f",
     "python -W error scripts/tracker.py edit 1 --body-file f",
     "python \"$ROOT/scripts/tracker.py\" create",
     "uv run --offline --no-project python scripts/tracker.py create goal --title x",
-    "uv run --offline --no-project --python '>=3.11' python scripts/pr_land.py 7",  # the wrappers' own spelling
-    "uv run --offline --package loom python scripts/pr_open.py 1",
+    "uv run --offline --no-project --python '>=3.11' python scripts/land_door.py 7",  # the wrappers' own spelling
+    "uv run --offline --package loom python scripts/unit_door.py 1",
     "uv run --offline scripts/tracker.py edits 1",  # uv runs a script by its path
-    "GH=gh python scripts/pr_land.py 7",
+    "GH=gh python scripts/land_door.py 7",
     "env GH=x python3 scripts/tracker.py create",
     "cd scripts && python tracker.py edits 1",
-    "cd scripts && ./pr_land.py 1",
+    "cd scripts && ./land_door.py 1",
     "x=$(python scripts/tracker.py edits 1 --count)",
     "echo x | xargs python scripts/tracker.py",
-    "timeout 60 python scripts/pr_land.py 7",
+    "timeout 60 python scripts/land_door.py 7",
     "nice -n 5 python3 scripts/tracker.py create",
-    "sudo -u x python scripts/pr_open.py 1",
-    "bash -c \"python scripts/pr_open.py 1\"",
+    "sudo -u x python scripts/unit_door.py 1",
+    "bash -c \"python scripts/unit_door.py 1\"",
     "sh -c 'uv run --offline python scripts/tracker.py create'",
-    "if true; then python scripts/pr_land.py 1; fi",
-    "git status; python scripts/pr_open.py 1",
-    "{ python scripts/pr_open.py 1; }",
+    "if true; then python scripts/land_door.py 1; fi",
+    "git status; python scripts/unit_door.py 1",
+    "{ python scripts/unit_door.py 1; }",
     "(python3 scripts/tracker.py create)",
-    "sleep 1 & python scripts/pr_open.py 1",
+    "sleep 1 & python scripts/unit_door.py 1",
     "! python scripts/tracker.py create",
     "\\python scripts/tracker.py create",
-    "exec python3 scripts/pr_land.py 1",
-    # The module spelling (`-m scripts.tracker` runs from the checkout's root; `-m pr_land` from scripts/).
-    "python -m pr_land 7",
+    "exec python3 scripts/land_door.py 1",
+    # The module spelling (`-m scripts.tracker` runs from the checkout's root; `-m land_door` from scripts/).
+    "python -m land_door 7",
     "python3 -m tracker edits 1",
     "python -u -m scripts.tracker create",
-    "python -W error -m pr_open 1",
+    "python -W error -m unit_door 1",
     "uv run --offline python -m scripts.tracker create",
-    "cd scripts && python3 -m pr_open 1",
+    "cd scripts && python3 -m unit_door 1",
     # Every `-m` spelling the shell reads: attached, last in a flag cluster, quoted (a quote may wrap the `-m` too).
     "python3 -mtracker edits 1",
     "cd scripts && python3 -mtracker edits 1",
-    "PYTHONPATH=scripts python3 -mpr_land 7",
-    "python3 -Im pr_open 1",
-    "python3 -OOm pr_open 1",
+    "PYTHONPATH=scripts python3 -mland_door 7",
+    "python3 -Im unit_door 1",
+    "python3 -OOm unit_door 1",
     "python -Bm tracker edits 1",
     "python3 -Imtracker edits 1",
     "python3 -mscripts.tracker edits 1",
     'python3 -m "tracker" edits 1',
     "python3 -m 'tracker' edits 1",
-    'python3 -m "scripts.pr_land" 1',
+    'python3 -m "scripts.land_door" 1',
     'python3 "-m" tracker edits 1',
     'FOO="a b" python3 -mtracker edits 1',
     # A module word the shell would expand or join is unreadable: refused, fail closed.
@@ -476,158 +485,158 @@ _PYTHON_DOOR_CALLS = [
     '"python3" -m tracker edits 1',
     '"python3" scripts/tracker.py edits 1',
     "'python3' -m tracker edits 1",
-    "'python3' scripts/pr_land.py 1",
+    "'python3' scripts/land_door.py 1",
     '"/usr/bin/python3" -m tracker edits 1',
     '"/usr/bin/python3" scripts/tracker.py edits 1',
     '"python3" -mtracker edits 1',
     '"uv" run --offline python -m tracker edits',
-    'uv "run" --offline python scripts/pr_land.py 7',
+    'uv "run" --offline python scripts/land_door.py 7',
     # A quoted, split or escaped python word is the interpreter too: the quotes and the backslash are the shell's.
     '"py"thon3 -m tracker edits 1',
     "'pyt'hon3 scripts/tracker.py edits 1",
     'p\\ython3 -m tracker edits 1',
-    'py"thon"3 scripts/pr_land.py 1',
+    'py"thon"3 scripts/land_door.py 1',
     # A door fed to python.
     "python - < scripts/tracker.py",
-    "python3 < scripts/pr_open.py",
+    "python3 < scripts/unit_door.py",
     "python3 -u - create < ./scripts/tracker.py",
-    "cat scripts/pr_land.py | python",
+    "cat scripts/land_door.py | python",
     "cat scripts/tracker.py | python3 - create",
     # A syntax check names a door where the interpreter's value would sit, so it is read as a call: refused, as
-    # `bash -n scripts/pr-open.sh` is. Pinned, not wished away: the reader is crude on purpose.
+    # `bash -n scripts/unit.sh` is. Pinned, not wished away: the reader is crude on purpose.
     "python -m py_compile scripts/tracker.py",
-    "bash -n scripts/pr-open.sh",
+    "bash -n scripts/unit.sh",
 ]
 # The libraries have no entry point (run, they define and print nothing): a worker may run them, and the Python it
 # runs for itself (another module's `-m`, a `-c` text), whatever the other words of the line.
 _PYTHON_DOOR_READS = [
-    "cat scripts/pr_open.py",
-    "grep -n MAX_BODY_EDITS scripts/pr_door.py",
-    "sed -n 1,40p scripts/pr_land.py",
+    "cat scripts/unit_door.py",
+    "grep -n MAX_BODY_EDITS scripts/door.py",
+    "sed -n 1,40p scripts/land_door.py",
     "git diff scripts/tracker.py",
-    "git add scripts/pr_open.py scripts/pr_land.py scripts/tracker.py scripts/pr_door.py scripts/tooling_map.py",
-    "uv run --offline pytest tests/test_pr_open.py tests/test_pr_land.py tests/test_tracker_contract.py -q",
-    "uv run --offline python -m pytest tests/test_pr_land.py -q",
+    "git add scripts/unit_door.py scripts/land_door.py scripts/tracker.py scripts/door.py scripts/tooling_map.py",
+    "uv run --offline pytest tests/test_unit_door.py tests/test_land_door.py tests/test_tracker_contract.py -q",
+    "uv run --offline python -m pytest tests/test_land_door.py -q",
     "python -m pytest -k tracker",
     "python -m pytest -m tracker",  # a marker named like a door is pytest's -m, not python's
-    "python3 -m pytest tests/test_pr_doors.py -q",
+    "python3 -m pytest tests/test_door_wrappers.py -q",
     "python3 scripts/govlog.py unit set GW --step 1/5 --next x",
     "uv run --offline --no-project --python '>=3.11' python scripts/danger.py outcome --base main --head HEAD",
     "uv run --offline python scripts/kinds.py tree",
-    "python scripts/pr_door.py",
+    "python scripts/door.py",
     "python3 scripts/tooling_map.py",
-    "uv run --offline python -c \"import tooling_map, pr_door\"",
+    "uv run --offline python -c \"import tooling_map, door\"",
     "python scripts/mytracker.py",
     "python scripts/test_tracker.py",
     "python scripts/tracker.py.bak",
     "python -m tracker_notes",
     "echo python scripts/tracker.py",
-    "cat scripts/pr_open.py | head -5",
+    "cat scripts/unit_door.py | head -5",
     "git log -p scripts/tracker.py | less",
-    "ruff check scripts/pr_land.py scripts/tracker.py",
+    "ruff check scripts/land_door.py scripts/tracker.py",
     "python3 -c \"gh pr merge 1\"",  # Python text, not a call: only the doors read python as a wrapper
     # Another module's `-m`, quoted or not, is no door.
     "python3 -m pytest -q tests/test_tracker_contract.py -k tracker",
     "python3 -m json.tool x.json",
     'python3 -c "print(1)"',
-    "uv run --offline python -m pytest -q tests/test_pr_land.py",
-    "grep -n pr_land scripts/tooling_map.py",
+    "uv run --offline python -m pytest -q tests/test_land_door.py",
+    "grep -n land_door scripts/tooling_map.py",
     "python3 -m trackerish",
     'python3 -m "json.tool" x.json',
     # A quoted python or json.tool stays what it is: another module, or Python text.
-    '"python3" -m pytest -q tests/test_pr_land.py',
+    '"python3" -m pytest -q tests/test_land_door.py',
     '"python3" -m json.tool x.json',
     '"python3" -c "print(1)"',
     # A split or quoted python word that runs no door is still allowed.
-    '"py"thon3 -m pytest -q tests/test_pr_land.py',
+    '"py"thon3 -m pytest -q tests/test_land_door.py',
     '"py"thon3 -m json.tool x.json',
 ]
 # The doors in each invocation form: a worker is refused every one, the main session none.
 _DOOR_CALLS = [
-    "scripts/pr-open.sh 214 --amend",
+    "scripts/unit.sh 214 --amend",
     # Quotes inside a door's file name are read as the shell reads them.
-    "bash scripts/pr-o\"pen\".sh 1",
-    "bash scripts/\"pr-open.sh\" 1",
-    "./scripts/pr-land.sh 235 --record",
+    "bash scripts/u\"nit\".sh 1",
+    "bash scripts/\"unit.sh\" 1",
+    "./scripts/land.sh 235 --record",
     "scripts/tracker.sh edit 1 --body-file f",
-    "bash scripts/pr-land.sh 235",
-    "bash -x scripts/pr-open.sh 1",
+    "bash scripts/land.sh 235",
+    "bash -x scripts/unit.sh 1",
     "sh ./scripts/tracker.sh edits 214",
     "cd scripts && ./tracker.sh edits 1",
-    "/abs/path/scripts/pr-open.sh 1",
-    "\"$ROOT/scripts/pr-open.sh\" 1",
-    "GH=gh scripts/pr-land.sh 7",
+    "/abs/path/scripts/unit.sh 1",
+    "\"$ROOT/scripts/unit.sh\" 1",
+    "GH=gh scripts/land.sh 7",
     "env GH=x scripts/tracker.sh create",
-    "bash -c \"scripts/pr-open.sh 1\"",
+    "bash -c \"scripts/unit.sh 1\"",
     "x=$(scripts/tracker.sh edits 1 --count)",
     "echo x | xargs scripts/tracker.sh",
     "source scripts/tracker.sh",
-    "if true; then scripts/pr-land.sh 1; fi",
-    "git status; scripts/pr-open.sh 1",
+    "if true; then scripts/land.sh 1; fi",
+    "git status; scripts/unit.sh 1",
     # A path-qualified wrapper, and the wrappers that take flags or a value; `uv run` is the repo's own prefix.
-    "/usr/bin/env bash scripts/pr-open.sh 1",
-    "/bin/bash scripts/pr-land.sh 1",
-    "timeout 60 scripts/pr-land.sh 7",
+    "/usr/bin/env bash scripts/unit.sh 1",
+    "/bin/bash scripts/land.sh 1",
+    "timeout 60 scripts/land.sh 7",
     "nice -n 5 scripts/tracker.sh create",
-    "sudo -u x scripts/pr-open.sh 1",
-    "env -u X scripts/pr-open.sh 1",
+    "sudo -u x scripts/unit.sh 1",
+    "env -u X scripts/unit.sh 1",
     "xargs -n 1 scripts/tracker.sh",
-    "uv run --offline bash scripts/pr-open.sh 1",
-    "uv run --offline --package loom sh scripts/pr-land.sh 1",
-    "bash -o pipefail scripts/pr-open.sh 1",
+    "uv run --offline bash scripts/unit.sh 1",
+    "uv run --offline --package loom sh scripts/land.sh 1",
+    "bash -o pipefail scripts/unit.sh 1",
     # A group, a background, a negation, a backslash.
-    "{ scripts/pr-open.sh 1; }",
-    "sleep 1 & scripts/pr-open.sh 1",
+    "{ scripts/unit.sh 1; }",
+    "sleep 1 & scripts/unit.sh 1",
     "! scripts/tracker.sh create",
     "\\scripts/tracker.sh create",
     # A door fed to a shell.
-    "bash -s -- 1 < scripts/pr-open.sh",
+    "bash -s -- 1 < scripts/unit.sh",
     "sh < scripts/tracker.sh",
-    "cat scripts/pr-open.sh | bash",
-    "cat scripts/pr-land.sh | sh -s",
+    "cat scripts/unit.sh | bash",
+    "cat scripts/land.sh | sh -s",
     # The same quoting on a shell or a wrapper before a door: quoted, single-quoted, a quoted path, a quoted uv, a pipe.
-    '"bash" scripts/pr-land.sh 7',
+    '"bash" scripts/land.sh 7',
     '"sh" scripts/tracker.sh edits 1',
-    "'bash' scripts/pr-open.sh 1",
-    '"/bin/bash" scripts/pr-open.sh 1',
-    '"uv" run --offline bash scripts/pr-land.sh 1',
-    '"bash" -s < scripts/pr-open.sh',
-    '"/bin/bash" -s < scripts/pr-open.sh',
-    'cat scripts/pr-open.sh | "bash"',
+    "'bash' scripts/unit.sh 1",
+    '"/bin/bash" scripts/unit.sh 1',
+    '"uv" run --offline bash scripts/land.sh 1',
+    '"bash" -s < scripts/unit.sh',
+    '"/bin/bash" -s < scripts/unit.sh',
+    'cat scripts/unit.sh | "bash"',
     # A quoted, split or escaped shell or wrapper word is the shell too, behind a wrapper, a pipe or a redirect.
-    'ba"sh" scripts/pr-land.sh 1',
-    'b\\ash scripts/pr-land.sh 1',
-    '"ba"sh scripts/pr-land.sh 1',
+    'ba"sh" scripts/land.sh 1',
+    'b\\ash scripts/land.sh 1',
+    '"ba"sh scripts/land.sh 1',
     '"s"h scripts/tracker.sh edits 1',
-    'uv "ru"n --offline ba"sh" scripts/pr-open.sh 1',
-    'cat scripts/pr-open.sh | ba"sh"',
-    'ba"sh" -s < scripts/pr-open.sh',
+    'uv "ru"n --offline ba"sh" scripts/unit.sh 1',
+    'cat scripts/unit.sh | ba"sh"',
+    'ba"sh" -s < scripts/unit.sh',
     *_QUOTED_DOOR_CALLS,
     *_PYTHON_DOOR_CALLS,
 ]
 # Reading, staging or testing around a door is not running it; the worker's own checkpoint stays.
 _DOOR_READS = [
-    "cat scripts/pr-open.sh",
+    "cat scripts/unit.sh",
     "grep -n MAX_EDITS scripts/tracker.sh",
-    "sed -n 1,40p scripts/pr-land.sh",
+    "sed -n 1,40p scripts/land.sh",
     "git diff scripts/tracker.sh",
-    "git add scripts/pr-open.sh scripts/pr-land.sh",
-    "uv run --offline pytest tests/test_pr_doors.py -q",
+    "git add scripts/unit.sh scripts/land.sh",
+    "uv run --offline pytest tests/test_door_wrappers.py -q",
     "uv run --offline python scripts/govlog.py unit set GW --step 1/5 --next x",
-    "echo scripts/pr-open.sh",
+    "echo scripts/unit.sh",
     "bash scripts/setup-hooks.sh",
     "scripts/tracker.sh.bak",
-    "cat scripts/pr-open.sh | head -5",
-    "git log -p scripts/pr-open.sh | less",
+    "cat scripts/unit.sh | head -5",
+    "git log -p scripts/unit.sh | less",
     "timeout 60 uv run --offline pytest -q",
     "sudo -u x ls scripts/tracker.sh",
     "uv run --offline bash scripts/setup-hooks.sh",
     # A quoted wrapper or reader around a door's name, which runs no door.
     '"bash" scripts/setup-hooks.sh',
-    '"cat" scripts/pr-open.sh',
-    '"uv" run --offline pytest -q tests/test_pr_doors.py',
+    '"cat" scripts/unit.sh',
+    '"uv" run --offline pytest -q tests/test_door_wrappers.py',
     'ba"sh" scripts/setup-hooks.sh',
-    'echo "ba"sh scripts/pr-land.sh',
+    'echo "ba"sh scripts/land.sh',
     *_QUOTED_DOOR_READS,
     *_PYTHON_DOOR_READS,
 ]
@@ -682,7 +691,7 @@ def test_main_keeps_the_python_doors(command):
 
 
 def test_empty_agent_id_is_main_session():
-    assert _decide("scripts/pr-open.sh 1", agent="") is None
+    assert _decide("scripts/unit.sh 1", agent="") is None
 
 
 @pytest.mark.parametrize("command", _DOOR_READS)
@@ -690,31 +699,206 @@ def test_a_worker_may_read_around_the_doors(command):
     assert _decide(command, agent="a-worker") is None, f"guard denied a worker a command that runs no door: {command}"
 
 
+# The guard refuses what reaches GitHub or main. Text that runs nothing is no call: a reader's arguments (a grep's alternation put a door's name
+# after a `|`) and the program a python is given (a read of a door, rows that name the verbs the rules refuse). The first row is the command a
+# worker was refused for; every row is permitted to a worker and to the main session.
+_TEXT_ONLY = [
+    'grep -n "commit-msg\\|unit_door.py" tests/test_devloop_handlers.py',
+    "grep -n 'a\\|scripts/unit.sh' docs/protocols/module-routine.md",
+    'grep -rn -E "tracker.py|land_door.py" scripts/ | head -5',
+    "fgrep -c 'x; scripts/tracker.sh' f",
+    "grep -rn 'git push' docs/ | wc -l",
+    "python3 -c \"print(open('scripts/tracker.py').read()[:40])\"",
+    "uv run --offline python -c \"import pathlib; (pathlib.Path('scripts/tracker.sh').exists())\"",
+    "FOO=1 python3 -u -c 'print(1); (\"scripts/land.sh\")'",
+    "python3 - <<'EOF'\nrows = [\n    \"git push origin HEAD\",\n    \"git commit -m x\",\n    \"gh issue create --title x\",\n    \"gh pr merge 7\",\n    \"scripts/unit.sh 1\",\n]\nEOF",
+    "python3 <<'EOF'\n\"gh pr create --fill\"\nEOF",
+    "python3 - <<EOF\n\"git push\"\nEOF",
+    "python3 - <<-'EOF'\n\t\"git push\"\n\tEOF",
+    "cd sub && python3 - <<'EOF'\n\"git push\"\nEOF\nuv run --offline pytest -q",
+    "python3 - <<'A' && python3 - <<'B'\n\"git push\"\nA\n\"gh pr merge 7\"\nB",
+    # plain Python that only edits files, in each spelling that reaches the guard
+    "python3 -c \"import pathlib; p = pathlib.Path('f'); p.write_text(p.read_text() + 'git push')\"",
+    "python3 - <<'EOF'\nimport json, pathlib, re\np = pathlib.Path('docs/x.md')\np.write_text(re.sub('a', 'gh pr merge 7', p.read_text()))\nEOF",
+    "uv run --offline python -c \"open('f', 'w').write('scripts/unit.sh 1')\"",
+    # readers: rg, git grep and git log, bare or behind env, command, timeout N
+    'rg -n "commit-msg|unit_door.py" tests/',
+    "rg -e 'a|git push' docs/ | head -3",
+    "git grep -n 'a|scripts/unit.sh' -- docs",
+    "git --no-pager grep -n 'x; git push' docs",
+    "git log --oneline --grep='x; git push'",
+    "git -C sub log -S 'a|scripts/tracker.sh'",
+    "timeout 5 grep -rn 'a|scripts/unit.sh' docs",
+    "env LC_ALL=C grep -rn 'a|scripts/unit.sh' docs",
+    "command grep -n 'x; git push' f",
+    "uv run --offline timeout 9 rg 'a|scripts/land.sh' docs",
+]
+_DOORS_REFUSED = "Workers write no GitHub"
+_PUSH, _MERGE = "Agents never push raw", "land.sh"
+# Python that can start a process runs what it names: every spelling is read whole, so a refused verb inside stays refused. One row per
+# alternative of RUNS, each the only one in its row.
+_STARTERS = ["o.system('git push')", "o.popen('git push')", "p.Popen('git push')", "o.execv('git push', [])", "o.spawnl('git push', 0)",
+             "subprocess.check_output('git push')", "run('git push', shell=True)", "eval(a('git push'))", "__import__('os').x('git push')",
+             "importlib.import_module('os').x('git push')", "runpy.run_path('git push')", "ctypes.CDLL(None).x('git push')",
+             "getattr(o, 'x')('git push')"]
+# Text beside a call is still a call, and anything the guard cannot read as a shell does is read whole: (command, agent, reason).
+_CALLS_BESIDE_TEXT = [
+    ("grep x f; scripts/unit.sh 1", "a-worker", _DOORS_REFUSED),
+    ("grep x f && gh issue create --title x", None, "scripts/tracker.sh"),
+    ("grep -n x f; git push", None, "Agents never push raw"),
+    ("grep x f |\nscripts/unit.sh 1", "a-worker", _DOORS_REFUSED),
+    ("grep x f |& bash scripts/unit.sh", "a-worker", _DOORS_REFUSED),
+    ('grep "scripts/unit.sh" f | bash', "a-worker", _DOORS_REFUSED),
+    ('python3 -c "print(1)"; scripts/tracker.sh create', "a-worker", _DOORS_REFUSED),
+    ("python3 -c \"print('scripts/unit.sh 1')\" | bash", "a-worker", _DOORS_REFUSED),
+    ('python3 -c "$(scripts/unit.sh 1)"', "a-worker", _DOORS_REFUSED),
+    ('python3 -c "`scripts/unit.sh 1`"', "a-worker", _DOORS_REFUSED),
+    ("python3 - <<EOF\n$(scripts/unit.sh 1)\nEOF", "a-worker", _DOORS_REFUSED),
+    ("python3 - <<'EOF'\nx = 1\nEOF\nscripts/unit.sh 1", "a-worker", _DOORS_REFUSED),
+    ("python3 - <<'EOF'\nx = 1\nEOF\ngit push", None, "Agents never push raw"),
+    ('python3 -c "x"\ngh pr merge 7', None, "land.sh"),
+    ("grep 'unclosed f; scripts/unit.sh 1", "a-worker", _DOORS_REFUSED),
+    ("cat scripts/tracker.py | python3 - create", "a-worker", _DOORS_REFUSED),
+    ("python3 -u - create < ./scripts/tracker.py", "a-worker", _DOORS_REFUSED),
+    ("python3 -m unit_door 1 <<'EOF'\nx\nEOF", "a-worker", _DOORS_REFUSED),
+    # Python that starts a process, in each spelling a program reaches the guard
+    ("python3 -c \"import os; os.system('git push origin main')\"", None, _PUSH),
+    ("python3 -c \"import subprocess; subprocess.run('gh pr merge 7', shell=True)\"", None, _MERGE),
+    ("python3 - <<'EOF'\nimport os\nos.system('git push origin main')\nEOF", None, _PUSH),
+    ("python3 - <<'EOF'\nimport subprocess\nsubprocess.run('gh pr merge 7', shell=True)\nEOF", None, _MERGE),
+    ("uv run --offline python -c \"import os; os.system('scripts/unit.sh 1')\"", "a-worker", _DOORS_REFUSED),
+    ("A=1 python3 -u -c \"import os; os.popen('scripts/tracker.sh create')\"", "a-worker", _DOORS_REFUSED),
+    ("python3 -c \"import pty; pty.spawn('git push')\"", None, _PUSH),
+    ("python3 -c \"print('git push')\" | python3 -c \"import os; os.system(input())\"", None, _PUSH),
+    # a pipe into a subshell is a pipe into a shell, whatever the spacing
+    ("python3 -c \"print('git push')\" | (bash)", None, _PUSH),
+    ("python3 -c \"print('git push')\" | ( sh )", None, _PUSH),
+    ("python3 -c \"print('git push')\" |& ( sh )", None, _PUSH),
+    ("python3 -c \"print('git push')\" |\n( ( sh ) )", None, _PUSH),
+    ("python3 - <<'EOF' | (sh)\nprint('git push')\nEOF", None, _PUSH),
+    ("cat <<'EOF' | (sh)\ngit push\nEOF", None, _PUSH),
+    ("python3 -c \"print('git push')\" | ( cd d; sh )", None, _PUSH),
+    # what can write or run is no reader, and an option that runs a command makes a reader none
+    ("sed 'a|git push' f", None, _PUSH),
+    ("awk '{print}; git push' f", None, _PUSH),
+    ("rg --pre 'x;git push' a docs", None, _PUSH),
+    ("rg --hostname-bin='x;git push' a docs", None, _PUSH),
+    ("git grep -Osh 'x;git push'", None, _PUSH),
+    ("git grep --open-files-in-pager='x;git push' a", None, _PUSH),
+    ("env -u grep sh -c 'a;git push'", None, _PUSH),
+    ("timeout -k 1 5 grep -n 'a|git push' f", None, _PUSH),
+    ("git -c core.pager=x log --grep 'a|git push'", None, _PUSH),
+]
+
+
+@pytest.mark.parametrize("starter", _STARTERS)
+@pytest.mark.parametrize("form", ["python3 -c \"{}\"", "python3 - <<'EOF'\n{}\nEOF"], ids=["-c", "heredoc"])
+def test_a_process_starting_python_is_read(starter, form):
+    decision = _decide(form.format(starter))
+    assert decision is not None and _PUSH in decision["hookSpecificOutput"]["permissionDecisionReason"], f"guard blanked a program that can run a command: {starter}"
+
+
+@pytest.mark.parametrize("command", _TEXT_ONLY)
+def test_text_that_runs_nothing_is_no_call(command):
+    for agent in (None, "a-worker"):
+        assert _decide(command, agent=agent) is None, f"guard refused text that runs nothing ({agent or 'main session'}): {command!r}"
+
+
+@pytest.mark.parametrize(("command", "agent", "reason"), _CALLS_BESIDE_TEXT)
+def test_a_call_beside_text_is_still_a_call(command, agent, reason):
+    decision = _decide(command, agent=agent)
+    assert decision is not None, f"guard permitted a call beside text: {command!r}"
+    assert reason in decision["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+@pytest.mark.parametrize(("command", "bare"), [
+    ('grep -n "a\\|b" f', "grep x x x"),
+    ("uv run --offline python -c 'print(1)'", "uv run --offline python -c x"),
+    ("A=1 python3 -W error -c \"print(1)\" 2>&1 | head -3", "A=1 python3 -W error -c x 2>&1 | head x"),
+    ("python3 - <<'EOF'\nA\nB\nEOF", "python3 - <<'EOF'\nx\nEOF"),
+    ("python3 - <<-EOF\n\tA\n\tEOF\nls d", "python3 - <<-EOF\nx\n\tEOF\nls x"),
+    ("cat f | head -2 # a | b", "cat f | head x # a | b"),
+    ("python3 -m pytest -k 'a|b'", "python3 -m pytest -k 'a|b'"),
+    ("python3 scripts/govlog.py list", "python3 scripts/govlog.py list"),
+    ("cat <<EOF\nA\nEOF", "cat <<EOF\nA\nEOF"),
+    ('echo "a | b"', 'echo "a | b"'),
+    ("rg -n 'a|b' d", "rg x x x"),
+    ("git -C d log --grep 'a|b'", "git -C d log x x"),
+    ("git --no-pager grep -n 'a' -- d", "git --no-pager grep x x x x"),
+    ("timeout 5 grep -n 'a|b' f", "timeout 5 grep x x x"),
+    ("env A=1 grep -n 'a|b' f", "env A=1 grep x x x"),
+    ("command grep 'a|b' f", "command grep x x"),
+    ("python3 -c 'print(1)' | head -2", "python3 -c x | head x"),
+], ids=lambda value: value[:24] if isinstance(value, str) else None)
+def test_bare_text_blanks_what_runs_none(command, bare):
+    assert tracker_guard.bare_text(command) == bare
+
+
+@pytest.mark.parametrize("command", [
+    'grep "$(ls)" f', 'grep "`ls`" f', "grep 'unclosed f", 'grep "unclosed f', "grep $'a\\'b' f", "grep a <(ls)",
+    "python3 -c 'print(1)' | bash", "grep a f | xargs rm", "grep a f |& sh", "python3 - <<EOF\n`ls`\nEOF",
+    "cat f | python3 -", "python3 -c 'print(1)' | (bash)", "python3 -c 'print(1)' |& ( sh )", "python3 - <<'EOF' | (sh)\nx\nEOF",
+    "python3 -c 'import os; os.system(1)'", "python3 - <<'EOF'\nimport subprocess\nEOF", "python3 -c 'print(1)' | python3 -c 'import os; os.system(input())'",
+    "rg --pre x a f", "git grep -O x a", "env -u grep sh -c x",
+], ids=lambda value: value[:24])
+def test_what_it_cannot_read_is_read_whole(command):
+    assert tracker_guard.bare_text(command) == command
+
+
+def test_the_lexer_never_raises_or_grows():
+    """Whatever shell text it is given the lexer answers (a guard that raises refuses every command that trips it), and blanking only shortens."""
+    import random
+
+    rng = random.Random(7)
+    pieces = ["grep", "python3", "-c", "-", "<<", "'", '"', "$(", "`", "|", "&", ";", "\n", " ", "\\", "#", "EOF", "x", "<", ">", "(", ")", "2", "<<<", "&>", "{", "}", "uv run", "rg", "git log", "timeout 5", "env", "os.system", "|&"]
+    for _ in range(3000):
+        command = "".join(rng.choice(pieces) for _ in range(rng.randint(1, 14)))
+        assert len(tracker_guard.bare_text(command)) <= len(command) + 1, command
+
+
+# Raw `git commit` is refused to every agent, as a raw push is: the doors commit inside their own process.
+_COMMITS = ["git commit -m x", "git commit", "git -C . commit --amend", "cd x && git commit -m y", "git -c user.name=x commit -m y", 'echo done; "git" commit']
+_NOT_COMMITS = ["git commit-tree HEAD^{tree}", "git commit-graph write", "git log --grep commit", "echo git commit", 'grep -n "x; git commit" f',
+                "python3 - <<'EOF'\ngit commit -m x\nEOF", "git status"]
+
+
+@pytest.mark.parametrize("command", _COMMITS)
+def test_a_raw_commit_is_denied(command):
+    for agent in (None, "a-worker"):
+        decision = _decide(command, agent=agent)
+        assert decision is not None and "git commit is refused for every agent" in decision["hookSpecificOutput"]["permissionDecisionReason"], command
+
+
+@pytest.mark.parametrize("command", _NOT_COMMITS)
+def test_what_is_not_a_commit_passes(command):
+    assert _decide(command) is None and _decide(command, agent="a-worker") is None, command
+
+
 # One command per pattern test in the guard, the agent that makes it a denial and the reason it must give:
 # the delete guard refuses some of these commands too, so only the reason tells which test fired.
 _WORKERS_DENIED = "Workers write no GitHub"
 _EVERY_PATTERN = [
     ("gh issue close 5", None, "scripts/tracker.sh"),
-    ("gh pr create --fill", None, "pr-open.sh"),
-    ("gh pr merge 7 --squash", None, "pr-land.sh"),
-    ("gh pr comment 7 --body x", None, _NO_COMMENTS),
-    ("gh pr close 7 --comment x", None, _NONE_POSTED),
-    ("gh pr edit 7 --body x", None, "pr-open.sh"),
+    ("gh pr create --fill", None, "unit.sh"),
+    ("gh pr merge 7 --squash", None, "land.sh"),
+    ("gh pr comment 7 --body x", None, _NO_PRS),
+    ("gh pr close 7 --comment x", None, _NO_PRS),
+    ("gh pr edit 7 --body x", None, "unit.sh"),
     ("gh api repos/o/r/issues -f title=x", None, "allow-listed for reads only"),
     ("git push origin main", None, "Agents never push raw"),
-    ("scripts/pr-open.sh 1", "a-worker", _WORKERS_DENIED),
-    ("bash -s -- 1 < scripts/pr-open.sh", "a-worker", _WORKERS_DENIED),
-    ("cat scripts/pr-open.sh | bash", "a-worker", _WORKERS_DENIED),
-    ("python3 scripts/pr_open.py 1", "a-worker", _WORKERS_DENIED),
-    ("python -m pr_land 7", "a-worker", _WORKERS_DENIED),
+    ("scripts/unit.sh 1", "a-worker", _WORKERS_DENIED),
+    ("bash -s -- 1 < scripts/unit.sh", "a-worker", _WORKERS_DENIED),
+    ("cat scripts/unit.sh | bash", "a-worker", _WORKERS_DENIED),
+    ("python3 scripts/unit_door.py 1", "a-worker", _WORKERS_DENIED),
+    ("python -m land_door 7", "a-worker", _WORKERS_DENIED),
     ("python - < scripts/tracker.py", "a-worker", _WORKERS_DENIED),
-    ("cat scripts/pr_land.py | python3", "a-worker", _WORKERS_DENIED),
+    ("cat scripts/land_door.py | python3", "a-worker", _WORKERS_DENIED),
     # The gh and git rules bind every session: the quoted forms too, the governor's and a worker's alike.
     ('"git" push origin main', None, "Agents never push raw"),
-    ('"gh" pr merge 7 --squash', None, "pr-land.sh"),
+    ('"gh" pr merge 7 --squash', None, "land.sh"),
     ('"gh" issue create --title x', None, "scripts/tracker.sh"),
     ('"git" push origin main', "a-worker", "Agents never push raw"),
-    ('"gh" pr create --fill', "a-worker", "pr-open.sh"),
+    ('"gh" pr create --fill', "a-worker", "unit.sh"),
 ]
 
 
@@ -1123,30 +1307,30 @@ def test_no_git_for_a_harmless_command(world, scratch_env, monkeypatch):
 # What the bash guard answered (the reason's door, or None for a command it let through) for a flag's value, a quoted string with
 # a space, a bare dash, a number, and for long runs of them: a backtracking engine reads each such run once or takes exponential time.
 _RUNS = [
-    ("sudo -u gh pr merge 1", None, "pr-land.sh"),
-    ("sudo -u -v gh pr merge 1", None, "pr-land.sh"),
-    ("sudo -n 5 -u x gh pr merge 1", None, "pr-land.sh"),
-    ("sudo -a x -b y gh pr merge 1", None, "pr-land.sh"),
+    ("sudo -u gh pr merge 1", None, "land.sh"),
+    ("sudo -u -v gh pr merge 1", None, "land.sh"),
+    ("sudo -n 5 -u x gh pr merge 1", None, "land.sh"),
+    ("sudo -a x -b y gh pr merge 1", None, "land.sh"),
     ("sudo -a x y gh pr merge 1", None, None),
-    ("sudo 5 gh pr merge 1", None, "pr-land.sh"),
+    ("sudo 5 gh pr merge 1", None, "land.sh"),
     ("sudo 5 x gh pr merge 1", None, None),
     ("sudo - gh pr merge 1", None, None),
-    ("sudo -- gh pr merge 1", None, "pr-land.sh"),
-    ("env -i -- gh pr merge 1", None, "pr-land.sh"),
-    ("env -C -x gh pr merge 1", None, "pr-land.sh"),
-    ('env -C "-x y" gh pr merge 1', None, "pr-land.sh"),
-    ("timeout 5 -s KILL gh pr merge 1", None, "pr-land.sh"),
-    ("sudo -a 'b c' gh pr merge 1", None, "pr-land.sh"),
+    ("sudo -- gh pr merge 1", None, "land.sh"),
+    ("env -i -- gh pr merge 1", None, "land.sh"),
+    ("env -C -x gh pr merge 1", None, "land.sh"),
+    ('env -C "-x y" gh pr merge 1', None, "land.sh"),
+    ("timeout 5 -s KILL gh pr merge 1", None, "land.sh"),
+    ("sudo -a 'b c' gh pr merge 1", None, "land.sh"),
     ("sudo -a 'b c gh pr merge 1' ls", None, None),  # the quoted string is one value
-    ('FOO="a gh pr merge 1" ls', None, "pr-land.sh"),  # the shell reads one assignment, the guard reads command words
+    ('FOO="a gh pr merge 1" ls', None, "land.sh"),  # the shell reads one assignment, the guard reads command words
     ('a="b c" gh issue close 1', None, "tracker.sh"),
     ("""A=1 B='2 3' C="4 5" git push""", None, "Agents never push raw"),
     ('git -c "a b" push', None, "Agents never push raw"),
     ('git -c "-a b" push', None, "Agents never push raw"),
     ('git -c "-a b" status', None, None),
-    ("sudo" + " -a" * 40 + " gh pr merge 1", None, "pr-land.sh"),
-    ("sudo" + " -a 'b'" * 30 + " gh pr merge 1", None, "pr-land.sh"),
-    ("a='b' " * 30 + "gh pr merge 1", None, "pr-land.sh"),
+    ("sudo" + " -a" * 40 + " gh pr merge 1", None, "land.sh"),
+    ("sudo" + " -a 'b'" * 30 + " gh pr merge 1", None, "land.sh"),
+    ("a='b' " * 30 + "gh pr merge 1", None, "land.sh"),
     ("env" + " -u x" * 30 + " git push", None, "Agents never push raw"),
     ("git" + " -c a=b" * 30 + " status", None, None),
     ("timeout" + " -n 5" * 30 + " ls", None, None),
@@ -1188,7 +1372,7 @@ def test_the_command_is_read_as_jq_did(command, denied):
     (None, False), ("", False), (False, False), ("a-worker", True), (0, True), (True, True), ([], True), ({}, True), ("é", True),
 ], ids=["absent", "empty", "false", "a name", "zero", "true", "a list", "an object", "unicode"])
 def test_agent_id_is_read_as_jq_did(agent, worker):
-    payload = {"tool_input": {"command": "scripts/pr-open.sh 1"}, "cwd": str(_REPO_ROOT), **({} if agent is None else {"agent_id": agent})}
+    payload = {"tool_input": {"command": "scripts/unit.sh 1"}, "cwd": str(_REPO_ROOT), **({} if agent is None else {"agent_id": agent})}
     assert (_answer(payload) is not None) == worker
 
 

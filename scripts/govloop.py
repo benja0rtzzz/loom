@@ -23,7 +23,7 @@ from statistics import median
 
 import tracker  # the doors' reading of a goal body; stdlib only, so it runs under the system python3 too
 
-# A goal has one PR, opened once every unit is closed (ADR 0015). published: a unit's commit is on the goal branch. bounced: its review found something.
+# A goal lands as one local commit once every unit is closed (ADR 0015). published: a unit's commit is on the goal branch. bounced: its review found something.
 UNIT_STATUSES = ("running", "blocked", "waiting-maintainer", "published", "bounced", "landed", "dropped")
 CLOSED = ("landed", "dropped")  # landed: its commit is on the goal branch and nothing is owed. dropped: abandoned
 BLOCKING = ("blocked", "waiting-maintainer")  # the statuses that name what they wait on
@@ -45,12 +45,13 @@ KEPT = f"(({CARRIED}) OR ({WAITING}))"
 
 # The maintainer's numbers (goal-loop.md); tests/test_goal_docs.py keeps that text in step.
 BOUNCES, SAME_SIGNATURE, DRY_RUNS, COST_FACTOR, BASELINE = 3, 2, 4, 3, 3  # the efficiency check
-LIMITS = {"five-hour": 85, "weekly": 90, "context": 80}  # percent used that pauses a run
+LIMITS = {"five-hour": 100, "weekly": 100, "context": 80}  # percent used that pauses a run: a plan window's is its hard limit
 WINDOWS = {"five-hour": timedelta(hours=5), "weekly": timedelta(days=7)}  # a plan window's length
 RESUME_DELAY = timedelta(minutes=5)  # a resume is the window's reset plus this
 FRESH = timedelta(minutes=45)  # a running unit silent for longer may have lost its worker to a restart
 CHAIN = 5  # Stop-hook continuations in a row before the turn is allowed to end
 RESUME_PROMPT = "scripts/resume-prompt.md"
+LIMIT_STOPPED = "stopped by the plan's hard limit"  # the signature of a failed worker run the plan, not its work, ended
 STOP_REASONS = ("demo-ready", "tripped", "done")
 NO_PROGRESS = "no worker ran since the last automatic resume: another would only repeat it"
 FIT_CHECK_SECONDS = 600  # a bound on the goal-end check of the harm fit, which reads rows from the code-index database
@@ -107,7 +108,6 @@ def waiting(conn, project: str | None = None) -> list:
 _RULES = (
     ("paused_has_resume", "(state = 'paused') = (resume_at IS NOT NULL AND prompt_sha IS NOT NULL)",
      "a paused run records its resume time and the resume prompt's hash"),
-    ("one_worker_minimum", "max_workers IS NULL OR max_workers >= 1", "--workers must be at least 1"),
     ("signature_iff_failed", "(outcome = 'landed') = (signature IS NULL)",
      "a bounced or failed run needs --signature (what went wrong, a few words), and a landed run takes none"),
     ("lines_positive", "lines >= 1", "a unit covers at least one checklist line"),
@@ -132,13 +132,11 @@ CREATE TABLE runs (
     prompt_sha   TEXT,
     auto_resumes INTEGER NOT NULL DEFAULT 0,
     worker_runs_at_resume INTEGER,
-    max_workers  INTEGER,
     verified_at  TEXT,
     chain        INTEGER NOT NULL DEFAULT 0,
     last_digest  TEXT,
     updated_at   TEXT NOT NULL,
-    CONSTRAINT paused_has_resume CHECK ({_SQL['paused_has_resume']}),
-    CONSTRAINT one_worker_minimum CHECK ({_SQL['one_worker_minimum']})
+    CONSTRAINT paused_has_resume CHECK ({_SQL['paused_has_resume']})
 )"""
 # What a worker run cost and how it ended: the efficiency check reads only this table.
 WORKER_RUNS = f"""
@@ -201,7 +199,8 @@ def efficiency(conn: sqlite3.Connection, goal: str) -> list:
     resuming again would repeat a resume that did nothing."""
     rows = conn.execute("SELECT * FROM worker_runs WHERE master_issue = ? ORDER BY id", (goal,)).fetchall()
     run = conn.execute("SELECT started_at, state, worker_runs_at_resume FROM runs WHERE goal = ?", (goal,)).fetchone()
-    recent = [r for r in rows if run is None or r["ended_at"] >= run["started_at"]]
+    ran = [r for r in rows if r["signature"] != LIMIT_STOPPED]  # a limit-stopped worker is a worker that ran, and no check's failure
+    recent = [r for r in ran if run is None or r["ended_at"] >= run["started_at"]]
     why = [f"unit {u} bounced {n} times" for u, n in sorted(
         Counter(r["unit"] for r in recent if r["outcome"] == "bounced").items()) if n >= BOUNCES]
     why += [f"failure signature {s!r} seen {n} times" for s, n in sorted(
@@ -213,7 +212,7 @@ def efficiency(conn: sqlite3.Connection, goal: str) -> list:
             and len(rows) <= run["worker_runs_at_resume"]:
         why.append(NO_PROGRESS)
     spent: dict = {}  # unit -> [minutes, lines, landed]
-    for r in rows:
+    for r in ran:
         entry = spent.setdefault(r["unit"], [0, r["lines"], False])
         entry[0] += r["minutes"]
         entry[1] = r["lines"]
@@ -247,17 +246,6 @@ def goal_units(conn, goal: str) -> list:
     """The goal's rows that put a commit on its branch or may yet: every status but dropped, closed ones too."""
     return [r for r in conn.execute("SELECT * FROM units WHERE status != 'dropped' ORDER BY unit").fetchall()
             if issue_number(r["master_issue"]) == goal]
-
-
-def opened(conn, goal: str, pr: str, now: datetime) -> list:
-    """The goal PR is open: each of its units, the closed ones too, names it (one that names another PR keeps it). A unit's `pr`
-    names the goal PR once that PR is open and nothing before (ADR 0015), and it opens only when every unit is closed."""
-    live = [r["unit"] for r in open_units(conn, goal)]
-    if live:
-        raise Refused(f"the goal PR opens when every unit is closed: {', '.join(live)} still open")
-    todo = [r["unit"] for r in goal_units(conn, goal) if r["pr"] is None]
-    conn.executemany("UPDATE units SET pr = ?, updated_at = ? WHERE unit = ?", [(pr, stamp(now), unit) for unit in todo])
-    return todo
 
 
 def start(conn, goal: str, session: str, now: datetime) -> str:
@@ -321,8 +309,8 @@ def fit_finding(code: int | None, output: str) -> str | None:
 def limits(conn, goal: str, readings: dict, resets: dict, prompt_sha, now: datetime) -> dict:
     """The budget breaker. `readings` are percentages the governor read from the app (a subset of
     LIMITS), `resets` the window reset times; nothing here reads usage itself. A reading at its
-    limit pauses the run until the latest reset plus RESUME_DELAY; a weekly reading ahead of the
-    week's elapsed share caps the run at one worker, and one without it leaves the cap as it was."""
+    limit pauses the run until the latest reset plus RESUME_DELAY, and a plan window's limit is its hard
+    100%: a run spends the plan, with no earlier pause and no cap on its workers."""
     for name, percent in readings.items():
         if not 0 <= percent <= 100:
             raise Refused(f"--{name} is a percentage between 0 and 100, got {percent}")
@@ -345,12 +333,7 @@ def limits(conn, goal: str, readings: dict, resets: dict, prompt_sha, now: datet
         except sqlite3.IntegrityError as exc:
             raise refusal(exc) from exc
         return {"action": "pause", "why": why, "resume_at": stamp(resume_at), "stuck": efficiency(conn, goal)}
-    cap = run["max_workers"]  # a reading without the weekly figure leaves the pace state as it was
-    if "weekly" in readings:
-        ahead = readings["weekly"] > 100 * (1 - (resets["weekly"] - now) / WINDOWS["weekly"])
-        cap = 1 if ahead else None
-        conn.execute("UPDATE runs SET max_workers = ?, updated_at = ? WHERE goal = ?", (cap, stamp(now), goal))
-    return {"action": "one-worker" if cap else "ok"}
+    return {"action": "ok"}
 
 
 def resume(conn, session: str, prompt_sha: str, urgent: int, now: datetime) -> tuple:
@@ -406,7 +389,7 @@ def mark_verified(conn, now: datetime) -> None:
     conn.execute("UPDATE runs SET verified_at = ? WHERE state = 'active'", (stamp(now),))
 
 
-def admit(conn, goal: str, now: datetime):
+def admit(conn, goal: str):
     """Why a NEW unit of the goal may not be spawned now (None: it may). A goal with no run is
     not governed. The units table is the one place a spawn is recorded, so the refusal lives here."""
     run = conn.execute("SELECT * FROM runs WHERE goal = ?", (goal,)).fetchone()
@@ -418,10 +401,6 @@ def admit(conn, goal: str, now: datetime):
         return f"the run ended ({run['reason']}): only the maintainer's sitting begins another"
     if run["verified_at"] is None:
         return "run `scripts/govlog.py unit verify` first: a run reconciles the board with GitHub before it spawns"
-    live = [r for r in open_units(conn, goal) if r["status"] == "running" and now - parse(r["updated_at"]) <= FRESH]
-    if run["max_workers"] is not None and len(live) >= run["max_workers"]:
-        return (f"ahead of the weekly pace: {len(live)} worker(s) running, the cap is {run['max_workers']}"
-                " (`run limits` lifts it once the pace allows)")
     return None
 
 
@@ -447,7 +426,7 @@ def actions(rows: list, now: datetime) -> list:
                        f"waiting-maintainer{said}")
         elif r["status"] == "bounced":
             out.append(f"unit {r['unit']} was bounced by its review: respawn its worker with the findings (`unit set {r['unit']} "
-                       f"--status running`); the fix goes up with `scripts/pr-open.sh {issue_number(r['master_issue'])} --amend`, then "
+                       f"--status running`); the fix goes up with `scripts/unit.sh {issue_number(r['master_issue'])} --amend`, then "
                        f"`unit set {r['unit']} --status published --head-sha <the fix>`{said}")
         elif r["status"] == "published" and r["review"] == "needed":
             if not any(r["head_sha"].startswith(seen) or seen.startswith(r["head_sha"]) for seen in reading):  # 7 to 40 digits each
@@ -459,29 +438,57 @@ def actions(rows: list, now: datetime) -> list:
     return out
 
 
+LANDED_FORMAT = "--format=%H%x1f%B%x1f%s%x1e"  # sha, body, subject per commit; _lands reads it back
+
+
+def _lands(log: str | None, goal: str) -> str | None:
+    """The sha of the first commit of `log` (LANDED_FORMAT) that lands goal N: subject `goal(#N): ` and a `Goal: N` trailer
+    (ADR 0015). Git's own output is read, never a PR."""
+    for record in (log or "").split("\x1e"):
+        sha, _, rest = record.strip().partition("\x1f")
+        body, _, subject = rest.rpartition("\x1f")
+        if sha and subject.startswith(f"goal(#{goal}): ") and re.search(rf"^Goal: {goal}$", body, re.M):
+            return sha
+    return None
+
+
+def goal_branch(repo: Path, goal: str):
+    """The goal's local branch `goal/<N>-<slug>` (ADR 0015), or None when it has none or more than one (the unit door refuses those)."""
+    found = (_git(repo, "for-each-ref", "--format=%(refname)", f"refs/heads/goal/{goal}-*") or "").split()
+    return found[0].removeprefix("refs/heads/") if len(found) == 1 else None
+
+
 def handoff(conn, goal: str, repo: Path) -> tuple:
-    """What a goal with no unit open leaves, as (phase, actions): once every checklist line is ticked, open the goal PR (the
-    door refuses before) and record it, then the demo. gh unable to answer, or an issue closed, says nothing: the next Stop asks."""
-    mine = goal_units(conn, goal)
-    try:
-        read = gh_json(["issue", "view", goal, "--json", "state,body"], repo) if mine else None
-    except Unavailable:
-        read = None
-    if not read or read.get("state") == "CLOSED" or unticked(read.get("body") or ""):
+    """What a goal with no unit open leaves, as (phase, actions), read from git (`repo` is the main checkout; nothing is fetched):
+    `pushed` when origin/main (the local remote-tracking ref) holds the goal's commit, and nothing is owed; `demo` when local main's
+    tip is that commit, unpushed: the maintainer's demo, then their push; `review` when every checklist line is ticked and every unit
+    closed, the goal is not landed, and its branch exists: one review of the critical parts, then the landing (ADR 0015). Only
+    `review` reads the goal issue, through gh; gh unable to answer, or an issue closed, says nothing: the next Stop asks."""
+    if _lands(_git(repo, "log", "--grep=Goal:", LANDED_FORMAT, "refs/remotes/origin/main"), goal):
+        return "pushed", []
+    tip = _lands(_git(repo, "log", "-1", LANDED_FORMAT, "refs/heads/main"), goal)
+    if tip:
+        return "demo", [f"goal #{goal} is landed locally as {tip[:7]}: lead the maintainer's demo; they push. Record the run first with "
+                        f"`scripts/govlog.py run stop --goal {goal} --reason demo-ready`"]
+    branch = goal_branch(repo, goal)
+    if not goal_units(conn, goal) or branch is None:
         return "", []
-    prs = [r["pr"] for r in mine if r["pr"]]
-    if len(prs) < len(mine):
-        return "open", [f"every checklist line of #{goal} is ticked and every unit is closed: open the goal PR with "
-                        f"`scripts/pr-open.sh {goal} --open`, then record it with `scripts/govlog.py unit pr --goal {goal} --pr <the PR>`"]
-    return "demo", [f"the goal PR #{prs[0]} is open and nothing is owed: the demo is next. Record the run with "
-                    f"`scripts/govlog.py run stop --goal {goal} --reason demo-ready`, then lead the maintainer through the running app"]
+    try:
+        read = gh_json(["issue", "view", goal, "--json", "state,body"], repo)
+    except Unavailable:
+        return "", []
+    if read.get("state") == "CLOSED" or unticked(read.get("body") or ""):
+        return "", []
+    return "review", [f"every checklist line of #{goal} is ticked and every unit is closed, and goal #{goal} is not landed: pick the "
+                      f"critical parts with `scripts/danger.py outcome --base main --head {branch}`, run one review, publish each "
+                      f"confirmed fix as a unit, then land with `scripts/land.sh {goal} --outcome \"<line>\"`"]
 
 
 def stop_reason(conn, session: str, active: bool, now: datetime, memory, repo: Path):
     """The text for blocking this session's Stop, or None to let the turn end. `active` is the
     event's stop_hook_active: a continuation that moved nothing on the board ends the turn,
     and a chain is capped at CHAIN, so the hook never loops. `memory()` returns the goal-end
-    pass's (cap problems, stale references). `repo` is where gh reads the goal issue, once no unit of the goal is open."""
+    pass's (cap problems, stale references). `repo` is the main checkout that handoff reads the goal's landing from."""
     run = conn.execute("SELECT * FROM runs WHERE session = ? AND state IN ('active', 'consolidating')"
                        " ORDER BY updated_at DESC LIMIT 1", (session,)).fetchone()
     if run is None:
@@ -499,7 +506,7 @@ def stop_reason(conn, session: str, active: bool, now: datetime, memory, repo: P
         tripped = efficiency(conn, goal)
         todo = ([f"the efficiency check tripped ({'; '.join(tripped)}): record it with `scripts/govlog.py run stop "
                  "--reason tripped` (it logs the urgent escalation), then stop"] if tripped else []) + actions(rows, now)
-        phase, todo = handoff(conn, goal, repo) if not (rows or todo) else ("", todo)  # nothing open: its PR or its demo may be due
+        phase, todo = handoff(conn, goal, repo) if not (rows or todo) else ("", todo)  # nothing open: its review, landing or demo may be due
         counts = conn.execute("SELECT (SELECT count(*) FROM worker_runs WHERE master_issue = ?),"
                               f" (SELECT count(*) FROM units WHERE status IN ({quoted(CLOSED)}))", (goal,)).fetchone()
         material = [[r["unit"], r["status"], r["step_n"], r["next_action"], r["pr"], r["head_sha"], r["blocked_on"], r["review"]]
@@ -571,15 +578,25 @@ def _git(path: Path, *args: str):
 
 
 def gh_json(args: list, cwd: Path):
-    """`gh <args>` parsed; $GH names the binary, as the doors' tests substitute it."""
+    """`gh <args>` parsed ($GH names the binary, as the doors' tests substitute it): an array of objects for a `list` verb, else one object, each field of the type gh gives it (null is absent) and each label an
+    object with a name. Unavailable when gh cannot run, fails, or prints what is not UTF-8, not JSON or not that shape, so a caller reads malformed output as no answer and never crashes on it."""
+    types = {"number": int, "title": str, "state": str, "body": str, "createdAt": str, "headRefName": str, "headRefOid": str, "labels": list}
     try:
-        done = subprocess.run([os.environ.get("GH", "gh"), *args], cwd=cwd, capture_output=True, text=True,
-                              timeout=60)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        done = subprocess.run([os.environ.get("GH", "gh"), *args], cwd=cwd, capture_output=True, text=True, timeout=60)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:  # a ValueError is output UTF-8 cannot decode
         raise Unavailable(str(exc))
     if done.returncode != 0:
         raise Unavailable(done.stderr.strip() or f"gh exited {done.returncode}")
-    return json.loads(done.stdout or "null")
+    try:
+        found = json.loads(done.stdout or "null")
+    except ValueError as exc:
+        raise Unavailable(f"gh gave malformed JSON ({exc})")
+    if not isinstance(found, list if "list" in args[:2] else dict) or not all(
+            isinstance(item, dict) and all(v is None or isinstance(v, types.get(k, object)) for k, v in item.items())
+            and all(isinstance(label, dict) and isinstance(label.get("name"), str) for label in item.get("labels") or [])
+            for item in (found if isinstance(found, list) else [found])):
+        raise Unavailable("gh gave an answer of the wrong shape")
+    return found
 
 
 def main_checkout(path: Path) -> Path:
@@ -594,7 +611,7 @@ def worktree_path(row, repo: Path) -> Path:
 
 def judge(row, repo: Path, now: datetime) -> list:
     """The flags the governor must act on for one open row: its worktree, branch and dirt as git has them, and a silent worker.
-    Reality wins over the row and nothing is written. A unit has no PR of its own to reconcile (a goal has one, ADR 0015)."""
+    Reality wins over the row and nothing is written. A unit has no PR of its own to reconcile (a goal lands as one commit, ADR 0015)."""
     path, flags = worktree_path(row, repo), []
     if not path.is_dir():
         flags.append("worktree-missing")

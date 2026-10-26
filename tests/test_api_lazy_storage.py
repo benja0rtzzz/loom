@@ -35,6 +35,7 @@ from loom.core.history import DEFAULT_SELECT
 from loom.storage import SkipRecord, SqliteStorageBackend, sqlite_backend
 
 from .support import make_bundle
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 
 def _bundle(db_path: Path) -> Bundle:

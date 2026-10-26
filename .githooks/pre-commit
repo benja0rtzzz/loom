@@ -5,29 +5,18 @@
 # budget or shape: kinds.toml, ADR 0014), the citation format, and the schema doc
 # regeneration. A schema change (src/loom/contracts/) is not refused here: the
 # maintainer approves it entry by entry in the goal's spec before code, and
-# pr-land.sh holds the PR for their merge (module-routine.md, Landing, hold (a)).
-#
-# Composes with, does not replace, the Claude-level guard in
-# .claude/settings.json (a PreToolUse hook that denies the `git commit`
-# Bash invocation for agents outright). That guard stops Claude from ever
-# reaching `git commit`; this hook enforces the staging shape at the git
-# layer itself.
+# land.sh, the landing door, folds the goal onto local main (module-routine.md, Landing).
 set -euo pipefail
 
-# Guard: in-session commit directly on main — a backstop below
-# the permission layer. The intended path never runs `git commit` on main
-# itself: scripts/pr-open.sh commits on a lane branch and opens a PR, and
-# scripts/pr-land.sh merges it. If CLAUDECODE=1 (set for every
-# subprocess a Claude Code session spawns — an agent's Bash call and the
-# maintainer's own `!`-typed command are indistinguishable at the env level,
-# so this keys on CLAUDECODE, never on identity) and the checked-out branch
-# is main, refuse — even if the permission/PreToolUse layer above this hook
-# were stripped or bypassed.
+# Guard: in-session commit directly on main, a backstop below the permission layer. The doors commit
+# off main (unit.sh, on the goal branch). CLAUDECODE=1 is set for every subprocess a Claude Code
+# session spawns, an agent's Bash call and the maintainer's own `!`-typed command alike, so this keys
+# on it, never on identity: on main, refuse even if the permission layer were stripped or bypassed.
 if [ "${CLAUDECODE:-}" = "1" ]; then
     _current_branch="$(git symbolic-ref --quiet --short HEAD || true)"
     if [ "$_current_branch" = "main" ]; then
         echo "pre-commit: refusing — in-session commit directly on main (CLAUDECODE=1)." >&2
-        echo "Commit on a branch and publish via scripts/pr-open.sh instead." >&2
+        echo "Commit on a goal branch via scripts/unit.sh instead." >&2
         exit 1
     fi
 fi

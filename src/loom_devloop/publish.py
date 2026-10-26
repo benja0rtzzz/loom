@@ -7,10 +7,11 @@ sandbox (`sandbox`), because they are the worker's code: no network, no Loom add
 in the worktree and two folders made for the run. Loom copies what pytest wrote into the folder the suite-results tap reads
 (`RESULTS`), where they cannot write. A run passes only when pytest exited 0, its file is whole, nothing failed and at least one test
 passed. The publish door is then run from the worktree, and its answer is recorded as a `verdict` record, tied to the unit's commit,
-found by its `Unit:` trailer in the git tap's `commits` stream. A door that exits non-zero is never clean: `refused`, `pushed` only if
-it had pushed (it fails after, when it cannot tick the boxes), so the retry amends. A unit whose tests or door refuse goes back to its
-worker through `bounce`. A unit already reviewed whose amended publish is still `review: needed` is `fixed`: one review per unit
-(ADR 0015 rule 2).
+found by its `Unit:` trailer in the git tap's `commits` stream. The door's line `critical: none` makes the unit `clean`; `critical: <reasons>`
+makes it `critical`, with the reasons recorded. No unit is reviewed on its own: the goal's one review, at its end, takes the critical ones
+(ADR 0015 rule 2). A door that exits non-zero is never clean: `refused`, `pushed` only if it had pushed (it fails after, when it cannot
+tick the boxes), so the retry amends. A unit that was published once is published again with `--amend`, the door's only way to take a fix
+to a unit's commit. A unit whose tests or door refuse goes back to a fresh worker through `bounce`.
 """
 
 from __future__ import annotations
@@ -35,8 +36,8 @@ __all__ = ["publish"]
 RESULTS = Path(".loom") / "devloop" / "results"  # the suite-results tap's folder; the bundle's tap argv names the same one
 GIT_TAP = ["loom-tap-git", "--repo", "."]  # the bundle's git adapter, run again here to find the commit
 TESTS_TIMEOUT = 1800.0
-_PUBLISHED = re.compile(r"^pr-open: (published|amended) unit '([^']+)' as ([0-9a-f]+) on (\S+?)\.$", re.MULTILINE)
-_REVIEW = re.compile(r"^review: (none|needed)(?: — (.*))?$", re.MULTILINE)
+_PUBLISHED = re.compile(r"^unit: (published|amended) unit '([^']+)' as ([0-9a-f]+) on (\S+?)\.$", re.MULTILINE)
+_CRITICAL = re.compile(r"^critical: (.*)$", re.MULTILINE)
 _HOLD = re.compile(r"^Hold [a-z]: .*$", re.MULTILINE)
 
 
@@ -109,15 +110,20 @@ def read_suite(xml: Path) -> tuple[int, int, int] | None:
 
 
 def read_door(out: str) -> dict[str, Any] | None:
-    """What the publish door said, or None when it did not publish. `review` is `needed`, `none`, or `unreadable` when a
-    published unit's answer has no review line (which is then reviewed, never taken as clean)."""
+    """What the publish door said, or None when it did not publish. `reasons` are the critical reasons the door named (`critical: <reasons>`),
+    none for `critical: none`; a published unit whose answer has no critical line is critical, never clean."""
     found = _PUBLISHED.search(out)
     if found is None:
         return None
-    review = _REVIEW.search(out)
-    reasons = [r.strip() for r in review[2].split(";")] if review and review[2] else []
-    return {"amended": found[1] == "amended", "door_sha": found[3], "branch": found[4], "review": review[1] if review else "unreadable",
-            "reasons": reasons or ([] if review else ["the door printed no review line"]), "questions": _HOLD.findall(out)}
+    critical = _CRITICAL.search(out)
+    if critical is None:
+        reasons = ["the door printed no critical line"]
+    elif critical[1].strip() == "none":
+        reasons = []
+    else:
+        reasons = [r.strip() for r in critical[1].split(";") if r.strip()]
+    return {"amended": found[1] == "amended", "door_sha": found[3], "branch": found[4], "reasons": reasons,
+            "questions": _HOLD.findall(out)}
 
 
 async def commit_of(root: Path, unit: str, door_sha: str) -> str | None:
@@ -153,13 +159,20 @@ class Ran(NamedTuple):
     skipped: int
 
 
-async def run_suites(root: Path, worktree: Path, name: str, runs: list[Suite], scratch: Path) -> Ran:
-    """Run each suite confined and copy what pytest wrote to `RESULTS` (stale files of this unit gone first, so an earlier result is
-    never read as this run's)."""
-    results = root / RESULTS
-    results.mkdir(parents=True, exist_ok=True)
-    for stale in (*results.glob(f"{name}.xml"), *results.glob(f"{name}--*.xml")):
-        stale.unlink()
+async def run_suites(
+    root: Path | None, worktree: Path, name: str, runs: list[Suite], scratch: Path, *, timeout: float | None = None, sealed: bool = False,
+) -> Ran:
+    """Run each suite confined and copy what pytest wrote to `RESULTS` of the checkout `root` (stale files of this unit gone first,
+    so an earlier result is never read as this run's). A `root` of None copies nothing: a check no one publishes from (a native
+    worker's own, `loom_devloop.native`) must not write where the suite-results tap reads. `timeout` bounds each suite, `TESTS_TIMEOUT`
+    by default. `sealed` is for tests a model wrote itself: an environment of what a test run needs (`proc.sealed_env`), the worktree's
+    git read-only, Loom's secret store and the user's login files unreadable (`sandbox.credential_places`) and no other process
+    inspectable (its environment would hold Loom's keys)."""
+    results = root / RESULTS if root is not None else None
+    if results is not None:
+        results.mkdir(parents=True, exist_ok=True)
+        for stale in (*results.glob(f"{name}.xml"), *results.glob(f"{name}--*.xml")):
+            stale.unlink()
     tmp, junit = scratch / "tmp", scratch / "junit"
     tmp.mkdir()
     junit.mkdir()
@@ -170,9 +183,12 @@ async def run_suites(root: Path, worktree: Path, name: str, runs: list[Suite], s
         xml = junit / run.file
         pytest = ["pytest", "-q", "-p", "no:cacheprovider", *run.files, f"--junitxml={xml}"]
         argv = ["uv", "run", "--offline", *(["--package", run.package] if run.package else []), *pytest]
-        ran = await proc.run(await sandbox.confine(argv, writable=writable), cwd=worktree, env=proc.tests_env(tmp), timeout=TESTS_TIMEOUT)
+        bound = {"read_only": [worktree / ".git"], "unreadable": sandbox.credential_places(), "private_processes": True} if sealed else {}
+        confined = await sandbox.confine(argv, writable=writable, **bound)
+        env = proc.sealed_env(tmp) if sealed else proc.tests_env(tmp)
+        ran = await proc.run(confined, cwd=worktree, env=env, timeout=timeout or TESTS_TIMEOUT)
         counts = read_suite(xml)
-        if counts is not None:
+        if counts is not None and results is not None:
             shutil.copyfile(xml, results / run.file)  # Loom's copy lands where the tests cannot write
         if not passed(counts, ran.code):
             what = f"member suite {run.package}" if run.package else "covering tests"
@@ -194,7 +210,6 @@ async def publish(goal: int) -> dict[str, Any]:
         raise DevloopError(f"the worktree of {unit} is gone ({worktree})")
     history = await log.history(own, unit)
     amend = any(r["kind"] == records.VERDICT and r.get("pushed") for r in history)
-    reviewed = any(r["kind"] == records.REVIEW and r["state"] in (records.REVIEWED_CLEAN, records.REVIEWED_FINDINGS) for r in history)
 
     runs = suites(worktree, name, report["paths"])
     if not runs:
@@ -224,7 +239,7 @@ async def publish(goal: int) -> dict[str, Any]:
         return await refuse(own, unit, f"the door exited {done.code}: {words}" if said else words, pushed=said is not None, tests=tests, suite=suite)
 
     sha = await commit_of(root, unit, said["door_sha"])
-    state = records.CLEAN if said["review"] == "none" else records.FIXED if reviewed else records.NEEDS_REVIEW
-    verdict = records.record(records.VERDICT, unit, state, pushed=True, sha=sha, tied=sha is not None, tests=tests, suite=suite, reviewed=reviewed, **said)
+    state = records.CLEAN if not said["reasons"] else records.CRITICAL
+    verdict = records.record(records.VERDICT, unit, state, pushed=True, sha=sha, tied=sha is not None, tests=tests, suite=suite, **said)
     await log.post(own, verdict)
-    return {"unit": unit, "state": state, "review": said["review"], "sha": sha, "questions": said["questions"], "amended": amend}
+    return {"unit": unit, "state": state, "critical": said["reasons"], "sha": sha, "questions": said["questions"], "amended": amend}

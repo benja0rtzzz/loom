@@ -30,6 +30,7 @@ from loom.export.__main__ import main as export_main
 from loom.storage import SqliteStorageBackend
 
 from .support import make_bundle
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 _T0 = datetime(2026, 7, 28, 12, 0, 0, tzinfo=timezone.utc)
 

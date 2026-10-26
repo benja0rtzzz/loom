@@ -21,6 +21,8 @@ from loom.secrets import (
 )
 from loom.secrets.file_backend import _parse_ref
 
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
+
 # --- ref parsing ---------------------------------------------------------------
 
 

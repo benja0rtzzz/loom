@@ -29,9 +29,12 @@ from loom_devloop.proc import DevloopError, Done
 from loom.tools.children import Parent, ParentUnreachable
 
 from .children_support import Host
-from .devloop_support import DEMO_EDITS, UNIT, WORKTREE, Claude, Log, copy_repo, gh_stub, git, make_repo, the_report, verdict_of
+from .devloop_support import DEMO_EDITS, UNIT, WORKTREE, Claude, Log, copy_repo, gh_stub, git, make_repo, the_report, units_verdict_of
 from .doors import CHECKLIST
 from .parse_cache import parsed_once  # noqa: F401  (a fixture)
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
+from .one_certificate import one_certificate  # noqa: F401  (a fixture)
+from .cheap_spawns import spawn_without_fork  # noqa: F401  (a fixture)
 
 LANE = "harness"
 
@@ -95,8 +98,8 @@ async def test_a_unit_runs_in_its_own_worktree(rig):
 
     result = await run_work(rig, lines=[CHECKLIST[1], CHECKLIST[2]])
 
-    assert git(rig.worktree, "symbolic-ref", "--short", "HEAD").strip() == UNIT  # the unit's branch, cut from origin's main
-    assert git(rig.worktree, "rev-parse", "HEAD") == git(rig.repo, "rev-parse", "origin/main")
+    assert git(rig.worktree, "symbolic-ref", "--short", "HEAD").strip() == UNIT  # the unit's branch, cut from local main
+    assert git(rig.worktree, "rev-parse", "HEAD") == git(rig.repo, "rev-parse", "main")
     [call] = rig.standins.calls("harness")
     assert Path(call["cwd"]).resolve() == rig.worktree.resolve() and not call["resumed"]
     argv = call["argv"]
@@ -111,7 +114,7 @@ async def test_a_unit_runs_in_its_own_worktree(rig):
         assert text in call["stdin"]  # the task names the unit and the lines it finishes, and no others
     assert CHECKLIST[0] not in call["stdin"]
     assert result == {"unit": UNIT, "state": "reported", "session": call["session"], "paths": 2}
-    assert git(rig.worktree, "rev-parse", "HEAD") == git(rig.repo, "rev-parse", "origin/main")  # nothing was committed
+    assert git(rig.worktree, "rev-parse", "HEAD") == git(rig.repo, "rev-parse", "main")  # nothing was committed
 
 
 async def test_a_lost_session_is_resumed(rig):
@@ -143,7 +146,7 @@ def sources(root: Path, *, hook: int, door: int, suite: int, mutation: int, name
     """The rules' sources with the numbers given, in the files they are read from."""
     for file, text in {
         ".githooks/commit-msg": f"_MAX_BODY_WORDS = {hook}\n",
-        "scripts/pr_open.py": f"MAX_COMMIT_WORDS = {door}\nMAX_SUITE = {suite}\nMAX_MUTATION = {mutation}\n",
+        "scripts/unit_door.py": f"MAX_COMMIT_WORDS = {door}\nMAX_SUITE = {suite}\nMAX_MUTATION = {mutation}\n",
         "kinds.toml": f"[kind.test]\ntest_name_max = {names}\n",
     }.items():
         (root / file).parent.mkdir(parents=True, exist_ok=True)
@@ -173,7 +176,7 @@ POINTER = (  # the pointer a task once held: where the rules live, none of them
 )
 
 
-@pytest.mark.parametrize("resumed, findings", [(False, []), (False, ["no test"]), (True, ["no test"]), (True, [])], ids=["first", "first-again", "bounce", "continue"])
+@pytest.mark.parametrize("resumed, findings", [(False, []), (False, ["no test"]), (True, [])], ids=["first", "first-again", "continue"])
 def test_a_task_states_the_commit_rules(tmp_path, resumed, findings):
     """Every task states the rules, each number from its source (here a checkout whose sources hold numbers no rule has, so that none
     can be restated): the budget is the cap less the lines the door adds, at the characters a word the worker's task names."""
@@ -186,7 +189,7 @@ def test_a_task_states_the_commit_rules(tmp_path, resumed, findings):
 
 def test_the_real_rules_are_stated():
     root = Path(worker.__file__).resolve().parents[2]
-    door_text = (root / "scripts/pr_open.py").read_text()
+    door_text = (root / "scripts/unit_door.py").read_text()
     hook, door = number_in((root / ".githooks/commit-msg").read_text(), "_MAX_BODY_WORDS"), number_in(door_text, "MAX_COMMIT_WORDS")
     suite, mutation = number_in(door_text, "MAX_SUITE"), number_in(door_text, "MAX_MUTATION")
     names = number_in(next(t for t in (root / "kinds.toml").read_text().split("\n[") if t.startswith("kind.test]")), "test_name_max")
@@ -204,7 +207,7 @@ def test_a_pointer_states_no_rule():
 @pytest.mark.parametrize("broken, why", [
     ({".githooks/commit-msg": "_MAX_BODY_WORDS = 'many'\n"}, "_MAX_BODY_WORDS"),
     ({".githooks/commit-msg": "NOT_THE_NAME = 5\n"}, "_MAX_BODY_WORDS"),
-    ({"scripts/pr_open.py": "def broken(:\n"}, "not Python"),
+    ({"scripts/unit_door.py": "def broken(:\n"}, "not Python"),
     ({"kinds.toml": "[kind.test]\n"}, "test_name_max"),
     ({"kinds.toml": "not toml ="}, "test_name_max"),
 ], ids=["not a number", "absent", "not python", "no limit", "not toml"])
@@ -256,14 +259,17 @@ async def test_a_run_without_a_report_failed(rig, edits, reply, reason):
     assert report["state"] == "failed" and reason in report["reason"]
 
 
-async def test_a_bounce_resumes_with_the_findings(rig):
+async def test_a_bounce_is_a_fresh_fixer(rig):
+    """A bounce starts a fresh worker: it never resumes the unit's kept session, and it is told the findings (ADR 0015 rule 2)."""
     rig.standins.queue("harness-work", {"edits": DEMO_EDITS, "reply": the_report()}, {"edits": [["write", "src/demo.py", "VALUE = 2\n"]], "reply": the_report()})
     await run_work(rig)
     await run_work(rig, findings=["no test of the refusal", "the mutation is not named"])
     first, second = rig.standins.calls("harness")
-    assert second["resumed"] and second["session"] == first["session"]
+    assert not second["resumed"] and second["session"] != first["session"]
+    assert "Finish these checklist lines" in second["stdin"]
     assert "- no test of the refusal" in second["stdin"] and "- the mutation is not named" in second["stdin"]
     assert [r["state"] for r in rig.reports()] == ["reported", "reported"]
+    assert (rig.workspace / f"{WORKTREE}.session").read_text() == second["session"]  # the fixer's session is the one kept now
     assert git(rig.worktree, "diff", "--cached", "--name-only").split() == ["src/demo.py", "tests/test_demo.py"]  # the worktree is the one unit's
 
 
@@ -289,15 +295,14 @@ async def test_a_foreign_worktree_is_refused(rig):
 
 
 def goal_tip(rig: Rig, name: str = "goal/2-demo") -> str:
-    """Someone else's unit lands on the goal's branch on origin; returns its tip."""
+    """Someone else's unit lands on the goal's local branch; returns its tip."""
     git(rig.repo, "checkout", "-q", "-b", "scratch", "main")
     (rig.repo / "other.txt").write_text("someone else's unit\n")
     git(rig.repo, "add", "other.txt")
     git(rig.repo, "commit", "-q", "-m", "feat(#2): other")
-    git(rig.repo, "push", "-q", "origin", f"scratch:refs/heads/{name}")
     tip = git(rig.repo, "rev-parse", "HEAD").strip()
+    git(rig.repo, "branch", "-f", name, tip)
     git(rig.repo, "checkout", "-q", "main")
-    git(rig.repo, "fetch", "-q", "origin")
     return tip
 
 
@@ -319,7 +324,7 @@ async def test_a_pushed_unit_is_not_restacked(rig):
     await run_work(rig)
     before = git(rig.worktree, "rev-parse", "HEAD").strip()
     goal_tip(rig)
-    await log.post(rig.log.parent, records.record(records.VERDICT, UNIT, records.NEEDS_REVIEW, pushed=True))
+    await log.post(rig.log.parent, records.record(records.VERDICT, UNIT, records.CRITICAL, pushed=True))
 
     await run_work(rig, findings=["a finding"])
 
@@ -501,7 +506,7 @@ def test_a_report_is_the_whole_final_message():
         assert worker.parse_report(bad) is None
 
 
-# --- the reviewer ----------------------------------------------------------------------------------------------------------------------------
+# --- the reviewer: the goal's one review, over its critical units -----------------------------------------------------------------------------
 
 
 def commit_unit(rig: Rig, unit: str = UNIT, ruling: str = "Ruling: the fixture may be broad") -> str:
@@ -519,118 +524,142 @@ async def verdict(rig: Rig, unit: str, state: str, **more):
     await log.post(rig.log.parent, records.record(records.VERDICT, unit, state, pushed=True, **more))
 
 
-async def test_the_oldest_needed_review_goes(rig):
+async def critical(rig: Rig, unit: str = UNIT) -> str:
+    """A unit's commit, published as critical, with the goal's local branch at it: the state the goal's review is asked in."""
+    sha = commit_unit(rig, unit)
+    git(rig.repo, "branch", "-f", "goal/2-demo", sha)
+    await verdict(rig, unit, records.CRITICAL, sha=sha, reasons=["a referee file changed"])
+    return sha
+
+
+async def test_one_review_covers_critical_units(rig):
     first, second = commit_unit(rig), commit_unit(rig, "harness/2-later")
-    await verdict(rig, UNIT, records.NEEDS_REVIEW, sha=first, reasons=["a referee file changed"], branch="goal/2-demo")
-    await verdict(rig, "harness/2-later", records.NEEDS_REVIEW, sha=second, reasons=["another"])
+    git(rig.repo, "branch", "-f", "goal/2-demo", second)
+    await verdict(rig, UNIT, records.CRITICAL, sha=first, reasons=["a referee file changed"])
+    await verdict(rig, "harness/2-later", records.CRITICAL, sha=second, reasons=["another"])
     await verdict(rig, "harness/2-clean", records.CLEAN, sha=first)
-    rig.standins.queue("harness-review", {"reply": verdict_of(["no test of the refusal"]), "peek": ["unit.diff", "src/thing.py"],
-                                          "run": [["git", "log", "-1", "--format=%B"], ["git", "status", "--porcelain"]]})
+    rig.standins.queue("harness-review", {"reply": units_verdict_of({UNIT: ["no test of the refusal"], "harness/2-later": []}),
+                                          "peek": [f"{WORKTREE}.diff", "harness-2-later.diff", "src/thing.py"]})
 
     result = await reviewer.judge(parent=rig.log.parent)
 
     [call] = rig.standins.calls("harness")
-    assert call["kind"] == "review" and Path(call["cwd"]).name == f"review-{WORKTREE}"
-    for text in ("a referee file changed", "Ruling: the fixture may be broad", "blind judge", "ONE JSON object", "unit.diff", "the goal's body"):
+    assert call["kind"] == "review" and Path(call["cwd"]).name == "review-2"  # one scratch worktree, at the goal branch's tip
+    for text in ("a referee file changed", "Ruling: the fixture may be broad", "blind reviewer", "ONE JSON object", f"{WORKTREE}.diff", "the goal's body"):
         assert text in call["stdin"]
-    for blind in ("the worker's reason", "the worker's risk", "the worker's mutation", "Suite: 3 passed", "another", first, second, "goal/2-demo"):
-        assert blind not in call["stdin"]  # the judge reads the diff and the rulings, never how the work was made (nor the commit that has it)
-    assert "VALUE = 41" in call["peek"]["unit.diff"] and call["peek"]["src/thing.py"] == "VALUE = 41\n"  # the diff is a file, whole; the tree has the change
-    assert call["ran"]["git status --porcelain"].splitlines() == ["A  src/thing.py", "?? unit.diff"]  # the change staged on the commit before the unit
-    assert call["ran"]["git log -1 --format=%B"].strip() == "init"  # and a log that holds nothing the worker wrote of it
-    assert not (rig.repo / ".claude" / "worktrees" / f"review-{WORKTREE}").exists() and rig.worktree.exists() is False
-    [review] = rig.log.fields("type == 'review'")
-    assert (review["unit"], review["state"], review["sha"], review["findings"]) == (UNIT, "reviewed_findings", first, ["no test of the refusal"])
-    assert review["parsed"] and review["mutations"] == ["dropped the guard"] and result == {"unit": UNIT, "state": "reviewed_findings", "findings": 1}
-    assert [(c["state"], c["unit"]) for c in rig.log.fields("type == 'claim'")] == [("reviewing", UNIT)]  # in flight while it ran
+    for blind in ("the worker's reason", "the worker's risk", "the worker's mutation", "Suite: 3 passed", first, second, "goal/2-demo"):
+        assert blind not in call["stdin"]  # the judge reads the diffs and the rulings, never how the work was made (nor the commit that has it)
+    assert "VALUE = 41" in call["peek"][f"{WORKTREE}.diff"] and "VALUE = 41" in call["peek"]["harness-2-later.diff"]  # each diff is a file, whole
+    assert call["peek"]["src/thing.py"] == "VALUE = 41\n"  # and the tree at the goal's tip has the change
+    reviews = {r["unit"]: r for r in rig.log.fields("type == 'review'")}
+    assert set(reviews) == {UNIT, "harness/2-later"}  # the clean unit is not critical: it is not reviewed
+    assert (reviews[UNIT]["state"], reviews[UNIT]["sha"], reviews[UNIT]["findings"]) == ("reviewed_findings", first, ["no test of the refusal"])
+    assert (reviews["harness/2-later"]["state"], reviews["harness/2-later"]["findings"]) == ("reviewed_clean", [])
+    assert reviews[UNIT]["parsed"] and reviews[UNIT]["mutations"] == ["dropped the guard"]
+    assert result == {"goal": 2, "units": {UNIT: "reviewed_findings", "harness/2-later": "reviewed_clean"}, "findings": 1}
+    assert sorted((c["state"], c["unit"]) for c in rig.log.fields("type == 'claim'")) == [("reviewing", UNIT), ("reviewing", "harness/2-later")]
+    assert not (rig.repo / ".claude" / "worktrees" / "review-2").exists()
+
+
+async def test_the_goal_is_reviewed_just_once(rig):
+    """ADR 0015 rule 2: once any review has run, no unit is judged again, not even one that is critical after its fixer's publish."""
+    await critical(rig)
+    rig.standins.queue("harness-review", {"reply": units_verdict_of({UNIT: []})})
+    await reviewer.judge(parent=rig.log.parent)
+    await verdict(rig, UNIT, records.CRITICAL, sha=git(rig.repo, "rev-parse", "goal/2-demo").strip())  # the fixer's publish, still critical
+    before = rig.log.fields("type == 'review'")
+    with pytest.raises(DevloopError, match="reviewed already, once"):
+        await reviewer.judge(parent=rig.log.parent)
+    assert len(rig.standins.calls("harness")) == 1 and rig.log.fields("type == 'review'") == before
+
+
+@pytest.mark.parametrize("states", [[], [records.CLEAN], [records.REPORTED]], ids=["none", "clean", "reported"])
+async def test_no_review_without_a_critical_unit(rig, states):
+    sha = commit_unit(rig)
+    for state in states:
+        kind = records.REPORT if state == records.REPORTED else records.VERDICT
+        await log.post(rig.log.parent, records.record(kind, UNIT, state, sha=sha, pushed=True))
+    with pytest.raises(DevloopError, match="nothing to review"):
+        await reviewer.judge(parent=rig.log.parent)
+    assert rig.standins.calls("harness") == [] and rig.log.fields("type == 'review'") == []  # nothing ran, nothing was reported
+
+
+async def test_a_critical_verdict_needs_its_commit(rig):
+    await verdict(rig, UNIT, records.CRITICAL, sha=None)
+    with pytest.raises(DevloopError, match="names no commit"):
+        await reviewer.judge(parent=rig.log.parent)
+
+
+async def test_the_scratch_log_is_synthetic_only(rig):
+    """The judge's scratch is a fresh repository of the tip's tree with one commit of a synthetic message: no worker's words in its log."""
+    await critical(rig)
+    rig.standins.queue("harness-review", {"reply": units_verdict_of({UNIT: []}), "run": [["git", "log", "--format=%B"]]})
+    await reviewer.judge(parent=rig.log.parent)
+    [call] = rig.standins.calls("harness")
+    assert call["ran"]["git log --format=%B"].strip() == reviewer.SCRATCH_MESSAGE
+    assert "the worker's reason" not in call["ran"]["git log --format=%B"]
+
+
+async def test_an_unfinished_review_returns_units(rig):
+    await critical(rig)
+    rig.standins.queue("harness-review", {"mode": "limit"})
+    with pytest.raises(DevloopError, match="did not finish"):
+        await reviewer.judge(parent=rig.log.parent)  # not a clean review and not a finding: the units stay critical and unreviewed
+    assert rig.log.fields("type == 'review'") == [] and not (rig.repo / ".claude" / "worktrees" / "review-2").exists()
+    assert (await log.states(rig.log.parent))[UNIT]["state"] == "critical"  # given back, not left reviewing
+    rig.standins.queue("harness-review", {"reply": units_verdict_of({UNIT: []})})
+    assert (await reviewer.judge(parent=rig.log.parent))["units"] == {UNIT: "reviewed_clean"}
+
+
+def test_unreadable_verdict_is_a_finding():
+    units = [UNIT, "harness/2-later"]
+    assert reviewer.parse_verdicts(units_verdict_of({UNIT: ["a"], "harness/2-later": []}), units) == {
+        UNIT: (["a"], ["dropped the guard"], True), "harness/2-later": ([], ["dropped the guard"], True)}
+    for bad in ("looks fine to me", "", json.dumps({"units": "none"}), "[]", json.dumps({"units": [{"unit": UNIT, "findings": "none"}]})):
+        for unit, (findings, mutations, parsed) in reviewer.parse_verdicts(bad, units).items():
+            assert len(findings) == 1 and mutations == [] and not parsed  # never read as a clean one
+    partial = reviewer.parse_verdicts(units_verdict_of({UNIT: []}), units)
+    assert partial[UNIT][2] is True and partial["harness/2-later"][2] is False
+    assert "no readable verdict for harness/2-later" in partial["harness/2-later"][0][0]  # a unit the judge did not answer for is no clean one
 
 
 async def test_the_whole_diff_goes_to_the_judge(rig):
     """A diff of any size is the judge's to read whole: it is a file, never cut to fit a prompt."""
-    sha = commit_unit(rig)
-    git(rig.repo, "checkout", "-q", "harness-2-demo")
+    commit_unit(rig)  # the unit's branch, `harness-2-demo`
+    git(rig.repo, "checkout", "-q", WORKTREE)
     (rig.repo / "src" / "big.py").write_text("".join(f"LINE_{n} = {n}\n" for n in range(40_000)))  # ~600 kB of diff
     git(rig.repo, "add", "src/big.py")
     git(rig.repo, "commit", "-q", "--amend", "--no-edit")
     sha = git(rig.repo, "rev-parse", "HEAD").strip()
     git(rig.repo, "checkout", "-q", "main")
-    await verdict(rig, UNIT, records.NEEDS_REVIEW, sha=sha)
-    rig.standins.queue("harness-review", {"reply": verdict_of([]), "peek": ["unit.diff"]})
+    git(rig.repo, "branch", "-f", "goal/2-demo", sha)
+    await verdict(rig, UNIT, records.CRITICAL, sha=sha)
+    rig.standins.queue("harness-review", {"reply": units_verdict_of({UNIT: []}), "peek": [f"{WORKTREE}.diff"]})
     await reviewer.judge(parent=rig.log.parent)
     [call] = rig.standins.calls("harness")
-    assert "+LINE_39999 = 39999" in call["peek"]["unit.diff"] and len(call["peek"]["unit.diff"]) > 500_000
+    assert "+LINE_39999 = 39999" in call["peek"][f"{WORKTREE}.diff"] and len(call["peek"][f"{WORKTREE}.diff"]) > 500_000
     assert "LINE_39999" not in call["stdin"]
 
 
-async def test_a_unit_gets_one_review(rig):
-    """A verdict that says `needed` again after the fix (the door reads the same triggers) offers no second review."""
-    sha = commit_unit(rig)
-    await verdict(rig, UNIT, records.NEEDS_REVIEW, sha=sha)
-    await log.post(rig.log.parent, records.record(records.REVIEW, UNIT, records.REVIEWED_FINDINGS, sha=sha, findings=["a"]))
-    await verdict(rig, UNIT, records.NEEDS_REVIEW, sha=sha)  # (however it got recorded: the handler reads the reviews, not the verdict alone)
-    with pytest.raises(DevloopError, match="nothing to judge"):
-        await reviewer.judge(parent=rig.log.parent)
-    assert rig.standins.calls("harness") == []
-
-
-async def test_no_finding_is_a_clean_review(rig):
-    sha = commit_unit(rig)
-    await verdict(rig, UNIT, records.NEEDS_REVIEW, sha=sha)
-    rig.standins.queue("harness-review", {"reply": verdict_of([])})
-    assert (await reviewer.judge(parent=rig.log.parent))["state"] == "reviewed_clean"
-    assert [r["state"] for r in rig.log.fields("type == 'review'")] == ["reviewed_clean"]
-
-
-@pytest.mark.parametrize("states", [[], [records.CLEAN], [records.REPORTED], [records.NEEDS_REVIEW, records.REVIEWED_CLEAN]], ids=["none", "clean", "reported", "reviewed"])
-async def test_no_review_without_a_verdict(rig, states):
-    sha = commit_unit(rig)
-    for state in states:
-        kind = records.REPORT if state == records.REPORTED else records.REVIEW if state.startswith("reviewed") else records.VERDICT
-        await log.post(rig.log.parent, records.record(kind, UNIT, state, sha=sha, pushed=True))
-    before = rig.log.fields("type == 'review'")
-    with pytest.raises(DevloopError, match="nothing to judge"):
-        await reviewer.judge(parent=rig.log.parent)
-    assert rig.standins.calls("harness") == [] and rig.log.fields("type == 'review'") == before  # nothing ran, nothing was reported
-
-
-async def test_a_verdict_needs_its_commit(rig):
-    await verdict(rig, UNIT, records.NEEDS_REVIEW, sha=None)
-    with pytest.raises(DevloopError, match="names no commit"):
-        await reviewer.judge(parent=rig.log.parent)
-
-
-async def test_an_unfinished_judge_is_silent(rig):
-    sha = commit_unit(rig)
-    await verdict(rig, UNIT, records.NEEDS_REVIEW, sha=sha)
-    rig.standins.queue("harness-review", {"mode": "limit"})
-    with pytest.raises(DevloopError, match="did not finish"):
-        await reviewer.judge(parent=rig.log.parent)  # not a clean review and not a finding: the verdict stays unreviewed
-    assert rig.log.fields("type == 'review'") == [] and not (rig.repo / ".claude" / "worktrees" / f"review-{WORKTREE}").exists()
-    assert (await log.states(rig.log.parent))[UNIT]["state"] == "needs_review"  # given back, not left reviewing: a review may be asked for again
-    rig.standins.queue("harness-review", {"reply": verdict_of([])})
-    assert (await reviewer.judge(parent=rig.log.parent))["state"] == "reviewed_clean"
-
-
-def test_unreadable_verdict_is_a_finding():
-    assert reviewer.parse_findings(verdict_of(["a"])) == (["a"], ["dropped the guard"], True)
-    assert reviewer.parse_findings("```json\n" + verdict_of([]) + "\n```") == ([], ["dropped the guard"], True)
-    for bad in ("looks fine to me", "", json.dumps({"findings": "none"}), json.dumps({"findings": [1]}), "[]"):
-        findings, mutations, parsed = reviewer.parse_findings(bad)
-        assert len(findings) == 1 and "not the JSON verdict" in findings[0] and mutations == [] and not parsed  # never read as a clean one
+async def test_a_parentless_judge_reads_nothing(rig):
+    await critical(rig)
+    with pytest.raises(DevloopError, match="no parent to read"):
+        await reviewer.judge(parent=None)
+    assert rig.standins.calls("harness") == [] and [c["state"] for c in rig.log.fields("type == 'claim'")] == []
 
 
 def test_the_role_is_the_definitions_body():
     text = (Path(__file__).resolve().parent.parent / ".claude" / "agents" / "loom-judge.md").read_text()
     role = reviewer.role_of(text)
-    assert role.startswith("You are the blind judge") and "name:" not in role.splitlines()[0] and "---" not in role.splitlines()[0]
+    assert role.startswith("You are the blind reviewer") and "name:" not in role.splitlines()[0] and "---" not in role.splitlines()[0]
 
 
 # --- publish ---------------------------------------------------------------------------------------------------------------------------------
 
 
 JUNIT = '<?xml version="1.0"?><testsuites><testsuite name="pytest" errors="{e}" failures="{f}" skipped="{s}" tests="{t}" time="0.1"></testsuite></testsuites>'
-DOOR_CLEAN = f"pr-open: published unit '{UNIT}' as abc1234 on goal/2-demo.\nreview: none\n"
-DOOR_NEEDED = f"pr-open: published unit '{UNIT}' as abc1234 on goal/2-demo.\nreview: needed — a referee file changed; a gate was taken out\nHold b: it changes how we work.\n"
+DOOR_CLEAN = f"unit: published unit '{UNIT}' as abc1234 on goal/2-demo.\ncritical: none\n"
+DOOR_CRITICAL = f"unit: published unit '{UNIT}' as abc1234 on goal/2-demo.\ncritical: a referee file changed; a gate was taken out\nHold b: it changes how we work.\n"
 FULL = "abc1234" + "0" * 33
 
 
@@ -638,22 +667,23 @@ def tap(*commits: tuple[str, list[str]]) -> str:
     return "".join(json.dumps({"type": "RECORD", "stream": "commits", "record": {"sha": sha, "trailers": {"Unit": units}}}) + "\n" for sha, units in commits)
 
 
+LANDED = "land: landed goal #2 as 1a2b3c4 on local main; nothing pushed.\n"
 SANDBOX = "/stand-in/sandbox"  # what the tests put in `sandbox.PREFIX`: it applies nothing, and Fake sees the profile it was handed
 
 
 class Fake:
     """`proc.run` for publish and hold: every call is kept (argv, cwd), the answers are the test's. A call the sandbox wrapped is kept
     unwrapped, its profile apart (`profiles`) and its environment (`envs`). A test run writes the JUnit file the caller named, and
-    exits `code` (0 or 1 by what it wrote, unless a test says); the door answers with `door`; the git tap with `tap`."""
+    exits `code` (0 or 1 by what it wrote, unless a test says); the door answers with `door`, the landing door with `land`, the git tap
+    with `tap`."""
 
-    def __init__(self, repo: Path, *, junit=(3, 0, 0, 0), door=Done(0, DOOR_CLEAN, ""), commits=None, land=Done(0, "", ""), opened=Done(0, "https://github.com/o/r/pull/7\n", ""), code=None):
-        self.repo, self.junit, self.door, self.land, self.opened, self.code = repo, junit, door, land, opened, code
+    def __init__(self, repo: Path, *, junit=(3, 0, 0, 0), door=Done(0, DOOR_CLEAN, ""), commits=None, land=Done(0, LANDED, ""), code=None):
+        self.repo, self.junit, self.door, self.land, self.code = repo, junit, door, land, code
         self.commits = tap((FULL, [UNIT])) if commits is None else commits
         self.calls: list[tuple[list[str], Path]] = []
         self.profiles: list[str] = []
         self.envs: list[dict[str, str]] = []
         self.messages: list[str] = []
-        self.decisions: list[str] = []
 
     async def __call__(self, argv, *, cwd, env=None, stdin=None, timeout=1800.0):
         argv = [str(a) for a in argv]
@@ -674,9 +704,8 @@ class Fake:
             if "--msg-file" in argv:
                 self.messages.append(Path(argv[argv.index("--msg-file") + 1]).read_text())
                 return self.door
-            return self.opened
+            raise AssertionError(f"the unit door was called with no message file: {argv}")
         if program == proc.LAND_DOOR:
-            self.decisions.append(Path(argv[argv.index("--decision-file") + 1]).read_text())
             return self.land
         if program == "loom-tap-git":
             return Done(0, self.commits, "")
@@ -735,7 +764,7 @@ async def test_publish_tests_then_the_door(parent, monkeypatch):
     assert "--amend" not in door
     assert fake.messages == ["feat(#2): a demo\n\nWhy: the demo.\nRisk: a guard.\n"]  # the worker's words, in a file the door read
     assert not Path(flags["--msg-file"]).exists() and not Path(flags["--msg-file"]).is_relative_to(repo)  # outside the worktree, gone after
-    assert result == {"unit": UNIT, "state": "clean", "review": "none", "sha": FULL, "questions": [], "amended": False}
+    assert result == {"unit": UNIT, "state": "clean", "critical": [], "sha": FULL, "questions": [], "amended": False}
 
 
 async def test_the_verdict_is_tied_to_its_commit(parent, monkeypatch):
@@ -744,16 +773,17 @@ async def test_the_verdict_is_tied_to_its_commit(parent, monkeypatch):
     made, repo = parent
     await reported(made)
     elsewhere = "def4567" + "1" * 33  # the same unit's commit on its own branch: same trailer, another sha
-    monkeypatch.setattr(proc, "run", Fake(repo, door=Done(0, DOOR_NEEDED, ""), commits=tap(("abc1234" + "9" * 33, ["harness/2-other"]), (elsewhere, [UNIT]), (FULL, [UNIT]))))
+    monkeypatch.setattr(proc, "run", Fake(repo, door=Done(0, DOOR_CRITICAL, ""), commits=tap(("abc1234" + "9" * 33, ["harness/2-other"]), (elsewhere, [UNIT]), (FULL, [UNIT]))))
 
     result = await publish.publish(2)
 
     [stored] = verdicts(made)
-    assert (stored["unit"], stored["state"], stored["review"], stored["pushed"], stored["tied"]) == (UNIT, "needs_review", "needed", True, True)
+    assert (stored["unit"], stored["state"], stored["pushed"], stored["tied"]) == (UNIT, "critical", True, True)
     assert stored["sha"] == FULL == result["sha"] and stored["door_sha"] == "abc1234" and stored["branch"] == "goal/2-demo"
     assert stored["reasons"] == ["a referee file changed", "a gate was taken out"] and stored["questions"] == ["Hold b: it changes how we work."]
+    assert result["critical"] == stored["reasons"]  # the reasons are kept on the record, and returned
     assert stored["suite"] == "3 passed in 1 covering file(s)" and stored["tests"] == ["tests/test_demo.py"] and stored["amended"] is False
-    assert (await log.states(made.parent))[UNIT]["state"] == "needs_review"  # and it is where the unit now stands
+    assert (await log.states(made.parent))[UNIT]["state"] == "critical"  # and it is where the unit now stands
 
 
 async def test_an_unseen_commit_is_untied(parent, monkeypatch):
@@ -773,7 +803,7 @@ async def test_failing_tests_publish_nothing(parent, monkeypatch):
 
     result = await publish.publish(2)
 
-    assert fake.of(proc.OPEN_DOOR) == [] and fake.of("loom-tap-git") == []  # no door, so nothing pushed
+    assert fake.of(proc.OPEN_DOOR) == [] and fake.of("loom-tap-git") == []  # no door, so nothing committed
     [stored] = verdicts(made)
     assert (stored["state"], stored["pushed"]) == ("refused", False) and "did not pass" in stored["reason"] and result["state"] == "refused"
     assert (await log.states(made.parent))[UNIT]["state"] == "refused"  # which the parent bounces
@@ -794,7 +824,7 @@ async def test_no_junit_is_no_pass(parent, monkeypatch):
 async def test_a_door_refusal_is_recorded(parent, monkeypatch):
     made, repo = parent
     await reported(made)
-    refusal = "pr-open: unit 'harness/2-demo' does not apply cleanly onto origin/goal/2-demo: the worker restages.\n"
+    refusal = "unit: unit 'harness/2-demo' does not apply cleanly onto goal/2-demo: the worker restages.\n"
     fake = Fake(repo, door=Done(1, "", refusal))
     monkeypatch.setattr(proc, "run", fake)
     await publish.publish(2)
@@ -814,7 +844,7 @@ async def test_no_covering_test_is_refused(parent, monkeypatch):
 
 async def test_a_pushed_unit_is_amended(parent, monkeypatch):
     made, repo = parent
-    await log.post(made.parent, records.record(records.VERDICT, UNIT, records.NEEDS_REVIEW, pushed=True))
+    await log.post(made.parent, records.record(records.VERDICT, UNIT, records.CRITICAL, pushed=True))
     await reported(made)
     fake = Fake(repo, door=Done(0, DOOR_CLEAN.replace("published", "amended"), ""))
     monkeypatch.setattr(proc, "run", fake)
@@ -830,6 +860,52 @@ async def test_a_refused_unit_is_published_as_new(parent, monkeypatch):
     monkeypatch.setattr(proc, "run", fake)
     result = await publish.publish(2)
     assert "--amend" not in fake.of(proc.OPEN_DOOR)[0] and result["amended"] is False
+
+
+async def test_a_fix_is_amended_never_reviewed(parent, monkeypatch):
+    """A fixer's unit is published like any other unit: amended into the unit's own commit, its verdict clean or critical. No review is
+    asked for it, since the goal's one review has run (ADR 0015 rule 2)."""
+    made, repo = parent
+    await log.post(made.parent, records.record(records.VERDICT, UNIT, records.CRITICAL, pushed=True, sha=FULL))
+    await log.post(made.parent, records.record(records.REVIEW, UNIT, records.REVIEWED_FINDINGS, findings=["no test of the refusal"]))
+    await reported(made)
+    fake = Fake(repo, door=Done(0, DOOR_CRITICAL.replace("published", "amended"), ""))
+    monkeypatch.setattr(proc, "run", fake)
+
+    result = await publish.publish(2)
+
+    assert "--amend" in fake.of(proc.OPEN_DOOR)[0] and result["amended"] is True
+    assert verdicts(made)[0]["state"] == "critical" and (await log.states(made.parent))[UNIT]["state"] == "critical"
+
+
+async def test_a_clean_publish_is_never_reviewed(parent, monkeypatch):
+    """Nothing is reviewed per unit: a critical publish stands critical, and no review child is asked for (the goal's one review, at its end)."""
+    made, repo = parent
+    await reported(made)
+    monkeypatch.setattr(proc, "run", Fake(repo, door=Done(0, DOOR_CRITICAL, "")))
+    result = await publish.publish(2)
+    assert result["state"] == "critical" and (await log.states(made.parent))[UNIT]["state"] == "critical"
+    assert made.fields("type == 'review'") == []
+
+
+@pytest.mark.parametrize("answer, why", [
+    (httpx.Response(500, text="boom"), "refused the read: 500"),
+    (httpx.Response(403, text="the token was revoked"), "refused the read: 403 the token was revoked"),
+    (httpx.ReadTimeout("slow"), "did not answer: ReadTimeout"),
+    (httpx.ConnectError("down"), "did not answer: ConnectError"),
+    (httpx.Response(200, text="<html>not json</html>"), "not a page of rows"),
+    (httpx.Response(200, json={"rows": [{"unit": "x"}], "next_cursor": None}), "not a page of rows"),
+], ids=["error", "revoked", "timeout", "down", "malformed", "no fields"])
+async def test_the_log_read_says_why_it_failed(answer, why):
+    """The read goes to the parent's Agent API: its refusal, a timeout, a revoked credential and an answer that is no page of rows are each
+    a loop error, never a quiet `not landed`."""
+    def serve(request: httpx.Request) -> httpx.Response:
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+    asking = Parent("http://log", "events", client=lambda: httpx.AsyncClient(transport=httpx.MockTransport(serve), base_url="http://log"))
+    with pytest.raises(DevloopError, match=re.escape(why)):
+        await log.landed(asking, 2)
 
 
 async def test_tests_run_confined_and_blind(parent, monkeypatch):
@@ -868,17 +944,17 @@ async def test_a_weak_result_is_no_pass(parent, monkeypatch, junit, code):
     fake = Fake(repo, junit=junit, code=code)
     monkeypatch.setattr(proc, "run", fake)
     result = await publish.publish(2)
-    assert fake.of(proc.OPEN_DOOR) == [] and result["state"] == "refused"  # nothing pushed
+    assert fake.of(proc.OPEN_DOOR) == [] and result["state"] == "refused"  # nothing committed
     [stored] = verdicts(made)
     assert (stored["state"], stored["pushed"]) == ("refused", False) and "did not pass" in stored["reason"]
 
 
 async def test_a_door_that_failed_is_never_clean(parent, monkeypatch):
-    """The door prints its verdict, then ticks the boxes: it can exit non-zero after it pushed. That is no clean verdict: the unit is
-    refused (so it goes back), the commit is on the branch (so the retry amends and ticks), and nothing is tied to a commit."""
+    """The door prints its verdict, then ticks the boxes: it can exit non-zero after it committed. That is no clean verdict: the unit is
+    refused (so it goes back), the commit is on the branch (so the retry amends), and nothing is tied to a commit."""
     made, repo = parent
     await reported(made)
-    ticks = "pr-open: unit 'harness/2-demo' is on goal/2-demo, but ticking its boxes on #2 failed: rerun with --amend.\n"
+    ticks = "unit: unit 'harness/2-demo' is on goal/2-demo, but ticking its boxes on #2 failed: rerun with --amend.\n"
     fake = Fake(repo, door=Done(1, DOOR_CLEAN, ticks))
     monkeypatch.setattr(proc, "run", fake)
 
@@ -893,29 +969,6 @@ async def test_a_door_that_failed_is_never_clean(parent, monkeypatch):
     fake = Fake(repo, door=Done(0, DOOR_CLEAN.replace("published", "amended"), ""))
     monkeypatch.setattr(proc, "run", fake)
     assert (await publish.publish(2))["amended"] is True and "--amend" in fake.of(proc.OPEN_DOOR)[0]
-
-
-async def test_a_reviewed_unit_is_fixed(parent, monkeypatch):
-    """A unit gets one review (ADR 0015 rule 2). Its amended publish gets the door's `review: needed` again, since the same
-    triggers fire, and that offers nothing: the unit stands fixed, closed."""
-    made, repo = parent
-    await log.post(made.parent, records.record(records.VERDICT, UNIT, records.NEEDS_REVIEW, pushed=True))
-    await log.post(made.parent, records.record(records.REVIEW, UNIT, records.REVIEWED_FINDINGS, findings=["no test of the refusal"]))
-    await reported(made)
-    monkeypatch.setattr(proc, "run", Fake(repo, door=Done(0, DOOR_NEEDED.replace("published", "amended"), "")))
-
-    result = await publish.publish(2)
-
-    [amended, _] = verdicts(made)
-    assert (result["state"], result["review"]) == ("fixed", "needed") and (amended["state"], amended["review"], amended["reviewed"]) == ("fixed", "needed", True)
-    assert (await log.states(made.parent))[UNIT]["state"] == "fixed" and amended["reasons"] == ["a referee file changed", "a gate was taken out"]
-
-
-async def test_an_unreviewed_unit_is_asked(parent, monkeypatch):
-    made, repo = parent
-    await reported(made)
-    monkeypatch.setattr(proc, "run", Fake(repo, door=Done(0, DOOR_NEEDED, "")))
-    assert (await publish.publish(2))["state"] == "needs_review"  # no review finished yet: it is asked for
 
 
 async def test_a_member_unit_runs_its_suite(parent, monkeypatch):
@@ -964,7 +1017,7 @@ async def test_the_longest_waiting_goes_first(parent, monkeypatch):
         (repo / ".claude" / "worktrees" / unit.replace("/", "-") / "tests").mkdir(parents=True, exist_ok=True)
         (repo / ".claude" / "worktrees" / unit.replace("/", "-") / "tests" / "test_demo.py").write_text("def test_x():\n    pass\n")
         await reported(made, unit)
-    await log.post(made.parent, records.record(records.REVIEW, "harness/2-c", records.REVIEWED_CLEAN))  # c stands elsewhere now
+    await log.post(made.parent, records.record(records.VERDICT, "harness/2-c", records.CLEAN, pushed=True))  # c stands elsewhere now
     fake = Fake(repo, door=Done(0, DOOR_CLEAN.replace(UNIT, "harness/2-b"), ""), commits=tap((FULL, ["harness/2-b"])))
     monkeypatch.setattr(proc, "run", fake)
     assert (await publish.publish(2))["unit"] == "harness/2-b"  # b reported first; c is not reported any more
@@ -991,13 +1044,13 @@ async def test_publish_needs_its_log(parent, monkeypatch):
 
 
 def test_the_door_s_answer_is_read():
-    said = publish.read_door(DOOR_NEEDED)
-    assert said == {"amended": False, "door_sha": "abc1234", "branch": "goal/2-demo", "review": "needed",
+    said = publish.read_door(DOOR_CRITICAL)
+    assert said == {"amended": False, "door_sha": "abc1234", "branch": "goal/2-demo",
                     "reasons": ["a referee file changed", "a gate was taken out"], "questions": ["Hold b: it changes how we work."]}
-    assert publish.read_door(DOOR_CLEAN)["review"] == "none" and publish.read_door(DOOR_CLEAN)["reasons"] == []
-    odd = publish.read_door(f"pr-open: amended unit '{UNIT}' as 1234abc on goal/2-demo.\n")
-    assert odd["amended"] and odd["review"] == "unreadable" and odd["reasons"] == ["the door printed no review line"]  # reviewed, never clean
-    assert publish.read_door("pr-open: nothing staged — stage the change first (git add).\n") is None
+    assert publish.read_door(DOOR_CLEAN)["reasons"] == []
+    odd = publish.read_door(f"unit: amended unit '{UNIT}' as 1234abc on goal/2-demo.\n")
+    assert odd["amended"] and odd["reasons"] == ["the door printed no critical line"]  # critical, never clean
+    assert publish.read_door("unit: nothing staged — stage the change first (git add).\n") is None
 
 
 def test_the_covering_tests_of_a_change(tmp_path):
@@ -1022,76 +1075,100 @@ def test_a_suite_is_the_junit_file_s(tmp_path):
     assert publish.read_suite(tmp_path / "missing.xml") is None
 
 
-# --- hold ------------------------------------------------------------------------------------------------------------------------------------
+# --- hold: the goal lands on local main -------------------------------------------------------------------------------------------------------
 
 
 OUTCOME = re.compile(r"Outcome: findings=[0-9]+ bounces=[0-9]+ mutation=(killed|survived|none) fixes=([0-9]+|-) minutes=[0-9]+")
 
 
-async def test_hold_opens_records_and_merges_none(parent, monkeypatch):
+async def test_hold_lands_the_goal_and_records_it(parent, monkeypatch):
     made, repo = parent
     await reported(made)
     await reported(made)  # a second report of the unit: one bounce
     await log.post(made.parent, records.record(records.REVIEW, UNIT, records.REVIEWED_FINDINGS, findings=["a", "b"]))
-    await log.post(made.parent, records.record(records.VERDICT, UNIT, records.FIXED, pushed=True))  # (the unit is closed: a PR is held when every unit is)
+    await log.post(made.parent, records.record(records.VERDICT, UNIT, records.CLEAN, pushed=True))  # the fix passed: the unit is closed
     fake = Fake(repo)
     monkeypatch.setattr(proc, "run", fake)
 
     result = await hold.hold(2)
 
-    [opened, land] = [argv for argv, _ in fake.calls]
-    assert Path(opened[0]) == repo / "scripts" / proc.OPEN_DOOR and opened[1:] == ["2", "--open"]
-    assert Path(land[0]) == repo / "scripts" / proc.LAND_DOOR and land[1] == "7"  # the PR the first door opened
-    outcome = land[land.index("--outcome") + 1]
-    assert OUTCOME.fullmatch(outcome) and "findings=2 bounces=1 mutation=none" in outcome and "--record" in land
-    decision = fake.decisions[0]
-    assert re.findall(r"^(Question|Context|Options|Recommendation): ", decision, re.MULTILINE) == ["Question", "Context", "Options", "Recommendation"]
-    assert "the maintainer merges it squashed" in decision.lower() and "PR #7" in decision
-    assert not Path(land[land.index("--decision-file") + 1]).exists()  # a file of the call, gone with it
-    assert result["pr"] == 7 and result["held"] is True and result["outcome"] == outcome
-    argv = [a for call, _ in fake.calls for a in call]
-    assert not {"merge", "push", "approve", "--merge", "--squash", "--rebase", "edit", "label"} & set(argv)
+    [land] = fake.of(proc.LAND_DOOR)
+    assert Path(land[0]) == repo / "scripts" / proc.LAND_DOOR and land[1:3] == ["2", "--outcome"]  # the goal's issue number, not a PR
+    assert len(land) == 4 and OUTCOME.fullmatch(land[3]) and "findings=2 bounces=1 mutation=none" in land[3]
+    assert not {"--open", "--record", "--decision-file"} & set(land)  # no PR, no record, no decision file
+    [landing] = made.fields("type == 'landing'")
+    assert (landing["goal"], landing["sha"]) == (2, "1a2b3c4")  # the landing the loop's parent counts
+    assert result == {"goal": 2, "sha": "1a2b3c4", "outcome": land[3], "landed": True}
+    assert fake.of(proc.OPEN_DOOR) == [] and fake.of("loom-tap-git") == []  # and no unit was published by it
 
 
 @pytest.mark.parametrize("kind, state", [
-    (records.REPORT, records.REPORTED), (records.VERDICT, records.REFUSED), (records.VERDICT, records.NEEDS_REVIEW),
+    (records.REPORT, records.REPORTED), (records.VERDICT, records.REFUSED), (records.VERDICT, records.CRITICAL),
     (records.REVIEW, records.REVIEWED_FINDINGS), (records.REPORT, records.FAILED), (records.REPORT, records.OUTSIDE), (records.REPORT, records.LIMIT),
     (records.CLAIM, records.WORKING), (records.CLAIM, records.REVIEWING),
 ])
-async def test_no_hold_over_an_unclosed_unit(parent, monkeypatch, kind, state):
-    """The proposal to hold may have waited for the maintainer: what it runs on is read again. Neither door runs."""
+async def test_no_landing_over_an_unclosed_unit(parent, monkeypatch, kind, state):
+    """The proposal to land may have waited for the maintainer: what it runs on is read again. The landing door does not run."""
     made, repo = parent
     await log.post(made.parent, records.record(records.VERDICT, "harness/2-done", records.CLEAN))
     await log.post(made.parent, records.record(kind, UNIT, state))
     fake = Fake(repo)
     monkeypatch.setattr(proc, "run", fake)
-    with pytest.raises(DevloopError, match=rf"not ready to hold: {UNIT} stands {state}"):
+    with pytest.raises(DevloopError, match=rf"not ready to land: {UNIT} stands {state}"):
         await hold.hold(2)
-    assert fake.calls == []
+    assert fake.calls == [] and made.fields("type == 'landing'") == []
 
 
-async def test_an_open_pr_is_held_not_reopened(parent, monkeypatch):
+async def test_a_critical_unit_lands_after_review(parent, monkeypatch):
+    """A critical unit whose fixer's commit is still critical is closed once the goal's one review has run: it is never reviewed again.
+    The fixer's unit was reviewed (its findings bounced it), so a review record covers it."""
     made, repo = parent
-    fake = Fake(repo, opened=Done(1, "", "pr-open: goal #2's PR is already open: #9 (open) https://github.com/o/r/pull/9\n"))
+    await log.post(made.parent, records.record(records.REVIEW, "harness/2-done", records.REVIEWED_CLEAN))
+    await log.post(made.parent, records.record(records.REVIEW, UNIT, records.REVIEWED_FINDINGS))
+    await log.post(made.parent, records.record(records.VERDICT, UNIT, records.CRITICAL, pushed=True))
+    monkeypatch.setattr(proc, "run", Fake(repo))
+    assert (await hold.hold(2))["landed"] is True
+
+
+async def test_a_late_critical_unit_is_not_landed(parent, monkeypatch):
+    """A unit published critical after the goal's one review, and not a fixer's unit, was read by no review: the goal does not land over it."""
+    made, repo = parent
+    await log.post(made.parent, records.record(records.REVIEW, "harness/2-done", records.REVIEWED_CLEAN))
+    await log.post(made.parent, records.record(records.VERDICT, UNIT, records.CRITICAL, pushed=True))
+    fake = Fake(repo)
     monkeypatch.setattr(proc, "run", fake)
-    assert (await hold.hold(2))["pr"] == 9
-    assert fake.of(proc.LAND_DOOR)[0][1] == "9"
+    with pytest.raises(DevloopError, match=rf"would land {re.escape(UNIT)} unreviewed"):
+        await hold.hold(2)
+    assert fake.calls == [] and made.fields("type == 'landing'") == []
 
 
-async def test_a_closed_door_stops_the_hold(parent, monkeypatch):
+async def test_a_landed_goal_relands_on_publish(parent, monkeypatch):
+    """A fix after a failed demo is a new unit: the same door lands the goal again, and nothing else is landed twice."""
     made, repo = parent
-    fake = Fake(repo, opened=Done(1, "", "pr-open: 2 of the 3 checklist lines of goal #2 are not ticked yet\n"))
+    await log.post(made.parent, records.record(records.VERDICT, UNIT, records.CLEAN, pushed=True))
+    fake = Fake(repo)
     monkeypatch.setattr(proc, "run", fake)
-    with pytest.raises(DevloopError, match="not ticked yet"):
+    await hold.hold(2)
+    with pytest.raises(DevloopError, match="already landed as 1a2b3c4"):
         await hold.hold(2)
-    assert fake.of(proc.LAND_DOOR) == []  # nothing to record when nothing opened
+    assert len(fake.of(proc.LAND_DOOR)) == 1
+    await log.post(made.parent, records.record(records.VERDICT, UNIT, records.CLEAN, pushed=True))  # the fix, published
+    assert (await hold.hold(2))["landed"] is True and len(fake.of(proc.LAND_DOOR)) == 2
 
 
-async def test_an_unrecorded_pr_says_it_is_open(parent, monkeypatch):
+@pytest.mark.parametrize("answer, why", [
+    (Done(1, "", "land: 2 of the 3 checklist lines of goal #2 are not ticked yet\n"), "not ticked yet"),
+    (Done(1, "", "land: main moved during the run; re-run land.\n"), "main moved during the run"),
+    (Done(0, "land: landed goal #3 as 1a2b3c4 on local main; nothing pushed.\n", ""), "did not land goal #2"),
+    (Done(0, "the door said nothing it could read\n", ""), "did not land goal #2"),
+], ids=["refused", "moved", "another-goal", "unreadable"])
+async def test_a_door_that_fails_records_nothing(parent, monkeypatch, answer, why):
     made, repo = parent
-    monkeypatch.setattr(proc, "run", Fake(repo, land=Done(1, "", "pr-land: main moved during the run; re-run pr-land.\n")))
-    with pytest.raises(DevloopError, match=r"PR #7 is open but .* not record it as held"):
+    await log.post(made.parent, records.record(records.VERDICT, UNIT, records.CLEAN, pushed=True))
+    monkeypatch.setattr(proc, "run", Fake(repo, land=answer))
+    with pytest.raises(DevloopError, match=re.escape(why)):
         await hold.hold(2)
+    assert made.fields("type == 'landing'") == []
 
 
 def test_outcome_counts_come_from_the_log():
@@ -1132,22 +1209,6 @@ async def test_a_stopped_worker_frees_its_unit(rig):
     assert (await log.states(rig.log.parent))[UNIT]["state"] == "failed"  # bounced to the worker, never left in flight
     [report] = rig.reports()
     assert "CancelledError" in report["reason"]
-
-
-async def test_a_stopped_judge_frees_its_review(rig):
-    sha = commit_unit(rig)
-    await verdict(rig, UNIT, records.NEEDS_REVIEW, sha=sha)
-    rig.standins.queue("harness-review", {"wait_for": str(rig.repo / "never")})
-    running = asyncio.ensure_future(reviewer.judge(parent=rig.log.parent))
-    await _until_called(rig)
-    assert (await log.states(rig.log.parent))[UNIT]["state"] == "reviewing"
-
-    running.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await running
-
-    assert (await log.states(rig.log.parent))[UNIT]["state"] == "needs_review"  # offered again, not left reviewing
-    assert not (rig.repo / ".claude" / "worktrees" / f"review-{WORKTREE}").exists()
 
 
 class _ClaimInFlight:
@@ -1196,22 +1257,6 @@ async def test_a_claim_in_flight_is_given_back_too(rig):
     assert rig.standins.calls("harness") == []  # the run never began
 
 
-async def test_a_review_claim_in_flight_is_freed(rig):
-    sha = commit_unit(rig)
-    await verdict(rig, UNIT, records.NEEDS_REVIEW, sha=sha)
-    held = _ClaimInFlight(rig.log)
-    running = asyncio.ensure_future(reviewer.judge(parent=held.parent))
-    await asyncio.wait_for(held.landed.wait(), 20)
-    assert (await log.states(rig.log.parent))[UNIT]["state"] == "reviewing"
-
-    running.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await running
-
-    assert (await log.states(rig.log.parent))[UNIT]["state"] == "needs_review"
-    assert rig.standins.calls("harness") == []
-
-
 # --- an agent spawned with no parent has nothing to report to ----------------------------------------------------------------------------
 
 
@@ -1222,19 +1267,40 @@ async def test_a_parentless_worker_does_nothing(rig):
     assert rig.log.fields("type == 'claim' || type == 'report'") == []
 
 
-async def test_a_parentless_judge_reads_nothing(rig):
-    sha = commit_unit(rig)
-    await verdict(rig, UNIT, records.NEEDS_REVIEW, sha=sha)
-    with pytest.raises(DevloopError, match="no parent to read"):
-        await reviewer.judge(parent=None)
-    assert rig.standins.calls("harness") == [] and [c["state"] for c in rig.log.fields("type == 'claim'")] == []
+async def test_a_stopped_judge_frees_its_review(rig):
+    await critical(rig)
+    rig.standins.queue("harness-review", {"wait_for": str(rig.repo / "never")})  # the review is in flight until the test says otherwise
+    running = asyncio.ensure_future(reviewer.judge(parent=rig.log.parent))
+    await _until_called(rig)
+    assert (await log.states(rig.log.parent))[UNIT]["state"] == "reviewing"
+
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+
+    assert (await log.states(rig.log.parent))[UNIT]["state"] == "critical"  # offered again, not left reviewing
+    assert not (rig.repo / ".claude" / "worktrees" / "review-2").exists()
+
+
+async def test_a_review_claim_in_flight_is_freed(rig):
+    await critical(rig)
+    held = _ClaimInFlight(rig.log)
+    running = asyncio.ensure_future(reviewer.judge(parent=held.parent))
+    await asyncio.wait_for(held.landed.wait(), 20)
+    assert (await log.states(rig.log.parent))[UNIT]["state"] == "reviewing"
+
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+
+    assert (await log.states(rig.log.parent))[UNIT]["state"] == "critical"
+    assert rig.standins.calls("harness") == []
 
 
 async def test_the_judge_s_hooks_report_to_the_log(rig):
     """The run's session events go to the parent's log, through the address and adapter the engine passed: the only Loom its env names."""
-    sha = commit_unit(rig)
-    await verdict(rig, UNIT, records.NEEDS_REVIEW, sha=sha)
-    rig.standins.queue("harness-review", {"reply": verdict_of([])})
+    await critical(rig)
+    rig.standins.queue("harness-review", {"reply": units_verdict_of({UNIT: []})})
     await reviewer.judge(parent=rig.log.parent)
     [call] = rig.standins.calls("harness")
     assert {k: v for k, v in call["env"].items() if k in ("LOOM_URL", "LOOM_ADAPTER")} == {"LOOM_URL": rig.log.url, "LOOM_ADAPTER": "events"}

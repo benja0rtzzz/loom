@@ -36,7 +36,7 @@ bounded by a budget, a required shape or a generator, so nothing an agent writes
 `tests/test_danger.py::test_a_hold_is_a_decision_question`,
 `tests/test_kinds.py::test_the_tree_keeps_its_manifest`,
 `tests/test_kinds.py::test_the_old_caps_live_in_the_manifest`,
-`tests/test_pr_doors.py::test_pr_land_refusals`,
+`tests/test_land_door.py::test_stray_and_dirty_name_their_paths`,
 `tests/test_agent_hooks.py::test_stop_blocks_on_a_stray_file`,
 `tests/test_agent_hooks.py::test_stop_blocks_once`,
 `tests/test_agent_hooks.py::test_memory_write_caps`,

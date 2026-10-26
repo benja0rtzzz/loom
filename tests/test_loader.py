@@ -7,6 +7,8 @@ import pytest
 from loom.config import load_bundle
 from loom.errors import BundleInvalid
 
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
+
 
 class TestSchemaVersionCheck:
     """Tests for schema_version validation per ADR 0002."""

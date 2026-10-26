@@ -1,10 +1,9 @@
-"""The parts both PR doors share: a refusal, the one place a door starts a process, and how a PR body is read.
+"""The parts both unit and landing doors share: a refusal, the one place a door starts a process, the scratch worktree, and the
+danger.py signals a door reads.
 
-scripts/pr-open.sh and scripts/pr-land.sh are wrappers that run scripts/pr_open.py and scripts/pr_land.py, where
-every decision of a door is a function that tests/test_pr_open.py and tests/test_pr_land.py call in-process. A door
-starts a process (gh, git, uv, another script) only through `Shell.run`, so a test hands it a Shell whose `run`
-answers from memory; the process tests (tests/test_pr_doors.py) keep what only a process shows. Stdlib only, Python
-3.11+ (the wrappers ask uv for it).
+The wrappers unit.sh and land.sh run unit_door.py and land_door.py, where every decision is a function that tests/test_unit_door.py
+and tests/test_land_door.py call in-process. A door starts a process only through `Shell.run`, so a test hands it a Shell whose `run`
+answers from memory or runs the real git (tests/test_land_door.py). Stdlib only, Python 3.11+ (the wrappers ask uv for it).
 """
 
 from __future__ import annotations
@@ -22,13 +21,8 @@ from pathlib import Path
 import danger
 
 HERE = Path(__file__).resolve().parent
-# GitHub's real edits of a PR body: the landing spends one; tracker.py MAX_EDITS is the same number.
-MAX_BODY_EDITS = 3
 GH_SECONDS = 120  # a gh (and no other child) that never answers must not hang a door
 NEUTRAL = "the goal branch"  # a subject that is no `type:`: danger.py checks a header against one commit's diff, never a goal's
-# The generated body's two slots, which pr-land.sh fills: the whole of `## Decision`, and the one line under `## Verified`.
-LANDING_SLOT = "Landing: pending (pr-land.sh writes it)"
-VERIFIED_SLOT = "pending (pr-land.sh runs the suite on main plus the goal branch)"
 _WORD = re.compile(r"[^ \t\n\r\f\v]+")
 # What GitHub closes an issue on: a keyword, then `#N`, `owner/repo#N`, `GH-N` or the issue's URL, a line break or a colon between.
 _CLOSING = re.compile(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b\s*:?\s*"
@@ -122,7 +116,7 @@ class Shell:
 
     @property
     def uv_bin(self) -> str:
-        """The suite's runner: `UV` as the caller set it, which pr-land.sh passes as DOOR_UV because `uv run` overwrites UV."""
+        """The suite's runner: `UV` as the caller set it, which land.sh passes as DOOR_UV because `uv run` overwrites UV."""
         return self.env.get("DOOR_UV") or self.env.get("UV") or "uv"
 
     def run(self, argv: list, *, cwd: Path | str | None = None, env: dict | None = None, merge: bool = False) -> Proc:
@@ -218,16 +212,6 @@ def ran(done: Proc) -> Proc:
     if done.returncode:
         raise Failed(done.returncode)
     return done
-
-
-def edits_spent(shell: Shell, number: str | int) -> int:
-    done = shell.run([HERE / "tracker.sh", "edits", str(number), "--count"])  # tracker.sh's count of the PR body's real edits
-    if done.returncode == 0:
-        try:
-            return int(done.stdout.strip())
-        except ValueError:
-            pass
-    raise Refusal(f"could not count PR #{number}'s body edits.")
 
 
 def lf(text: str) -> str:

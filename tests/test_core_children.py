@@ -47,8 +47,11 @@ from loom.tools.children import Parent, ParentUnreachable
 from .children_support import (  # noqa: F401  (a fixture)
     QUIET, child_bundle, children_settled, left_running, model_app, open_store, parent_bundle, push_adapter, serving, write_json,
 )
+
 from .parse_cache import parsed_once  # noqa: F401  (a fixture)
 from .test_core_loop import _ScriptedTransport
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
+from .one_certificate import one_certificate  # noqa: F401  (a fixture)
 
 pytestmark = pytest.mark.usefixtures("children_settled")  # every child these tests start is gone, with its work, when each ends
 ACTOR = Principal(id="test", kind=PrincipalKind.service)

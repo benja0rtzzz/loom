@@ -36,6 +36,7 @@ from loom.contracts import (
 from loom.safety import release
 
 from .support import make_bundle, park, transfer_cap, wire
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 UTC = timezone.utc
 MX = "America/Mexico_City"

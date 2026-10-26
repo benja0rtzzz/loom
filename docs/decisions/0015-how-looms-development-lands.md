@@ -1,15 +1,15 @@
-# 0015 — How Loom's development lands: one PR per goal, review by risk
+# 0015 — How Loom's development lands: one local commit per goal, one review where it matters
 
-**Decision.** A goal lands as one squash-merged PR of single-commit units; code reads each unit's risk, so a blind review runs once and only where the diff calls for it; the maintainer judges direction, never code.
+**Decision.** A goal lands as one commit on local main, through no PR and pushed by no agent; one review flags its critical parts, a second coder fixes them, and the maintainer pushes after the demo.
 
-1. **One PR per goal, squash-merged.** It opens when every line is ticked, and lands as one commit carrying its description (`docs/protocols/module-routine.md`).
-2. **A unit lands on its tests** unless code reads a review trigger (`scripts/danger.py`): then one review, never repeated, and the referee layer always, because a checker's bug fails silently.
-3. **The maintainer gets only decisions,** each a yes/no sentence (`scripts/danger.py` holds them), never code to read.
+1. **One local commit.** Units commit onto a local goal branch; landing runs the suite and folds it into one main commit; a post-demo fix replaces it while unpushed (`docs/protocols/module-routine.md`).
+2. **One review, once, at the goal's end,** of the parts the governor picks from scope and `scripts/danger.py`; it edits nothing, and the rest lands on its tests.
+3. **The maintainer gets only decisions and the demo,** each a yes/no sentence; their push accepts.
 
-**Why.** A later fix traced back to 1 of 45 commits with no feature, contracts/config or churn, against 11 of 19 with a feature over contracts, config or churned files (SZZ over 111 commits, `scripts/danger-fit.json`); a review costs 30-60 minutes (the governor's observation).
+**Why.** Fixes traced to 1 of 45 commits with no feature, contracts/config or churn, against 11 of 19 with a feature over contracts, config or churned files (SZZ over 111 commits, `scripts/danger-fit.json`); a local goal stays amendable.
 
-**Verify.** `tests/test_goal_docs.py::test_one_pr_per_goal_squash_merged`,
-`tests/test_goal_docs.py::test_review_runs_on_a_trigger_once`,
+**Verify.** `tests/test_goal_docs.py::test_one_local_commit_per_goal`,
+`tests/test_goal_docs.py::test_review_runs_once_at_goal_end`,
 `tests/test_goal_docs.py::test_the_triggers_are_the_classes`,
 `tests/test_goal_docs.py::test_the_maintainer_gets_decisions_only`,
 `tests/test_goal_docs.py::test_the_adr_evidence_is_the_fit`,

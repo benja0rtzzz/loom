@@ -14,7 +14,7 @@ kind.mcp-config = { globs = [".mcp.json"], unit = "lines", per_file = 10 }
 # path component; with `/`: anchored at the checkout's root.
 allow = [
   ".venv", ".hypothesis", ".pytest_cache", ".ruff_cache", ".mypy_cache", "__pycache__",
-  ".DS_Store", ".loom", ".claude/worktrees", ".claude/.cc-writes", ".claude/settings.local.json",
+  ".DS_Store", ".loom", ".claude/worktrees", ".claude/.cc-writes", ".claude/settings.local.json", ".claude/scheduled_tasks.lock",
 ]
 
 [memory]

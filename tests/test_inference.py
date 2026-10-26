@@ -36,6 +36,7 @@ from loom.contracts.bundle import (
     OutputSchema,
     StructuredOutputMode,
 )
+from loom.harness.native import _LIMIT
 from loom.inference import (
     DEFAULT_EMBEDDING_MODEL,
     ChatTransport,
@@ -71,6 +72,18 @@ from loom.tools import (
     run_claude,
     run_codex,
 )
+
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
+from .cheap_spawns import spawn_without_fork  # noqa: F401  (a fixture)
+from .one_certificate import one_certificate, stands_aside  # noqa: F401  (a fixture)
+
+
+def test_a_real_model_keeps_every_cert():
+    def item(module, real):
+        return type("Item", (), {"module": module, "get_closest_marker": lambda self, name: real or None})()
+    here = object()
+    assert stands_aside([item(object(), False), item(here, True)], here)
+    assert not stands_aside([item(here, False), item(object(), True)], here)
 
 MESSAGES = [
     Message(role=Role.system, content="You are terse."),
@@ -170,6 +183,79 @@ async def test_http_error_status_raises():
 async def test_http_malformed_body_raises():
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"choices": []})
+
+    with pytest.raises(TransportError, match="malformed"):
+        await http_transport(handler).complete(MESSAGES)
+
+
+@pytest.mark.parametrize("error, said", [
+    ({"code": 503, "message": "upstream overloaded"}, "returned 503: upstream overloaded"),
+    ("model is loading", "returned an error: model is loading"),
+    ({"code": 400}, "returned 400: {'code': 400}"),
+], ids=["object", "string", "no message"])
+async def test_http_200_error_body_raises(error, said):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"error": error})
+
+    with pytest.raises(TransportError) as raised:
+        await http_transport(handler).complete(MESSAGES)
+    assert said in str(raised.value) and "malformed" not in str(raised.value)
+
+
+@pytest.mark.parametrize("error, limit", [
+    ({"code": 429, "message": "Rate limit exceeded"}, True),
+    ({"code": 429, "message": "Provider returned error"}, True),
+    ("Rate limit exceeded, retry later", True),
+    ({"message": "You exceeded your current quota", "code": "insufficient_quota"}, True),
+    ({"code": 503, "message": "upstream overloaded"}, False),
+    ({"code": 401, "message": "No auth credentials found"}, False),
+    ({"type": "rate_limit_error", "message": "slow down"}, True),  # typed, with no code
+    (429, True),  # a bare code
+    ({"type": "server_error", "message": "try later"}, False),
+    (503, False),
+], ids=["429", "429 any words", "string", "quota", "overloaded", "revoked key", "typed", "bare 429", "typed other", "bare 503"])
+async def test_http_200_limit_reads_as_limit(error, limit):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"error": error})
+
+    with pytest.raises(TransportError) as raised:
+        await http_transport(handler).complete(MESSAGES)
+    assert bool(_LIMIT.search(str(raised.value))) is limit
+
+
+def choice_ended(error, content="") -> dict:
+    return {"choices": [{"error": error, "finish_reason": "error", "message": {"content": content}}]}
+
+
+@pytest.mark.parametrize("body, said, limit", [
+    (choice_ended({"code": 429, "message": "Rate limit exceeded"}), "returned 429: Rate limit exceeded", True),
+    (choice_ended({"code": 503, "message": "upstream overloaded"}), "returned 503: upstream overloaded", False),
+    (choice_ended({"code": 503, "message": "upstream overloaded"}, None), "returned 503: upstream overloaded", False),
+    (choice_ended({"code": 503, "message": "upstream overloaded"}, "half an answ"), "returned 503: upstream overloaded", False),
+    ({"type": "error", "error": {"type": "rate_limit_error", "message": "slow down"}}, "returned rate_limit_error: slow down", True),
+], ids=["choice limit", "choice empty", "choice null", "choice partial", "typed wrapper"])
+async def test_http_200_body_reads_as_error(body, said, limit):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=body)
+
+    with pytest.raises(TransportError) as raised:
+        await http_transport(handler).complete(MESSAGES)  # an error in a choice never passes as a completion
+    assert said in str(raised.value) and bool(_LIMIT.search(str(raised.value))) is limit
+
+
+async def test_http_200_error_is_cut_to_500():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"error": {"code": 503, "message": "x" * 2000}})
+
+    with pytest.raises(TransportError) as raised:
+        await http_transport(handler).complete(MESSAGES)
+    assert str(raised.value) == f"chat request to https://example.test/v1 returned 503: {'x' * 500}"
+
+
+@pytest.mark.parametrize("body", [{"id": "cmpl-1"}, {"error": None}, {"error": ""}, ["error"], "error"], ids=["neither", "null", "empty", "list", "string"])
+async def test_http_200_neither_is_malformed(body):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=body)
 
     with pytest.raises(TransportError, match="malformed"):
         await http_transport(handler).complete(MESSAGES)

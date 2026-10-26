@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """govrecord -- what resolves an entry of the governor log, and the maintainer's sitting brief.
 
-`home` (a ruling now lives in an issue, a PR or a tracked file; the maintainer's own must be there in their words),
-`answer` (a ruling of the maintainer answers an escalation), `cite` (a landed PR names the findings and blockers it
+`home` (a ruling now lives in an issue or a tracked file; the maintainer's own must be there in their words),
+`answer` (a ruling of the maintainer answers an escalation), `cite` (a landed goal commit names the findings and blockers it
 fixed; the landing door calls it) and `review --for maintainer`: docs/protocols/goal-loop.md, The record and the notes.
 Code decides, no model reads anything. govlog.py hands over `kit`. Stdlib only, Python 3.9+ (govlog runs by its shebang).
 """
@@ -48,17 +48,17 @@ _NUMBER = re.compile(r"^(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#|#)?([0-9]{1,9})$")
 
 
 def home_ref(text: str) -> tuple:
-    """("issue", repo or None, number, stored) for an issue or a PR, or ("file", None, path, stored) for a path inside the checkout."""
+    """("issue", repo or None, number, stored) for an issue, or ("file", None, path, stored) for a path inside the checkout."""
     text = (text or "").strip()
     if not text or len(text.splitlines()) > 1 or len(text) > govloop.MAX_NOTE:
-        raise Refused("--to is one line: an issue or PR (N, #N or owner/repo#N) or a tracked file path")
+        raise Refused("--to is one line: an issue (N, #N or owner/repo#N) or a tracked file path")
     found = _NUMBER.match(text)
     if found:
         repo, number = found[1], str(int(found[2]))
         return "issue", repo, number, f"{repo}#{number}" if repo else f"#{number}"
     path = PurePosixPath(text)
     if path.is_absolute() or ".." in path.parts or "\0" in text or str(path) in ("", "."):
-        raise Refused(f"--to {text!r} is neither an issue or PR number nor a path inside the checkout")
+        raise Refused(f"--to {text!r} is neither an issue number nor a path inside the checkout")
     return "file", None, str(path), str(path)
 
 
@@ -69,7 +69,7 @@ def flat(text: str) -> str:
 
 
 def read_home(where: tuple, repo: Path) -> str:
-    """The body of an issue or PR (gh, whatever its state: a closed one keeps its words) or a file as committed at HEAD
+    """The body of an issue (gh, whatever its state: a closed one keeps its words) or a file as committed at HEAD
     (a staged or edited copy is not a home yet); else Refused."""
     kind, slug, ref, stored = where
     if kind == "file":
@@ -78,12 +78,10 @@ def read_home(where: tuple, repo: Path) -> str:
             raise Refused(f"{stored} is not a file committed at HEAD of {repo}: a ruling is homed in text the repository keeps")
         return done.stdout[:4_000_000].decode("utf-8", "replace")  # read for its words, cut at 4 MB
     extra = ["--repo", slug] if slug else []
-    for noun in ("issue", "pr"):  # a number is either, and gh asks for each by its own noun
-        try:
-            return (govloop.gh_json([noun, "view", ref, *extra, "--json", "body"], repo) or {}).get("body") or ""
-        except govloop.Unavailable as exc:
-            last = exc
-    raise Refused(f"gh could not read {stored} ({last}), so the words stay unverified and nothing was changed")
+    try:
+        return (govloop.gh_json(["issue", "view", ref, *extra, "--json", "body"], repo) or {}).get("body") or ""
+    except govloop.Unavailable as exc:
+        raise Refused(f"gh could not read {stored} ({exc}), so the words stay unverified and nothing was changed")
 
 
 MIN_WORDS = 3  # a home must hold at least this many of their words: one token is in any text
@@ -123,8 +121,8 @@ def cmd_home(args: argparse.Namespace, kit) -> int:
     with kit.transaction(kit.db_path(args)) as conn:
         row = _entry(conn, args.id)
     if row["kind"] != "ruling":
-        raise Refused(f"entry {args.id} is a {row['kind']}: only a ruling is homed (a finding or blocker is closed by a "
-                      "PR that cites it, an escalation is answered by a ruling)")
+        raise Refused(f"entry {args.id} is a {row['kind']}: only a ruling is homed (a finding or blocker is closed by the "
+                      "goal commit that cites it, an escalation is answered by a ruling)")
     if row["struck_at"]:
         raise Refused(f"ruling {args.id} was struck by {row['struck_by']}: it is no longer in force, so it has no home to record")
     if row["resolved_at"]:
@@ -168,7 +166,7 @@ def cmd_answer(args: argparse.Namespace, kit) -> int:
     return 0
 
 
-# --- cite: a landed PR names the findings and blockers it fixed -----------------------------------------------------------
+# --- cite: a landed goal commit names the findings and blockers it fixed -------------------------------------------------
 
 # `govlog <id>` opens a token (a path, a URL or a longer word ending in it cites nothing) and the id ends a word. Code is
 # an example, not a citation: a fenced block at any indent or in a `>` quote, an indented block, an HTML comment; an inline
@@ -197,12 +195,12 @@ def prose(text: str) -> str:
 
 
 def cited_ids(text: str) -> list:
-    """The entry ids a PR body or commit message cites as `govlog <id>`, in order, once each."""
+    """The entry ids a goal commit or unit commit message cites as `govlog <id>`, in order, once each."""
     return list(dict.fromkeys(int(i) for i in _CITATION.findall(prose(text))))
 
 
-def close_cited(conn: sqlite3.Connection, project: str, pr: str, ids: list, now: str) -> list:
-    """Close each cited finding or blocker of the project, naming the PR; the first citation stands. One line per id."""
+def close_cited(conn: sqlite3.Connection, project: str, by: str, ids: list, now: str) -> list:
+    """Close each cited finding or blocker of the project, naming `by` (the goal commit's sha7); the first citation stands. One line per id."""
     lines = []
     for entry_id in ids:
         row = conn.execute("SELECT * FROM entries WHERE id = ?", (entry_id,)).fetchone()
@@ -217,38 +215,51 @@ def close_cited(conn: sqlite3.Connection, project: str, pr: str, ids: list, now:
         elif row["resolved_at"]:
             lines.append(f"govlog {entry_id}: was already {govloop.resolution(row)}; the first citation stands")
         else:
-            conn.execute("UPDATE entries SET resolved_at = ?, resolved_by = ? WHERE id = ?", (now, pr, entry_id))
-            lines.append(f"govlog {entry_id}: {row['kind']} closed by {pr}")
+            conn.execute("UPDATE entries SET resolved_at = ?, resolved_by = ? WHERE id = ?", (now, by, entry_id))
+            lines.append(f"govlog {entry_id}: {row['kind']} closed by {by}")
     return lines
 
 
+def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+
+
 def close_merged(args: argparse.Namespace, kit, goal: str) -> list:
-    """`run stop --reason done` (goal-loop.md, Goal end): the findings and blockers the goal's merged PRs cite in their body or their
-    commits' messages close, naming the PR. A landing closed its own (the first citation stands), so this is for a hold the
-    maintainer merged. gh not answering leaves them open and is a notice-level `finding`. Returns the lines to print."""
+    """`run stop --reason done` (goal-loop.md, Goal end): the findings and blockers the goal's landed commit and its units' commits
+    cite as `govlog <id>` close, naming the goal commit's sha7. A landing closed its own (the first citation stands), so this is for a
+    citation the landing did not reach. Read with git only: the goal commit (local main's, else origin's: govreport.landed), and each
+    unit's commits, `<its parent>..goal/<N>-*` on the goal branch when it still exists. Git not answering leaves them open and is a
+    notice-level `finding`. Returns the lines to print."""
+    repo = govrun.repo(args)
+    found = govreport.landed(repo, goal)
+    if found is None:
+        return []  # nothing landed: nothing to close
+    sha, message, _ = found
+    texts = [message]
     try:
-        listed = govrun.gh_list(["pr", "list", "--state", "merged", "--limit", "200", "--json", "number,body,commits"], govrun.repo(args))
+        for branch in _git(repo, "for-each-ref", "--format=%(refname)", f"refs/heads/goal/{goal}-*").stdout.split():
+            done = _git(repo, "log", "--format=%B%x1e", f"{sha}^..{branch}")
+            if done.returncode:
+                raise govloop.Unavailable(f"git could not read {branch}: {done.stderr.strip()[-100:]}")
+            texts += [record for record in done.stdout.split("\x1e") if record.strip()]
     except govloop.Unavailable as exc:
-        said = f"goal {goal} end: the merged PRs were not read for citations, so what they cite stays open: {printable(exc, 120)}"
+        said = f"goal {goal} end: the goal's commits were not read for citations, so what they cite stays open: {printable(exc, 120)}"
         with kit.transaction(kit.db_path(args)) as conn:
             kit.log_line(conn, args.project, "finding", "notice", said, f"#{goal}")
         return [said]
-    out = []
+    ids = list(dict.fromkeys(i for text in texts for i in cited_ids(text)))  # each text alone: an unclosed fence ends with its text
+    by = sha[:7]
     with kit.transaction(kit.db_path(args)) as conn:
-        for pr in (p for p in govreport.goal_prs(listed, goal) if isinstance(p.get("number"), int)):
-            commits = [c for c in pr.get("commits") or [] if isinstance(c, dict)]
-            texts = [pr.get("body") or "", *(f"{c.get('messageHeadline') or ''}\n\n{c.get('messageBody') or ''}" for c in commits)]
-            ids = list(dict.fromkeys(i for text in texts for i in cited_ids(text)))  # each text alone: an unclosed fence ends with its text
-            pr_ref = f"#{pr['number']}"
-            out += [line for line in close_cited(conn, args.project, pr_ref, ids, kit.now()) if line.endswith(f"closed by {pr_ref}")]  # news only
-    return out
+        return [line for line in close_cited(conn, args.project, by, ids, kit.now()) if line.endswith(f"closed by {by}")]  # news only
 
 
 def cmd_cite(args: argparse.Namespace, kit) -> int:
-    found = re.fullmatch(r"#?([0-9]{1,9})", (args.pr or "").strip())
-    if not found:
-        raise Refused(f"--pr must be a PR number, got {args.pr!r}")
-    pr, texts = f"#{int(found[1])}", [args.text or ""]
+    """`cite --commit REF`: the goal commit that landed closes what its message (and --file or --text) cites. REF must name a commit."""
+    repo = govrun.repo(args)
+    named = _git(repo, "rev-parse", "--verify", "--short=7", f"{(args.commit or '').strip()}^{{commit}}")
+    if not (args.commit or "").strip() or named.returncode:
+        raise Refused(f"--commit must name a commit (its sha, or a ref to it), got {args.commit!r}")
+    by, texts = named.stdout.strip(), [args.text or ""]
     for name in args.file or []:
         try:
             texts.append(Path(name).read_text(encoding="utf-8", errors="replace"))
@@ -256,10 +267,10 @@ def cmd_cite(args: argparse.Namespace, kit) -> int:
             raise Refused(f"cannot read {name}: {exc.strerror}")
     ids = list(dict.fromkeys(i for text in texts for i in cited_ids(text)))  # each text alone: an unclosed fence ends with its text
     if not ids:  # nothing to close: the log is not even opened, so a landing that cites nothing touches nothing
-        print(f"govlog: {pr} cites no entry")
+        print(f"govlog: {by} cites no entry")
         return 0
     with kit.transaction(kit.db_path(args)) as conn:
-        lines = close_cited(conn, args.project, pr, ids, kit.now())
+        lines = close_cited(conn, args.project, by, ids, kit.now())
     for line in lines:
         print(f"govlog: {line}")
     return 0
@@ -279,23 +290,20 @@ def _lead(row: sqlite3.Row, what: str) -> str:
     return f"{printable(row['project'], 40)} {what} {row['id']} ({row['created_at'][:10]}{ref})"
 
 
-def _since(conn: sqlite3.Connection, run: sqlite3.Row, scope: str, params: list, prs: list | str) -> str:
-    """One line on a run: its entries since it started, counted by kind (zero counted too), and its pull requests, as the
-    doors' label classes the goal's, created since."""
+def _since(conn: sqlite3.Connection, run: sqlite3.Row, scope: str, params: list, landings: dict) -> str:
+    """One line on a run: its entries since it started, counted by kind (zero counted too), and its goal commit's state (git's
+    word for it, from `landings`, keyed by goal)."""
     counts = dict(conn.execute(f"SELECT kind, count(*) FROM entries WHERE created_at >= ?{scope} GROUP BY kind",
                                [run["started_at"], *params]).fetchall())
     said = ", ".join(f"{counts.get(kind, 0)} {kind}{'' if counts.get(kind, 0) == 1 else 's'}" for kind in govloop.NOTES + govloop.RECORD)
-    if isinstance(prs, list):
-        mine = [p for p in govreport.goal_prs(prs, run["goal"]) if p.get("createdAt", run["started_at"]) >= run["started_at"]]
-        n = {key: sum(govreport.classify(p) == key for p in mine) for key, _ in govreport.GROUPS}
-        prs = f"{n['landed']} landed, {n['held']} held for you, {n['open']} still open, {n['closed']} closed without landing"
-    else:
-        prs = f"not counted ({prs})"
-    return f"- The run for goal {run['goal']} started {run['started_at']} and is {run['state']}. Entries since: {said}. Its pull requests: {prs}."
+    landing = landings.get(run["goal"], "not read")
+    return (f"- The run for goal {run['goal']} started {run['started_at']} and is {run['state']}. Entries since: {said}. "
+            f"Its goal commit: {landing}.")
 
 
-def brief(conn: sqlite3.Connection, project: str | None, prs: list | str, now: datetime) -> str:
-    """The sitting brief in plain sentences, four sections, each bounded. `prs` is gh's list, or why it could not be read."""
+def brief(conn: sqlite3.Connection, project: str | None, landings: dict, now: datetime) -> str:
+    """The sitting brief in plain sentences, four sections, each bounded. `landings` maps each run's goal to its commit's state
+    (govreport.landing_text), read outside the log's transaction."""
     scope, params = (" AND project = ?", [project]) if project else ("", [])
 
     def entries(where: str) -> list:
@@ -316,7 +324,7 @@ def brief(conn: sqlite3.Connection, project: str | None, prs: list | str, now: d
     problems = [f"- {_lead(row, row['kind'])}: {printable(row['summary'])}"
                 for row in entries(f"kind IN ('finding', 'blocker') AND {govloop.CARRIED}")]
     runs = conn.execute("SELECT * FROM runs ORDER BY started_at DESC").fetchall()
-    went = [_since(conn, run, scope, params, prs) for run in
+    went = [_since(conn, run, scope, params, landings) for run in
             ([r for r in runs if r["state"] in ("active", "paused", "consolidating")] or runs[:1])]
 
     out = [f"# Sitting brief: the governor log at {now.strftime('%Y-%m-%d %H:%M')}Z" + (f" ({project})" if project else ""), ""]
@@ -331,18 +339,13 @@ def brief(conn: sqlite3.Connection, project: str | None, prs: list | str, now: d
 
 
 def cmd_sitting(args: argparse.Namespace, kit) -> int:
-    """`review --for maintainer`: reads the log in one transaction, asks gh for the pull requests outside it."""
+    """`review --for maintainer`: reads the log in one transaction, asks git for each run's goal commit outside it."""
+    repo = govrun.repo(args)
     with kit.transaction(kit.db_path(args)) as conn:
-        counted = conn.execute("SELECT count(*) FROM runs").fetchone()[0]
-    prs: list | str = []
-    if counted:
-        try:
-            prs = govloop.gh_json(["pr", "list", "--state", "all", "--limit", "500", "--json",
-                                   "number,title,state,labels,body,createdAt"], govrun.repo(args))
-        except govloop.Unavailable as exc:
-            prs = printable(exc, 120) or "gh did not answer"
+        goals = [row[0] for row in conn.execute("SELECT goal FROM runs")]
+    landings = {goal: govreport.landing_text(repo, goal) for goal in goals}
     with kit.transaction(kit.db_path(args)) as conn:
-        text = brief(conn, args.project, prs, datetime.now(timezone.utc))
+        text = brief(conn, args.project, landings, datetime.now(timezone.utc))
     print(text, end="")
     return 0
 
@@ -350,10 +353,10 @@ def cmd_sitting(args: argparse.Namespace, kit) -> int:
 def register(sub, db_flag: argparse.ArgumentParser, kit) -> None:
     """Add `home`, `answer` and `cite` to govlog's parser."""
     home = sub.add_parser("home", parents=[db_flag, govrun.repo_flag()],
-                          help="a ruling now lives elsewhere (an issue, a PR or a tracked file): it is no longer in force")
+                          help="a ruling now lives elsewhere (an issue or a tracked file): it is no longer in force")
     home.add_argument("id", type=int, help="the ruling's id (`list` prints it)")
     home.add_argument("--to", required=True, metavar="REF",
-                      help="N, #N or owner/repo#N (an issue or PR body), or a tracked file's path")
+                      help="N, #N or owner/repo#N (an issue body), or a tracked file's path")
     home.add_argument("--by", choices=("maintainer", "governor"), default="governor",
                       help="who homes it (default governor): a maintainer ruling that holds no words is homed only by them")
     home.add_argument("--quote", metavar="WORDS",
@@ -363,10 +366,10 @@ def register(sub, db_flag: argparse.ArgumentParser, kit) -> None:
     answer.add_argument("id", type=int, help="the escalation's id")
     answer.add_argument("--by", required=True, type=int, metavar="RULING_ID", help="the maintainer's ruling that answers it")
     answer.set_defaults(func=lambda args: cmd_answer(args, kit))
-    cite = sub.add_parser("cite", parents=[db_flag],
-                          help="close the findings and blockers a landed PR names as `govlog <id>` (pr-land.sh runs it)")
-    cite.add_argument("--pr", required=True, metavar="N", help="the PR that landed")
-    cite.add_argument("--file", action="append", metavar="FILE", help="a text to read (the PR body, the commit message); repeatable")
+    cite = sub.add_parser("cite", parents=[db_flag, govrun.repo_flag()],
+                          help="close the findings and blockers a landed goal commit names as `govlog <id>` (land.sh runs it)")
+    cite.add_argument("--commit", required=True, metavar="REF", help="the goal commit that landed (its sha, or a ref to it)")
+    cite.add_argument("--file", action="append", metavar="FILE", help="a text to read (the commit message); repeatable")
     cite.add_argument("--text", help="a text to read")
     cite.add_argument("--project", default="loom", help="the project whose entries it may close (default loom)")
     cite.set_defaults(func=lambda args: cmd_cite(args, kit))

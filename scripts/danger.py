@@ -62,10 +62,10 @@ CLASSES = {
         "docs/protocols/", ".githooks/", ".claude/", ".mcp.json", ".github/", "scripts/", "CLAUDE.md", "kinds.toml", "tests/budget.py",
         "tests/doors.py", "tests/tooling.py", "conftest.py", "*/conftest.py", "pytest.ini", "*/pytest.ini", "tox.ini", "*/tox.ini", "setup.cfg",
         "*/setup.cfg", ".gitattributes", "*/.gitattributes", "tests/test_agent_hooks.py", "tests/test_citation_check.py", "tests/test_danger.py",
-        "tests/test_danger_calibrate.py", "tests/test_deploy_doc.py", "tests/test_gh_shim.py", "tests/test_goal_docs.py", "tests/test_goal_stop.py",
+        "tests/test_danger_calibrate.py", "tests/test_deploy_doc.py", "tests/test_devloop_handlers.py", "tests/test_gh_shim.py", "tests/test_goal_docs.py", "tests/test_goal_stop.py",
         "tests/test_govlog.py", "tests/test_govlog_record.py", "tests/test_govloop.py", "tests/test_hooks.py", "tests/test_kinds.py",
-        "tests/test_path_guard.py", "tests/test_pr_doors.py", "tests/test_pr_land.py", "tests/test_pr_land_suite.py",
-        "tests/test_pr_open.py", "tests/test_schema_doc.py", "tests/test_setup_hooks.py", "tests/test_suite_gates.py", "tests/test_test_names.py",
+        "tests/test_path_guard.py", "tests/test_door_wrappers.py", "tests/test_land_door.py", "tests/test_land_suite.py",
+        "tests/test_unit_door.py", "tests/test_schema_doc.py", "tests/test_setup_hooks.py", "tests/test_suite_gates.py", "tests/test_test_names.py",
         "tests/test_tooling_map.py", "tests/test_tracker_contract.py", "tests/test_tracker_guard.py", "tests/test_worktrees.py",
     ),
     "decision text": ("docs/decisions/", "DESIGN.md", "connectors/CLAUDE.md", "connectors/adapters/CHARTER.md",
@@ -285,8 +285,7 @@ def touched(repo: Path, base: str, head: str, manifest: kinds.Manifest) -> dict[
 
 def contradiction(subject: str, roles: dict[str, str]) -> str | None:
     """The sentence that refuses a header the diff contradicts: a docs header over a path that is not prose, a test header
-    over a path that is not a test or its data, any other type outside CODE_TYPES over code. The type is what the PR's
-    reader sees, so it cannot be spelled to hide code: the PR door refuses it first, and the landing door again."""
+    over a path that is not a test or its data, any other type outside CODE_TYPES over code. The type is what the goal's reader sees, so it cannot be spelled to hide code: the unit door refuses it first, and the landing door again."""
     typed = re.match(r"([a-z][a-z0-9-]*)(?:\([^)]*\))?:", subject)
     if not typed or typed[1] in CODE_TYPES:
         return None
@@ -402,7 +401,7 @@ def load_fit(path: Path) -> dict:
 
 
 def assess(repo: Path, base: str, head: str, history: str, fit: dict, mutation: str | None = None, manifest: kinds.Manifest | None = None) -> dict:
-    """`head` is a commit or a tree (pr-open reads the index before it commits)."""
+    """`head` is a commit or a tree (unit reads the index before it commits)."""
     manifest = manifest or kinds.load_manifest(kinds.default_manifest_path())
     paths = [path for _, path, *_ in changes(repo, base, head)]
     window = recent_sets(repo, history, fit["churn"]["window"], manifest) if fit["history"] else []
@@ -433,10 +432,8 @@ def assess(repo: Path, base: str, head: str, history: str, fit: dict, mutation: 
 # from 8 to 20"), never as the constant (a `|` ends the words and starts the unit after a number); kinds.toml is read whole (`_says`).
 # tests/test_danger.py checks that each name is still set where listed and that no number lacks its words.
 CAPS = {
-    "scripts/pr_door.py": {"MAX_BODY_EDITS": "the most edits of a pull request description"},
-    "scripts/pr_land.py": {"MAX_DECISION_WORDS": "the most words in a decision for the maintainer",
-                           "CPU_FLAG_PERCENT": "the budget share at which a test group is listed|%"},
-    "scripts/pr_open.py": {"MAX_COVERS": "the most checklist lines one unit may cover", "MAX_COVER": "the most characters in a covered line",
+    "scripts/land_door.py": {"CPU_FLAG_PERCENT": "the budget share at which a test group is listed|%"},
+    "scripts/unit_door.py": {"MAX_COVERS": "the most checklist lines one unit may cover", "MAX_COVER": "the most characters in a covered line",
                            "MAX_WRITTEN_WORDS": "the most words in a unit's written parts", "MAX_SUITE": "the most characters in a suite line",
                            "MAX_MUTATION": "the most characters in a mutation line", "MAX_COMMIT_WORDS": "the most words in a unit's commit message",
                            "MAX_SLUG": "the most characters in a goal branch name"},
@@ -925,7 +922,7 @@ def render_outcome(result: dict) -> str:
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="danger.py", description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="mode", required=True)
-    out = sub.add_parser("outcome", help="print harm, authority, each hold (a decision) and each flag (a review) of base..head (the PR doors)")
+    out = sub.add_parser("outcome", help="print harm, authority, each hold (a decision) and each flag (a review) of base..head (the unit and landing doors)")
     out.add_argument("--repo", type=Path, default=Path.cwd())
     out.add_argument("--base", required=True, help="the commit the change is measured against")
     out.add_argument("--head", default="HEAD", help="a commit, or a tree when --subject names the commit's header")

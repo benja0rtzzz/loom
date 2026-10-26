@@ -1,7 +1,7 @@
-# Loom bundle -- the DEV LOOP, a reviewer: a child of bundle.devloop.yaml, spawned only where a stored verdict says `review: needed`.
-# It is the blind judge (.claude/agents/loom-judge.md, docs/protocols/judge-protocol.md) over one unit's commit, read-only: the
-# handler (src/loom_devloop/reviewer.py) picks the unit from the parent's log, never from this model, makes a scratch worktree of the
-# unit's commit and reports the findings to the parent. This model only asks for the review once.
+# Loom bundle -- the DEV LOOP, a reviewer: a child of bundle.devloop.yaml, spawned once, at the goal's end, for its critical units.
+# It is the blind judge (.claude/agents/loom-judge.md, docs/protocols/judge-protocol.md) over the goal's critical parts, read-only: the
+# handler (src/loom_devloop/reviewer.py) picks the critical units from the parent's log, never from this model, makes a scratch worktree
+# of the goal branch's tip and reports one finding list per unit to the parent. This model only asks for the review once.
 name: devloop-reviewer
 schema_version: v1
 

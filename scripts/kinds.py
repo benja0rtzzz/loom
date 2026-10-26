@@ -5,7 +5,7 @@
 kind, and a kind is bounded by a budget, a required shape or regenerate-and-
 compare. Modes: `staged` (pre-commit, over the index and the manifest the commit
 carries), `tree` (every tracked file; the suite runs it) and `untracked` (the Stop hook,
-pr-land). `scripts/agent_hooks.py` reads the same
+land). `scripts/agent_hooks.py` reads the same
 manifest for the agent-side hooks. Python 3.11+ for tomllib: callers run it as
 `uv run --offline --no-project --python '>=3.11' python scripts/kinds.py`.
 """

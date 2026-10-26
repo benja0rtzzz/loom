@@ -38,6 +38,8 @@ from loom.storage import KeptSession, SqliteStorageBackend, sqlite_backend
 from loom.storage.backend import session_after
 
 from .support import make_bundle, wire
+from .parse_cache import parsed_once  # noqa: F401  (a fixture)
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 T0 = datetime(2026, 7, 26, 12, 0, tzinfo=timezone.utc)
 ACTOR = Principal(id="scheduler", kind=PrincipalKind.schedule, roles=[], authenticated=True)

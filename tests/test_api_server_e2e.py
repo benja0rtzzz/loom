@@ -27,6 +27,9 @@ import httpx
 import pytest
 from websockets.sync.client import connect as ws_connect
 
+from .one_certificate import one_certificate  # noqa: F401  (a fixture)
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
+
 _BUNDLE_YAML = """\
 name: e2e-server-test-agent
 schema_version: v1

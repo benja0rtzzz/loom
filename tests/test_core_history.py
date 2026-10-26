@@ -59,6 +59,7 @@ from loom.storage import (
 from loom.storage.records import MeasureSample, SkipRecord
 
 from .support import envelope as _envelope, make_bundle, status
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 _T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
 _ACTOR = Principal(id="scheduler", kind=PrincipalKind.schedule, roles=[], authenticated=True)

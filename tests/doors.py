@@ -1,11 +1,10 @@
-"""Test support for the PR doors (scripts/pr_open.py, scripts/pr_land.py and their wrappers): one world, two ways to run it.
+"""Test support for the PR doors (scripts/unit_door.py, scripts/land_door.py and their wrappers): one world, two ways to run it.
 
 `Stub` is the world: the files a canned `gh` serves and logs (the goal issue, PR view, list and diff, body edits), the
-answer of a stubbed `danger.py`, the fit and code index a real one reads. `Lane` (a worker's clone) and `Land` (the
-governor's) run a door either as a process (`bash scripts/pr-open.sh`, the stubs as shell scripts: tests/test_pr_doors.py)
-or in-process (`pr_open.main(argv, Memory(...))`: tests/test_pr_open.py and tests/test_pr_land.py), where `Memory` is a
+answer of a stubbed `danger.py`, the fit and code index a real one reads. `Lane` (a worker's clone) runs a door either as a process (`bash scripts/unit.sh`, the stubs as shell scripts: tests/test_door_wrappers.py)
+or in-process (`unit_door.main(argv, Memory(...))`: tests/test_unit_door.py and tests/test_land_door.py), where `Memory` is a
 `Shell` that answers gh, the suite's uv and the scripts from Python (the tracker door runs for real, over the gh stub) and
-runs git for real. `Scripted` is the landing without a repository at all: the git answers are state in memory. Not a test module.
+runs git for real, or `ScriptedLane` answers git from state in memory. Not a test module.
 """
 
 from __future__ import annotations
@@ -28,9 +27,9 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_REPO_ROOT / "scripts"))
 import danger  # noqa: E402
 import kinds  # noqa: E402
-import pr_door  # noqa: E402
-import pr_land  # noqa: E402
-import pr_open  # noqa: E402
+import door  # noqa: E402
+import land_door  # noqa: E402
+import unit_door  # noqa: E402
 import tooling_map  # noqa: E402
 import tracker  # noqa: E402
 
@@ -41,12 +40,12 @@ ISSUE = "38"
 ISSUE_TITLE = "Doors: one PR per goal"
 GOAL = "goal/38-doors-one-pr-per-goal"
 CHECKLIST = ["the first checklist line", "the second checklist line", "the third checklist line"]
-BUDGET_FILE = _REPO_ROOT / "tests" / "budget.py"  # the budgets a landing's main holds in these worlds (scripts/pr_land.py reads them from main)
-# The pytest settings a landing's main holds: the landing runs the suite by these, never by the PR's own (scripts/pr_land.py).
+BUDGET_FILE = _REPO_ROOT / "tests" / "budget.py"  # the budgets a landing's main holds in these worlds (scripts/land_door.py reads them from main)
+# The pytest settings a landing's main holds: the landing runs the suite by these, never by the PR's own (scripts/land_door.py).
 MAIN_PYPROJECT = '[tool.pytest.ini_options]\ntestpaths = ["tests"]\naddopts = "-m \'not real_inference\'"\nmarkers = ["tooling: t", "real_inference: r"]\n'
-# A well-formed landing record (module-routine.md, Reports and the outcome line); pr-land.sh requires one.
+# A well-formed landing record (module-routine.md, Reports and the outcome line); land.sh requires one.
 OUTCOME = "Outcome: findings=0 bounces=1 mutation=killed fixes=- minutes=95"
-# The suite's two groups, as pr-land.sh passes them to pytest.
+# The suite's two groups, as land.sh passes them to pytest.
 PRODUCT_MARK = "not tooling and not real_inference"
 TOOLING_MARK = "tooling and not real_inference"
 # `gh api graphql` (tracker.sh's edit-history read, run by the doors) serves $STUB_THREAD, else an unedited PR.
@@ -221,7 +220,7 @@ class Stub:
 
     def boxes(self) -> list[bool]:
         """Which checklist boxes of the goal issue are ticked now (none, once the issue is gone)."""
-        return [task.ticked for task in pr_open.checklist(self.issue_body())] if self.issue.exists() else []
+        return [task.ticked for task in unit_door.checklist(self.issue_body())] if self.issue.exists() else []
 
     def set_body_edits(self, n: int) -> None:
         """The PR's body has taken n edits, each a rewrite of the text (so each counts).
@@ -290,10 +289,10 @@ def _environ(env: dict):
         os.environ.update(saved)
 
 
-class Memory(pr_door.Shell):
+class Memory(door.Shell):
     """A Shell that answers the way the stubs of a process do, without starting one: gh from the Stub's files (logging
     its calls to the same log), the stubbed or the real danger.py, kinds.py and tracker.sh's count, the suite's uv.
-    git runs for real unless a `world` (Scripted) answers it."""
+    git runs for real unless a `world` (the `Unit` of ScriptedLane) answers it."""
 
     def __init__(self, stub: Stub, env: dict, cwd=None, world=None):
         super().__init__(env=env, cwd=cwd)
@@ -314,20 +313,20 @@ class Memory(pr_door.Shell):
                 gh = lambda _door, *args: tracker.Result(*(lambda done: (done.returncode, done.stdout, done.stderr))(self._gh(list(args))))  # noqa: E731
                 with mock.patch.object(tracker.Door, "gh", gh):
                     code = tracker.main(argv[1:], self.env, out, err)
-                return pr_door.Proc(code, out.getvalue(), err.getvalue())
-            return pr_door.Proc(0, f"{self.stub.edits()}\n")
+                return door.Proc(code, out.getvalue(), err.getvalue())
+            return door.Proc(0, f"{self.stub.edits()}\n")
         if name == "govlog.py":
             self.cites.append(argv)
-            return pr_door.Proc(0, "")
+            return door.Proc(0, "")
         if program == self.env.get("DANGER_BIN"):
-            return pr_door.Proc(0, Path(self.env["STUB_OUTCOME"]).read_text())
+            return door.Proc(0, Path(self.env["STUB_OUTCOME"]).read_text())
         if any(Path(a).name == "danger.py" for a in argv[1:]):
             return self._danger(argv, cwd)
         if any(Path(a).name == "kinds.py" for a in argv[1:]):
             if self.world is not None:  # no repository to look at: the world says what the main checkout holds
-                return pr_door.Proc(*self.world.stray)
+                return door.Proc(*self.world.stray)
             code, out, err = _captured(kinds.main, ["untracked", argv[-1]])
-            return pr_door.Proc(code, out, err)
+            return door.Proc(code, out, err)
         if program == self.uv_bin and program != "uv":
             return self._suite(argv, cwd or self.cwd, env or self.env)
         if program == "git" and self.world is not None:
@@ -335,10 +334,10 @@ class Memory(pr_door.Shell):
         return super().run(argv, cwd=cwd, env=env, merge=merge)
 
     def beyond(self, repo, base, head) -> list[str]:
-        """The reader of `pr_door.Shell.beyond` on a real repository; over one in memory, the paths the world says."""
-        return pr_door.Shell.beyond(repo, base, head) if self.world is None else list(getattr(self.world, "beyond", []))
+        """The reader of `door.Shell.beyond` on a real repository; over one in memory, the paths the world says."""
+        return door.Shell.beyond(repo, base, head) if self.world is None else list(getattr(self.world, "beyond", []))
 
-    def _danger(self, argv, cwd) -> pr_door.Proc:
+    def _danger(self, argv, cwd) -> door.Proc:
         """The real reader, in this process. Over a repository in memory it reads one built from the same files."""
         if self.world is None:
             repo = cwd or self.cwd or "."
@@ -347,51 +346,34 @@ class Memory(pr_door.Shell):
             repo = self.world.danger_repo()
         with _environ(self.env):
             code, out, err = _captured(danger.main, [*argv[argv.index("outcome"):], "--repo", str(repo)])
-        return pr_door.Proc(code, out, err)
+        return door.Proc(code, out, err)
 
-    def _gh(self, args: list[str]) -> pr_door.Proc:
+    def _gh(self, args: list[str]) -> door.Proc:
         s = self.stub
         with open(s.log, "a", encoding="utf-8") as log:
             log.write("".join(f"{a}\0" for a in args) + "\x01\n")
         verb = " ".join(args[:2])
-        if verb == "pr diff":
-            return pr_door.Proc(0, (s.diff if "--name-only" in args else s.patch).read_text())
-        if verb == "pr view":
-            return pr_door.Proc(0, s.view.read_text() + "\n")
         if verb == "issue view":
-            return pr_door.Proc(0, s.issue.read_text()) if s.issue.exists() else pr_door.Proc(1, "", "cat: no issue\n")
-        if verb == "pr list":
-            return pr_door.Proc(0, s.prs.read_text() + "\n")
-        if verb in ("pr create", "pr edit"):
-            if "--body" in args:  # like GitHub: the PR keeps the body it was given, so a later `pr view` reads it
-                try:
-                    view = json.loads(s.view.read_text())
-                    view["body"] = args[args.index("--body") + 1]
-                except ValueError:
-                    return pr_door.Proc(1, "", "jq: parse error\n")
-                s.view.write_text(json.dumps(view, separators=(",", ":")))
-            if verb == "pr create":
-                s.prs.write_text(json.dumps([{"number": 1, "state": "OPEN", "url": PR_URL}]))
-            return pr_door.Proc(0, PR_URL + "\n" if verb == "pr create" else "")
+            return door.Proc(0, s.issue.read_text()) if s.issue.exists() else door.Proc(1, "", "cat: no issue\n")
         if verb == "repo view":
-            return pr_door.Proc(0, "o/r\n")
+            return door.Proc(0, "o/r\n")
         if verb == "issue edit" and "--body-file" in args:  # like GitHub: the issue keeps the body it was given
             issue = json.loads(s.issue.read_text())
             issue["body"] = Path(args[args.index("--body-file") + 1]).read_text()
             s.issue.write_text(json.dumps(issue))
-            return pr_door.Proc(0, "")
+            return door.Proc(0, "")
         if verb == "api graphql":
             if s.thread.exists():
-                return pr_door.Proc(0, s.thread.read_text() + "\n")
+                return door.Proc(0, s.thread.read_text() + "\n")
             if s.issue.exists():  # an issue never edited, as the shell stub serves it
-                return pr_door.Proc(0, json.dumps({"data": {"repository": {"issueOrPullRequest": {
+                return door.Proc(0, json.dumps({"data": {"repository": {"issueOrPullRequest": {
                     "__typename": "Issue", "body": json.loads(s.issue.read_text())["body"], "userContentEdits": {"totalCount": 0, "nodes": []}}}}}) + "\n")
-            return pr_door.Proc(0, json.dumps(UNEDITED) + "\n")
-        return pr_door.Proc(0, "")
+            return door.Proc(0, json.dumps(UNEDITED) + "\n")
+        return door.Proc(0, "")
 
-    def _suite(self, argv, cwd, env) -> pr_door.Proc:
+    def _suite(self, argv, cwd, env) -> door.Proc:
         """The uv stub of a process, in Python: log what it saw, fail where the tree says so, print the CPU line."""
-        real = lambda *a: self.world.git(list(a), cwd).stdout.strip() if self.world else pr_door.Shell.run(self, ["git", *a], cwd=cwd).stdout.strip()  # noqa: E731
+        real = lambda *a: self.world.git(list(a), cwd).stdout.strip() if self.world else door.Shell.run(self, ["git", *a], cwd=cwd).stdout.strip()  # noqa: E731
         head, parent = real("rev-parse", "HEAD"), real("rev-parse", "HEAD^")
         tree, flags, argv = Path(cwd), {}, list(argv)
         flags_of_pytest = argv[argv.index("pytest") + 1:] if "pytest" in argv else []
@@ -413,8 +395,8 @@ class Memory(pr_door.Shell):
         if self.world is not None and env.get("MOVE_MAIN"):
             self.world.move_main()
 
-        def fail(line: str) -> pr_door.Proc:
-            return pr_door.Proc(1, f"{line}\n1 failed in 0.01s\n")
+        def fail(line: str) -> door.Proc:
+            return door.Proc(1, f"{line}\n1 failed in 0.01s\n")
 
         packages = [a for prev, a in zip(argv, argv[1:]) if prev == "--package"]
         if packages and env.get("FAIL_PACKAGE") == packages[0]:
@@ -426,7 +408,7 @@ class Memory(pr_door.Shell):
             return fail("FAILED tests/test_t.py::test_tool_boom")
         cpu = env.get("STUB_CPU_TOOLING") if group == "tooling" and env.get("STUB_CPU_TOOLING") else env.get("STUB_CPU", "1.5")
         line = "" if env.get("NO_CPU_LINE") in ("1", group) else f"suite: {group} {cpu}s CPU of a 80s budget, 2.0s wall\n"
-        return pr_door.Proc(0, line + "3 passed in 0.01s\n")
+        return door.Proc(0, line + "3 passed in 0.01s\n")
 
 
 def run_door(door, args, shell: Memory) -> subprocess.CompletedProcess:
@@ -436,120 +418,6 @@ def run_door(door, args, shell: Memory) -> subprocess.CompletedProcess:
 
 
 # --- a repository in memory ---------------------------------------------------------------------------
-
-
-class Scripted:
-    """git for a landing, answered from state: main's tip and files, the PR's commit and files, what main gained since the
-    fork, what the main checkout's referee layer drifted. What needs a real repository (a conflict, a rebase, the reading
-    of a quoted path) is tested on one (the sandboxes below)."""
-
-    BASE, SHA, FORK = "b" * 40, "a" * 40, "f" * 40
-
-    def __init__(self, tmp_path: Path):
-        self.work = tmp_path / "work"
-        self.work.mkdir()
-        self.tip, self.pr_sha, self.fetch_head = self.BASE, self.SHA, self.BASE
-        self.main_files: dict[str, str] = {"README.md": "hello\n"}
-        self.pr_files: dict[str, str] = {"change.txt": "x\n"}
-        self.gained: list[str] = []  # paths main gained since the PR's merge base
-        self.drift, self.subject, self.conflict = "", "feat(#7): thing", False
-        self.pr_deleted: list[str] = []  # files the PR's commit deletes
-        self.stray: tuple[int, str, str] = (0, "", "")  # what `kinds.py untracked` answers: exit code, stdout, stderr
-        self.pr_tip = "p" * 40  # the PR's last commit as the worktree holds it
-        self.pr_count = 1  # how many commits the PR puts on main's tip
-        self.wt: Path | None = None
-        self.log: list[list[str]] = []
-        self.messages: list[str] = []  # the commit messages `git log --format=%B` gives; else the one subject
-
-    def tree(self, ref: str) -> dict[str, str]:
-        return self.pr_files | self.main_files if ref.startswith("HEAD") and not ref.startswith("HEAD~") else self.main_files
-
-    def danger_repo(self) -> Path:
-        """A real repository of the same two commits (main's files, then the PR's), for the test that asks the real
-        danger.py what it reads there: the door's own git stays in memory."""
-        self.built = getattr(self, "built", 0) + 1
-        repo = self.work.parent / f"danger-repo-{self.built}"
-        repo.mkdir()
-
-        def run(*args: str) -> None:
-            subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@e.x", "-c", "commit.gpgsign=false", *args],
-                           check=True, capture_output=True, env=clean_env({}))
-
-        run("init", "-q", "-b", "main")
-        for files, message in ((self.main_files, "base"), (self.pr_files, self.subject)):
-            for name, text in files.items():
-                if text or files is self.pr_files:  # the empty files that stand for the tests of the map are not the subject
-                    (repo / name).parent.mkdir(parents=True, exist_ok=True)
-                    (repo / name).write_text(text)
-            for name in self.pr_deleted if message != "base" else []:
-                (repo / name).unlink()
-            run("add", "-A")
-            run("commit", "-q", "--allow-empty", "-m", message)
-        return repo
-
-    def move_main(self) -> None:
-        self.tip = "m" * 40
-
-    def git(self, args: list[str], cwd=None) -> pr_door.Proc:
-        self.log.append(list(args))
-        args = list(args)
-        while args[:1] in (["-C"], ["-c"]):  # the worktree to act in, and the settings a door gives (its hooks path, a committer)
-            cwd, args = (args[1] if args[0] == "-C" else cwd), args[2:]
-        ok = lambda out="": pr_door.Proc(0, out)  # noqa: E731
-        miss = pr_door.Proc(128, "", "fatal: path does not exist\n")
-        head = args[0] if args else ""
-        if args[:2] == ["rev-parse", "--git-common-dir"]:
-            return ok(".git\n")
-        if head == "fetch":
-            self.fetch_head = self.pr_sha if args[-1].startswith("refs/pull/") else self.tip
-            return ok()
-        if args[:2] == ["rev-parse", "FETCH_HEAD"]:
-            return ok(self.fetch_head + "\n")
-        if args[:2] == ["rev-parse", "HEAD"]:
-            return ok(self.pr_tip + "\n")
-        if args[:2] == ["rev-parse", "HEAD^"]:
-            return ok(self.tip + "\n")
-        if args[:2] == ["rev-list", "--count"]:
-            return ok(f"{self.pr_count}\n")
-        if head == "diff" and "--" in args:  # the main checkout's referee layer against main
-            return ok(self.drift)
-        if args[:3] == ["worktree", "add", "-q"]:
-            self.wt = Path(args[4])
-            self.wt.mkdir(parents=True)
-            for name, text in (self.main_files | {}).items():
-                (self.wt / name).parent.mkdir(parents=True, exist_ok=True)
-                (self.wt / name).write_text(text)
-            return ok()
-        if head == "cherry-pick":
-            if self.conflict:
-                return pr_door.Proc(1, "CONFLICT (content): Merge conflict in README.md\n", "error: could not apply\n")
-            for name, text in self.pr_files.items():
-                (self.wt / name).parent.mkdir(parents=True, exist_ok=True)
-                (self.wt / name).write_text(text)
-            for name in self.pr_deleted:
-                (self.wt / name).unlink()
-            return ok()
-        if head == "merge-base":
-            return ok(self.FORK + "\n")
-        if head == "diff" and "--no-renames" in args and "-z" in args:
-            return ok("\0".join(self.gained) + ("\0" if self.gained else ""))
-        if head == "show":
-            ref, _, path = args[1].partition(":")
-            files = self.tree(ref)
-            return ok(files[path]) if path in files else miss
-        if head == "ls-tree":
-            return ok("".join(f"{n}\n" for n in sorted(self.main_files) if n.startswith("docs/decisions/")))
-        if head == "diff" and "--diff-filter=d" in args:
-            return ok("".join(f"{n}\0" for n in self.pr_files))
-        if head == "cat-file":
-            return ok() if args[-1].partition(":")[2] in self.tree("HEAD") else miss
-        if head == "log":
-            return ok(("\0".join(self.messages) if self.messages and "--format=%B%x00" in args else self.subject) + "\n")
-        if args[:2] == ["worktree", "remove"]:
-            if self.wt is not None and self.wt.exists():
-                shutil.rmtree(self.wt, ignore_errors=True)
-            return ok()
-        return ok()
 
 
 # --- sandboxes: a worker's clone, the governor's --------------------------------------------------------
@@ -584,7 +452,7 @@ def copy_sandbox(template: Path, dest: Path) -> tuple[Path, Path]:
 
 
 class Lane:
-    """A clone of a bare `origin` with main pushed, checked out on `lane`; pr-open run as a process or in-process. The goal
+    """A clone of a bare `origin` with main pushed, checked out on `lane`; unit run as a process or in-process. The goal
     issue is number 38 (`Stub.set_issue`), its branch on origin `GOAL`; `start` makes the branch of another unit."""
 
     @staticmethod
@@ -629,6 +497,17 @@ class Lane:
                               text=True, env=clean_env({}))
         return done.stdout.strip() or None
 
+    def local(self, branch: str = GOAL) -> str | None:
+        """The commit the worker's clone holds for the goal's local branch, None when it holds none: the unit door's only ref."""
+        done = subprocess.run(["git", "-C", str(self.work), "rev-parse", "--verify", "-q", f"refs/heads/{branch}"], capture_output=True,
+                              text=True, env=clean_env({}))
+        return done.stdout.strip() or None
+
+    def local_log(self, form: str = "%s") -> list[str]:
+        """The local goal branch's commits over main, oldest first (the same forms as goal_log)."""
+        out = git(["log", "--reverse", f"--format={form}%x00", f"refs/heads/main..refs/heads/{GOAL}"], self.work)
+        return [entry.strip("\n") for entry in out.split("\0") if entry.strip("\n")]
+
     def goal_log(self, form: str = "%s") -> list[str]:
         """The goal branch on origin, one entry a commit in branch order (`%s` the subject, `%B` the message, `%H` the sha)."""
         out = git(["log", "--reverse", f"--format={form}%x00", f"refs/heads/main..refs/heads/{GOAL}"], self.origin)
@@ -636,6 +515,10 @@ class Lane:
 
     def goal_files(self) -> list[str]:
         return git(["ls-tree", "-r", "--name-only", f"refs/heads/{GOAL}"], self.origin).splitlines()
+
+    def local_files(self) -> list[str]:
+        """The files of the local goal branch's tip."""
+        return git(["ls-tree", "-r", "--name-only", f"refs/heads/{GOAL}"], self.work).splitlines()
 
     def body(self) -> str:
         """The body of the last commit, as git keeps it."""
@@ -650,7 +533,7 @@ class Lane:
     def start(self, name: str, base: str | None = None) -> None:
         """The branch of a unit, cut from `base`, else from the goal branch's tip on origin (main's before a first unit)."""
         git(["fetch", "-q", "origin"], self.work)
-        git(["checkout", "-q", "-B", name, base or (f"origin/{GOAL}" if self.remote() else "origin/main")], self.work)
+        git(["checkout", "-q", "-B", name, base or (f"refs/heads/{GOAL}" if self.local() else "main")], self.work)
 
     def pusher(self, onto: str | None = None) -> Path:
         """Another clone of origin, which pushes as someone else would; on a branch cut from `onto` (a ref of origin) if asked."""
@@ -679,13 +562,13 @@ class Lane:
                 answer = self.memory.run
 
                 def run(argv, **kw):
-                    if "push" in argv and self.on_push:
+                    if ("push" in argv or "update-ref" in argv) and self.on_push:  # a race: another writer gets there first
                         action, self.on_push = self.on_push, None
                         action()
                     return answer(argv, **kw)
                 self.memory.run = run
-            return run_door(pr_open, args, self.memory)
-        return subprocess.run(["bash", script or str(_REPO_ROOT / "scripts" / "pr-open.sh"), *args], cwd=self.work,
+            return run_door(unit_door, args, self.memory)
+        return subprocess.run(["bash", script or str(_REPO_ROOT / "scripts" / "unit.sh"), *args], cwd=self.work,
                               capture_output=True, text=True, env=child)
 
     def publish(self, *extra, env=None):
@@ -703,18 +586,20 @@ class Lane:
 
 
 class Unit:
-    """git for pr_open, answered from state: the worktree's branch and what it has staged, the goal branches origin holds and
-    their commits, and what the door did (commits made, pushes, resets). What needs a real repository (a conflict, a rebase on a
+    """git for unit_door, answered from state: the worktree's branch and what it has staged, the local goal branches and their
+    commits, and what the door did (commits made, ref moves, resets). What needs a real repository (a conflict, a rebase on a
     moved tip, a lease that fails, danger.py reading real commits) is tested on one (`Lane`)."""
+
+    MAIN = "2" * 40  # local main's tip as the fake answers it: no goal has landed on it
 
     def __init__(self, plain: Path):
         self.plain = plain  # a directory that is no repository, for the real danger.py to fail in
         self.branch, self.staged, self.ahead, self.touched = "lane", False, 0, []
         self.head, self.new = "1" * 40, 1
-        self.goals: dict[str, list[tuple[str, str]]] = {}  # branch on origin -> its commits (sha, message), oldest first
-        self.conflict = self.push_fails = False
+        self.goals: dict[str, list[tuple[str, str]]] = {}  # local goal branch -> its commits (sha, message), oldest first
+        self.conflict = self.move_fails = False
         self.messages: list[str] = []  # each commit made here, in the throwaway worktree too
-        self.pushes: list[list[str]] = []
+        self.moves: list[list[str]] = []  # each `git update-ref` of a goal branch
         self.resets: list[list[str]] = []
         self.calls: list[list[str]] = []
         self.amending, self.amended, self.wt_head, self.pending = False, "", "", ""
@@ -730,14 +615,14 @@ class Unit:
     def tip(self, branch: str) -> str:
         return self.goals[branch][-1][0] if self.goals[branch] else "9" * 40
 
-    def git(self, args: list[str], cwd=None) -> pr_door.Proc:
+    def git(self, args: list[str], cwd=None) -> door.Proc:
         self.calls.append(list(args))
         args = list(args)
         while args[:1] == ["-c"]:  # the hooks path every door git carries
             args = args[2:]
         inside = args[:1] == ["-C"]  # the throwaway worktree
         args = args[2:] if inside else args
-        ok = pr_door.Proc
+        ok = door.Proc
         verb = args[0] if args else ""
         if args == ["rev-parse", "--git-common-dir"]:
             return ok(0, ".git\n")
@@ -749,8 +634,10 @@ class Unit:
             return ok(1)
         if verb == "diff":  # --name-only: the paths of the unit's diff
             return ok(0, "".join(f"{path}\0" for path in self.touched))
-        if verb == "ls-remote":
-            return ok(0, "".join(f"{self.tip(name)}\trefs/heads/{name}\n" for name in self.goals))
+        if verb == "for-each-ref":
+            return ok(0, "".join(f"refs/heads/{name} {self.tip(name)}\n" for name in self.goals if self.goals[name]))
+        if args[:3] == ["rev-parse", "--verify", "refs/heads/main"]:
+            return ok(0, self.MAIN + "\n")
         if verb == "log":
             tip = args[-1].rpartition("..")[2]
             return ok(0, "".join(f"{sha}\n{message}\n\0" for commits in self.goals.values() if commits[-1][0] == tip for sha, message in commits))
@@ -758,6 +645,8 @@ class Unit:
             return ok(0, f"{self.ahead}\n")
         if args[:2] == ["rev-parse", "HEAD"]:
             return ok(0, (self.wt_head if inside else self.head) + "\n")
+        if verb == "rev-parse" and args[-1].endswith("^{tree}"):
+            return ok(0, "7" * 40 + "\n")
         if verb == "commit" and "--amend" in args:
             self.amending, self.amended = True, self.sha()
             self.wt_head, self.pending = self.amended, self.messages[-1]
@@ -772,14 +661,14 @@ class Unit:
                 return ok(1, "CONFLICT (content): Merge conflict\n", "error: could not apply\n")
             self.wt_head = self.sha() if ".." in args[-1] else self.head if "--ff" in args else self.wt_head
             return ok(0)
-        if verb == "push":
-            self.pushes.append(args)
-            goal = args[-1].rpartition("refs/heads/")[2]
-            lease = next(a for a in args if a.startswith("--force-with-lease=")).rpartition(":")[2]
-            if self.push_fails or lease != (self.tip(goal) if goal in self.goals else ""):
-                return ok(1, "", "! [rejected] (stale info)\n")
+        if verb == "update-ref":  # refs/heads/<goal> <new> <old>: moved only while it is still at <old> (zeros: created)
+            self.moves.append(args)
+            goal, new, old = args[1].removeprefix("refs/heads/"), args[2], args[3]
+            current = self.tip(goal) if self.goals.get(goal) else "0" * 40
+            if self.move_fails or old != current:
+                return ok(1, "", "error: cannot lock ref: is at but expected\n")
             units = self.goals.setdefault(goal, [])
-            mine = next((i for i, (_, message) in enumerate(units) if pr_open.unit_commit("", message).unit == pr_open.unit_commit("", self.pending).unit), None)
+            mine = next((i for i, (_, message) in enumerate(units) if unit_door.unit_commit("", message).unit == unit_door.unit_commit("", self.pending).unit), None)
             if self.amending and mine is not None:
                 units[mine] = (self.amended, self.pending)
                 units[mine + 1:] = [(self.sha(), message) for _, message in units[mine + 1:]]
@@ -830,6 +719,12 @@ class ScriptedLane(Lane):
     def remote(self, branch: str = GOAL) -> str | None:
         return self.world.tip(branch) if branch in self.world.goals else None
 
+    def local(self, branch: str = GOAL) -> str | None:
+        return self.world.tip(branch) if self.world.goals.get(branch) else None
+
+    def local_log(self, form: str = "%s") -> list[str]:
+        return self.goal_log(form)
+
     def goal_log(self, form: str = "%s") -> list[str]:
         commits = self.world.goals.get(GOAL, [])
         return [{"%H": sha, "%B": message.strip("\n")}.get(form, message.split("\n", 1)[0]) for sha, message in commits]
@@ -857,11 +752,11 @@ BODY = """Refs #214
 """ + "\n".join(DECIDED) + """
 
 ## Decision
-Landing: pending (pr-land.sh writes it)
+Landing: pending (land.sh writes it)
 
 ## Verified
-pending (pr-land.sh runs the suite on main plus the goal branch)"""
-BODY_SIGNALS = BODY  # test_govlog_record.py takes this name from tests/test_pr_doors.py
+pending (land.sh runs the suite on main plus the goal branch)"""
+BODY_SIGNALS = BODY  # test_govlog_record.py takes this name from tests/test_door_wrappers.py
 GOOD_VIEW = {
     "body": BODY,
     "title": "goal(#214): the thing",
@@ -877,145 +772,6 @@ GOOD_VIEW = {
 }
 
 
-def push_commits(work: Path, commits: list[tuple[str, dict[str, str]]]) -> str:
-    """Publish a PR head on origin: each commit is (subject, files) on main's tip, in order; the last one's sha."""
-    git(["checkout", "-q", "--detach", "main"], work)
-    for subject, files in commits:
-        for path, text in files.items():
-            (work / path).parent.mkdir(parents=True, exist_ok=True)
-            (work / path).write_text(text)
-        git(["add", *files], work)
-        git(["commit", "-q", "-m", subject], work)
-    sha = git(["rev-parse", "HEAD"], work)
-    git(["push", "-q", "-f", "origin", "HEAD:refs/pull/7/head"], work)
-    git(["checkout", "-q", "main"], work)
-    return sha
-
-
-def push_head(work: Path, fail=False, name=None, content="x\n", extra=None, subject="feat(#7): thing") -> str:
-    """Publish a one-commit PR head on origin; `fail` plants the file the uv stub fails on, and `extra` maps more paths
-    (parents made) to their content."""
-    return push_commits(work, [(subject, {name or ("FAIL" if fail else "change.txt"): content, **(extra or {})})])
-
-
-class Land:
-    """A clone of a bare `origin` whose refs/pull/7/head is a commit (or a goal's several) on main; pr-land run as a process or in-process."""
-
-    @staticmethod
-    def build(root: Path) -> None:
-        _, work = origin_and_clone(root, "g@example.com")
-        (work / "tests").mkdir()
-        (work / "tests" / "budget.py").write_text(BUDGET_FILE.read_text(encoding="utf-8"))  # main holds the budgets the landing reads
-        (work / "pyproject.toml").write_text(MAIN_PYPROJECT)  # ... and the pytest settings
-        git(["add", "tests/budget.py", "pyproject.toml"], work)
-        git(["commit", "-q", "-m", "init: the budgets"], work)
-        git(["push", "-q", "origin", "main"], work)
-        (root / "sha").write_text(push_head(work))
-
-    def __init__(self, tmp_path: Path, template: Path, inproc: bool = False):
-        self.stub, self.inproc = Stub(tmp_path), inproc
-        self.stub.set_issue(body=issue_body(decided=DECIDED))  # the landing reads the goal's Decided lines again
-        self.stub.diff.write_text("src/loom/core/loop.py\ntests/test_core_loop.py\n")
-        self.origin, self.work = copy_sandbox(template, tmp_path)
-        self.uv = tmp_path / "uv-stub"
-        self.uv_log = tmp_path / "uv.log"
-        if not inproc:
-            self.uv.write_text(UV_STUB)
-            self.uv.chmod(0o755)
-            self.uv_log.write_text("")
-        self.tmpdir = tmp_path / "tmp"
-        self.tmpdir.mkdir()
-        self.sha = (template / "sha").read_text()
-        self.memory: Memory | None = None
-        self.set_view()
-
-    def push_head(self, fail=False, name=None, content="x\n", extra=None, subject="feat(#7): thing"):
-        self.sha = push_head(self.work, fail, name, content, extra, subject)
-        self.set_view()
-
-    def push_goal(self, commits: list[tuple[str, dict[str, str]]]):
-        """The goal's PR: several unit commits, each (subject, files), on main's tip."""
-        self.sha = push_commits(self.work, commits)
-        self.set_view(commits=[{"oid": str(n)} for n, _ in enumerate(commits)])
-
-    def advance_main(self, name="other.txt", content="y\n"):
-        """Land an unrelated commit on origin's main after the PR was cut."""
-        (self.work / name).write_text(content)
-        git(["add", name], self.work)
-        git(["commit", "-q", "-m", "feat(#8): other"], self.work)
-        git(["push", "-q", "origin", "main"], self.work)
-        return git(["rev-parse", "HEAD"], self.work)
-
-    def diff_names(self, *names):
-        self.stub.diff.write_text("".join(n + "\n" for n in names))
-
-    def set_view(self, **overrides):
-        self.stub.view.write_text(json.dumps({**GOOD_VIEW, "headRefOid": self.sha, **overrides}))
-
-    def suite_runs(self) -> list[dict]:
-        if self.inproc:
-            return self.memory.suites if self.memory else []
-        return [json.loads(line) for line in self.uv_log.read_text().splitlines()]
-
-    def env_for(self, env):
-        return clean_env({**self.stub.env(), "UV": str(self.uv), "UV_LOG": str(self.uv_log), "TMPDIR": str(self.tmpdir),
-                          "VIRTUAL_ENV": "/caller/.venv", **(env or {})})
-
-    def run(self, *args, script=None, cwd=None, env=None, outcome=OUTCOME):
-        # `outcome=None` omits --outcome; a caller passing its own wins.
-        if outcome is not None and "--outcome" not in args:
-            args = (*args, "--outcome", outcome)
-        child = self.env_for(env)
-        if self.inproc:
-            self.memory = Memory(self.stub, child, cwd=cwd or self.work, world=getattr(self, "world", None))
-            return run_door(pr_land, args, self.memory)
-        return subprocess.run(["bash", script or str(_REPO_ROOT / "scripts" / "pr-land.sh"), *args], cwd=cwd or self.work,
-                              capture_output=True, text=True, env=child)
-
-
-class ScriptedLand(Land):
-    """The landing with no repository: git is answered from `Scripted` state. Same API as Land, for the tests that do not
-    need git to be real (what holds, flags or lands; the body it writes; the refusals before and around the suite)."""
-
-    def __init__(self, tmp_path: Path):
-        self.stub, self.inproc = Stub(tmp_path), True
-        self.stub.set_issue(body=issue_body(decided=DECIDED))
-        self.stub.diff.write_text("src/loom/core/loop.py\ntests/test_core_loop.py\n")
-        self.world = Scripted(tmp_path)
-        self.world.main_files |= {name: "" for name in tooling_map.mapped_files()}  # the tests the map names are in the tree
-        self.world.main_files["tests/budget.py"] = BUDGET_FILE.read_text(encoding="utf-8")  # the budgets main holds, which the landing reads
-        self.world.main_files["pyproject.toml"] = MAIN_PYPROJECT  # ... and the pytest settings it runs the suite by
-        self.origin, self.work = None, self.world.work
-        self.uv, self.uv_log = tmp_path / "uv-stub", tmp_path / "uv.log"
-        self.tmpdir = tmp_path / "tmp"
-        self.tmpdir.mkdir()
-        self.sha, self.memory = Scripted.SHA, None
-        self.set_view()
-
-    def push_head(self, fail=False, name=None, content="x\n", extra=None, subject="feat(#7): thing"):
-        name = name or ("FAIL" if fail else "change.txt")
-        self.world.pr_files = {name: content, **(extra or {})}
-        self.world.subject = subject
-        self.set_view()
-
-    def push_goal(self, commits: list[tuple[str, dict[str, str]]]):
-        self.world.pr_files = {path: text for _, files in commits for path, text in files.items()}
-        self.world.subject, self.world.pr_count = commits[-1][0], len(commits)
-        self.set_view(commits=[{"oid": str(n)} for n, _ in enumerate(commits)])
-
-    def advance_main(self, name="other.txt", content="y\n"):
-        self.world.main_files[name] = content
-        self.world.gained.append(name)
-        self.world.tip = self.world.fetch_head = "c" * 40
-        return self.world.tip
-
-
-def land_template_for(tmp_path_factory) -> Path:
-    root = tmp_path_factory.mktemp("land-template")
-    Land.build(root)
-    return root
-
-
 def lane_template_for(tmp_path_factory) -> Path:
     root = tmp_path_factory.mktemp("lane-template")
     Lane.build(root)
@@ -1025,4 +781,48 @@ def lane_template_for(tmp_path_factory) -> Path:
 def worktrees(land) -> list[str]:
     out = git(["worktree", "list", "--porcelain"], land.work)
     return [line for line in out.splitlines() if line.startswith("worktree ")]
+
+
+# --- the local landing, on real git: a clone whose main holds what a landing reads, and whose goal branch holds units ---
+BUDGET_SOURCE = "PRODUCT = 'product'\nTOOLING = 'tooling'\nCPU_SECONDS = {PRODUCT: 80.0, TOOLING: 170.0}\n"
+
+
+def commit_file(work: Path, path: str, text: str, message: str) -> str:
+    """One file committed on the clone's current branch; the commit's sha."""
+    (work / path).parent.mkdir(parents=True, exist_ok=True)
+    (work / path).write_text(text)
+    git(["add", path], work)
+    git(["commit", "-q", "-m", message], work)
+    return git(["rev-parse", "HEAD"], work)
+
+
+def unit_message(name: str, why: str = "Why: because.") -> str:
+    """A unit's commit message as the unit door leaves it: the worker's words, then the Unit, Suite and Mutation trailers."""
+    return f"feat(#38): {name}\n\n{why}\nRisk: a wrong guard fails its test.\n\nUnit: {name}\nSuite: 3 passed\nMutation: dropped the guard; test_x failed\n"
+
+
+def add_unit(work: Path, name: str, path: str, text: str = "x\n", why: str = "Why: because.") -> str:
+    """A unit's commit on the goal branch, then the clone back on main: its sha."""
+    git(["checkout", "-q", GOAL], work)
+    sha = commit_file(work, path, text, unit_message(name, why))
+    git(["checkout", "-q", "main"], work)
+    return sha
+
+
+def landing_repo(root: Path) -> tuple[Path, Path]:
+    """A bare origin and its clone, on main: main holds the suite's settings and the budgets (pushed), and the local goal branch
+    holds one unit (`first`, which adds src/a.py). Nothing is pushed after main."""
+    origin, work = origin_and_clone(root, "w@example.com")
+    commit_file(work, "pyproject.toml", MAIN_PYPROJECT, "chore: the suite's settings")
+    commit_file(work, "tests/budget.py", BUDGET_SOURCE, "chore: the budgets")
+    git(["push", "-q", "origin", "main"], work)
+    git(["checkout", "-q", "-b", GOAL], work)
+    commit_file(work, "src/a.py", "x\n", unit_message("first"))
+    git(["checkout", "-q", "main"], work)
+    return origin, work
+
+
+def goal_issue(boxes=(True, True, True), decided=()) -> dict:
+    """The goal issue as `gh issue view --json title,body,labels` answers it (ISSUE_TITLE, the checklist, the Decided lines)."""
+    return {"title": ISSUE_TITLE, "body": issue_body(boxes=boxes, decided=decided), "labels": []}
 

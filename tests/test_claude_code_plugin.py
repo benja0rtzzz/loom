@@ -107,7 +107,7 @@ def test_the_unit_skill_names_a_real_step():
 
     assert "docs/protocols/module-routine.md" in unit and "Never commit or push" in unit
     assert re.search(rf"^## {heading}$", routine, re.M)  # the section the skill names
-    assert re.search(rf"^{number}\. \*\*Worker", routine, re.M)  # and the step in it: the worker's, the one that codes
+    assert re.search(rf"^{number}\. \*\*Coder", routine, re.M)  # and the step in it: the coder's, the one that codes
     assert "gh issue view" in unit and "docs/modules/<lane>.md" in unit and not re.search(r"pytest|worktree|scope", unit)
 
 

@@ -3,7 +3,7 @@
 # contract, the caps and the verbs live (that file's head states the contract; this script with no
 # arguments prints the usage). Raw tracker writes are denied by scripts/tracker-guard.sh (deny list +
 # PreToolUse hook, so compound commands and `gh api -f` are covered too), which lets exactly this path
-# through: same layering the commit gate uses (bare `git commit` denied, pr-open.sh allowed). The `gh`
+# through: same layering the commit gate uses (bare `git commit` denied, unit.sh allowed). The `gh`
 # calls tracker.py makes run inside that process, invisible to the guard: it inspects the agent's command
 # string. `GH` (default `gh`) is the gh binary: tests substitute a stub.
 #

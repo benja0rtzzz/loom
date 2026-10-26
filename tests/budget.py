@@ -228,7 +228,7 @@ def _judge_budgets(session, exitstatus):
         return
     counts = {g: sum(1 for item in session.items if group_of(item) == g) for g in GROUPS}
     checked = [g for g in GROUPS if counts[g] >= MIN_ITEMS]
-    # REPORT_ENV (scripts/pr_land.py sets it) asks for the line of a partial run too: the landing records the CPU of the
+    # REPORT_ENV (scripts/land_door.py sets it) asks for the line of a partial run too: the landing records the CPU of the
     # tooling files it ran, which hold fewer than MIN_ITEMS tests. A group below MIN_ITEMS is reported, never judged.
     reported = [g for g in GROUPS if counts[g]] if os.environ.get(REPORT_ENV) else checked
     if not reported:

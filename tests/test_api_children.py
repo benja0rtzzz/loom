@@ -27,6 +27,7 @@ from loom.storage import SqliteStorageBackend, workspace_dir
 from .children_support import child_bundle, parent_bundle, spawn_capability, write_json
 from .test_core_children import RecordingRunner, spawn_reply
 from .test_core_loop import _ScriptedTransport
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 ACTOR = {"actor": {"id": "operator-1", "kind": "human", "authenticated": True}}
 

@@ -26,6 +26,7 @@ from loom.contracts import (
 from loom.storage import ObservationCursor, SqliteStorageBackend
 
 from .support import envelope as _envelope, make_bundle, read_only_storage, reader_client
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 _T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
 

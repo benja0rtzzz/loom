@@ -32,7 +32,7 @@ from typing import NamedTuple, TextIO
 #     bodies, batched per edit (the goal issue's ## Decided); a 4th edit is the maintainer's call.
 #   - it is filed under a theme (`--milestone <theme>`) or, on purpose, outside any (`--no-milestone`): exactly one.
 #   - at most MAX_OPEN_GOALS issues are open at once, repo-wide, so that the goals open together work in separate
-#     areas. There are no comments: text goes in the issue body, or the PR body through the PR doors.
+#     areas. There are no comments: text goes in the issue body, or in the goal commit's message (scripts/land.sh writes it).
 # milestone: a theme, holding as many goals as it needs, its text as MILESTONE_MARKERS says. At most MAX_OPEN_MILESTONES are
 #   open at once. GitHub keeps no edit history for a milestone: no edit cap.
 MAX_TITLE = 60
@@ -43,10 +43,10 @@ MAX_MILESTONE_WORDS = 500
 MAX_OPEN_MILESTONES = 2
 MAX_OPEN_GOALS = 4
 WHY_MIN = 200
-GATES_LABEL = "gates"  # the name pr_open.py reads on a goal
+GATES_LABEL = "gates"  # the name unit_door.py reads on a goal
 GH_TIMEOUT = 60  # seconds a gh call may take: a hung one is killed, never waited for
 
-# A word is a run of ASCII non-whitespace, counted alike by this door, the commit hook and the PR doors
+# A word is a run of ASCII non-whitespace, counted alike by this door, the commit hook and the unit and landing doors
 # (docs/protocols/module-routine.md, Issues and bodies); `str.split` would split on a no-break space too.
 WORD = re.compile(r"[^ \t\n\r\f\v]+")
 
@@ -325,7 +325,7 @@ def schema_entries(text: str) -> list[str]:
 def lint_goal(text: str) -> list[str]:
     """Refuse a goal body that breaks the contract; else return its warnings."""
     check_words(text, MAX_WORDS, "body", """A spec is a goal's Why / Rules that must hold / Checklist / Tricky cases / Never /
-  Done; evidence belongs in a PR body or govlog with a line here.""")
+  Done; evidence belongs in the goal commit's message or govlog with a line here.""")
     check_sections(text)
     check_checklist(text)
     check_sections_state(text)
@@ -850,7 +850,7 @@ def _close_milestone(door: Door, args: list[str]) -> int:
 
 
 def _close(door: Door, args: list[str]) -> int:
-    # A closing rationale would be a comment, and there are none: why a goal is done is its Done and the PRs that covered it.
+    # A closing rationale would be a comment, and there are none: why a goal is done is its Done and the units that covered it.
     if args[:1] == ["milestone"]:
         return _close_milestone(door, args[1:])
     if args[:1] == ["goal"]:
@@ -904,7 +904,7 @@ def _stale(door: Door, args: list[str]) -> int:
 def _comment(door: Door, args: list[str]) -> int:
     raise Refusal("""there are no comments, on an issue or a PR.
   Text goes in the goal issue's body (a finding is a checklist line, a ruling goes in ## Decided),
-  or in the PR's body through scripts/pr-open.sh and scripts/pr-land.sh.""")
+  or in the goal commit's message, which scripts/land.sh writes; evidence goes in scripts/govlog.py.""")
 
 
 VERBS: dict[str, Callable[[Door, list[str]], int]] = {

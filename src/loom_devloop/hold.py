@@ -1,21 +1,19 @@
-"""``hold``: the dev loop's last act is to open the goal's PR and hold it for the maintainer, who merges it.
+"""``hold``: the dev loop's last act is to land the goal on local main, for the maintainer to demo and push.
 
-Loom merges nothing, labels no PR by hand and edits no goal body. Once every checklist line is ticked this handler runs the open door
-(`pr-open.sh <N> --open`), which makes the PR from the goal's branch and the issue, then the land door in its record mode
-(`pr-land.sh <PR> --outcome ... --record --decision-file <f>`), which runs the suite on main plus the goal branch, writes the outcome
-into the PR's body and holds it under the door's own `needs-maintainer` label. The decision file says the maintainer merges it
-squashed. The outcome line's counts are the loop's own, read from the parent's log (the review findings, the bounces, the minutes
-since its first record); the mutation field is `none`, since Loom ran none. A PR already open (a hold that stopped at the second
-door) is held, not opened again. The capability is `human`: the maintainer approves the proposal that runs this.
+Loom pushes nothing and opens no pull request. Once every unit is closed (clean or reviewed clean, and a critical one only after
+the goal's one review has run) this handler runs the landing door (`land.sh <N> --outcome "<line>"`, the goal's issue number),
+which folds the goal branch into one commit, runs the suite on it and moves local main to it on green. The door's line
+`land: landed goal #N as <sha7> on local main; nothing pushed.` is read, and a `landing` record (`records.landing`) of the goal and
+that sha is written to the parent's log, the only thing the loop's `landed` measure counts. A goal already landed is landed again only
+once a unit has published since (a fix after a failed demo is a new unit, then the door again). The outcome line's counts are the
+loop's own, read from the parent's log (`outcome_line`); the mutation field is `none`, since Loom ran none. The capability is `human`:
+the maintainer approves the proposal that runs this.
 """
 
 from __future__ import annotations
 
 import re
-import shutil
-import tempfile
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 
 from . import log, proc, records
@@ -24,13 +22,7 @@ from .proc import DevloopError
 __all__ = ["hold", "outcome_line"]
 
 LAND_TIMEOUT = 3600.0  # the door runs the suite
-_OPENED = re.compile(r"/pull/([0-9]+)")
-_ALREADY = re.compile(r"PR is already open: #([0-9]+) \(open\)")
-DECISION = """Question: Merge goal #{goal}'s PR #{pr}, squashed?
-Context: Every checklist line of goal #{goal} is ticked and the dev loop opened this PR and holds it; the loop merges nothing.
-Options: Merge it squashed after the demo, or leave it open for another unit.
-Recommendation: The maintainer merges it squashed after the demo.
-"""
+_LANDED = re.compile(r"^land: landed goal #([0-9]+) as ([0-9a-f]{7,40}) on local main; nothing pushed\.$", re.MULTILINE)
 
 
 def outcome_line(history: list[dict[str, Any]], now: datetime) -> str:
@@ -45,23 +37,23 @@ def outcome_line(history: list[dict[str, Any]], now: datetime) -> str:
 
 async def hold(goal: int) -> dict[str, Any]:
     root, own = proc.checkout(), log.own()
-    unclosed = {unit: rec["state"] for unit, rec in (await log.states(own)).items() if rec["state"] not in records.CLOSED}
+    history = await log.history(own)
+    reviewed = {r["unit"] for r in history if r["kind"] == records.REVIEW}  # a review record covers its unit (a fixer's unit too)
+    unclosed = {unit: rec["state"] for unit, rec in log.newest(history).items() if not records.closed(rec["state"], unit in reviewed)}
+    late = [unit for unit, state in unclosed.items() if state == records.CRITICAL and reviewed]
+    if late:
+        raise DevloopError(f"goal #{goal} would land {', '.join(late)} unreviewed: each stands critical, published after the goal's review, "
+                           "and no review record covers it (only a fixer's unit, started by a bounce with findings, lands unreviewed after the review)")
     if unclosed:
-        raise DevloopError(f"goal #{goal} is not ready to hold: {', '.join(f'{u} stands {s}' for u, s in unclosed.items())} (a PR is held when every unit is closed)")
-    opened = await proc.run([root / "scripts" / proc.OPEN_DOOR, str(goal), "--open"], cwd=root, timeout=300.0)
-    found = _OPENED.search(opened.out) if opened.code == 0 else _ALREADY.search(opened.err)
-    if found is None:
-        raise DevloopError(f"the open door did not open goal #{goal}'s PR (exit {opened.code}): {(opened.err or opened.out).strip()[-400:]}")
-    pr = found[1]
-    outcome = outcome_line(await log.history(own), datetime.now(timezone.utc))
-    scratch = Path(tempfile.mkdtemp(prefix="devloop-"))
-    try:
-        decision = scratch / "decision.txt"
-        decision.write_text(DECISION.format(goal=goal, pr=pr), encoding="utf-8")
-        landed = await proc.run([root / "scripts" / proc.LAND_DOOR, pr, "--outcome", outcome, "--record", "--decision-file", decision],
-                                cwd=root, timeout=LAND_TIMEOUT)
-    finally:
-        shutil.rmtree(scratch, ignore_errors=True)
-    if landed.code:
-        raise DevloopError(f"PR #{pr} is open but the land door did not record it as held (exit {landed.code}): {(landed.err or landed.out).strip()[-400:]}")
-    return {"goal": goal, "pr": int(pr), "outcome": outcome, "held": True}
+        raise DevloopError(f"goal #{goal} is not ready to land: {', '.join(f'{u} stands {s}' for u, s in unclosed.items())} (a goal lands when every unit is closed)")
+    landed = await log.landed(own, goal)
+    if landed and not any(r["kind"] == records.VERDICT and r["at"] > landed[0]["at"] for r in history):
+        raise DevloopError(f"goal #{goal} already landed as {landed[0]['sha']}, and no unit has published since: there is nothing new to land")
+    outcome = outcome_line(history, datetime.now(timezone.utc))
+    done = await proc.run([root / "scripts" / proc.LAND_DOOR, str(goal), "--outcome", outcome], cwd=root, timeout=LAND_TIMEOUT)
+    found = _LANDED.search(done.out) if done.code == 0 else None
+    if found is None or int(found[1]) != goal:
+        raise DevloopError(f"the land door did not land goal #{goal} (exit {done.code}): {(done.err or done.out).strip()[-400:]}")
+    sha = found[2]
+    await log.post(own, records.landing(goal, sha))
+    return {"goal": goal, "sha": sha, "outcome": outcome, "landed": True}

@@ -301,7 +301,7 @@ def test_pre_commit_session_on_main(scratch_repo, branch, session, code):
 
 def test_pre_commit_contracts_need_no_marker(scratch_repo):
     """Staging src/loom/contracts/ is not refused for want of an approval file: the maintainer approves a schema
-    change entry by entry in the goal's spec, and pr-land.sh holds the PR for their merge (module-routine.md)."""
+    change entry by entry in the goal's spec, and land.sh holds the PR for their merge (module-routine.md)."""
     _stage(scratch_repo, _CONTRACT, "x = 1\n")
     assert not list((scratch_repo / ".git").glob("schema-gate*"))
 

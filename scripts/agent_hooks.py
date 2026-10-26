@@ -82,8 +82,8 @@ def stop(event: dict, manifest: kinds.Manifest) -> dict | None:
 
 
 def goal_stop(event: dict, manifest: kinds.Manifest) -> dict | None:
-    """Block a governor run's Stop while an open unit has an action the governor can take, or the goal has its PR or its demo
-    to come. Only the session a `govlog.py run` marker names is ever held: the maintainer's own sessions and a
+    """Block a governor run's Stop while an open unit has an action the governor can take, or the goal has its review, its
+    landing or its demo to come. Only the session a `govlog.py run` marker names is ever held: the maintainer's own sessions and a
     subagent (workers) end as they would. The board's rules are govloop.stop_reason's."""
     session = event.get("session_id")
     if event.get("agent_id") or not session:

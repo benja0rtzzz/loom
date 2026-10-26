@@ -29,17 +29,14 @@ what code, hooks or docs already own.
   later, not a rewrite.
 
 ## Review & commit gate
-- Work runs by `docs/protocols/module-routine.md` and ADR 0015: lane workers, one commit
-  per unit on a goal branch, one PR per goal, squash-merged at demo acceptance. A unit
-  lands on its tests alone; code decides which earns one blind review or a plain question
-  for the maintainer (the routine's Landing section).
+- Work runs by `docs/protocols/module-routine.md` and ADR 0015: coders, one local commit per unit on a goal branch, one review at goal end, one commit per goal on local main, pushed after the demo. A unit lands on its tests alone; code decides what asks the maintainer (the routine's step 4).
 - Agents never run `git commit`, `git push`, `gh pr create` or `gh pr merge` raw
   (hooks enforce it) and never write the tracker raw: only the governor writes
   GitHub, through the doors the routine names. Outside the routine: stage, draft,
   hand to the maintainer.
 - `.githooks/commit-msg` enforces the message shape; read it.
 - Bug-hunt norm: code contradicting ADR/contract text is a bug: fix it, add a
-  regression test that fails without the fix, disclose it in the PR body. If the
+  regression test that fails without the fix, disclose it in its commit message. If the
   text's *meaning* is unclear, stop and ask.
 - Tests land in the same commit as the code they cover; never bundle a refactor
   with a feature.

@@ -47,6 +47,8 @@ from loom.storage import SqliteStorageBackend, workspace_dir
 
 from .support import make_bundle, wire
 from .test_core_loop import _ScriptedTransport
+from .parse_cache import parsed_once  # noqa: F401  (a fixture)
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 # What the handlers below were handed, in call order. Module-level because a handler is
 # resolved by dotted import path (`Registry`), so it cannot close over a test's own list.

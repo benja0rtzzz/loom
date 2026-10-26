@@ -1,6 +1,7 @@
 # Loom bundle -- the DEV LOOP, the parent: governs ONE goal (goal 2) by the module routine
 # (docs/protocols/module-routine.md). Workers and reviewers are the two children beside it. Every action passes
-# validate, approve and execute and is an audit row. Loom never merges: holding the goal's PR is its last act.
+# validate, approve and execute and is an audit row. Loom pushes nothing and opens no PR: landing the goal on local main is its last
+# act, and the maintainer pushes after the demo.
 # It reasons through the claude-cli provider (keyless, real inference): this parent on Sonnet, the children on Haiku.
 # Start it from the checkout it works in (the working directory names it, never this file), taps on PATH, its store made once:
 #   uv run --offline python -c "from loom.config import load_bundle as b; from loom.storage import SqliteStorageBackend as S; S(b('tests/bundles/bundle.devloop.yaml')).close()"
@@ -12,17 +13,21 @@ schema_version: v1
 
 goal:
   objectives:
-    # The goal's open Checklist lines reach zero (the GitHub tap counts them), then its PR is held (it carries the hold door's
-    # label; a PR merely open is not held) or the maintainer merged it outside Loom: both are reached once, then the agent is
-    # served and parks. A box unticked later does not wake it; a new bundle revision does.
+    # The goal's open Checklist lines reach zero (the GitHub tap counts them), then the goal lands on local main (the landing door
+    # writes a `landing` record) or the maintainer landed it outside Loom: both are reached once, then the agent is served and parks.
+    # A box unticked later does not wake it; a new bundle revision does.
     lines_done: {condition: "m.open_lines == 0", terminal: true}
-    pr_held: {condition: "m.held_prs >= 1 || m.merged_prs >= 1", terminal: true}
+    landed: {condition: "m.landed >= 1", terminal: true}
   evaluate_every: 5m
 
 measures:
   open_lines: {aggregation: latest, field: fields.checklist_open, filter: "type == 'issue' && fields.number == 2"}
-  held_prs: {aggregation: count, filter: "type == 'pull_request' && fields.head_ref.startsWith('goal/2-') && fields.labels.exists(l, l == 'needs-maintainer')", default: 0}
-  merged_prs: {aggregation: count, filter: "type == 'pull_request' && fields.head_ref.startsWith('goal/2-') && fields.merged", default: 0}
+  landed: {aggregation: count, filter: "type == 'landing' && fields.goal == 2", default: 0}
+  # When the goal last landed, and each unit's newest verdict (a publish): a unit published since the landing is what lets hold land it again.
+  landed_at: {aggregation: latest, field: fields.at, filter: "type == 'landing' && fields.goal == 2", default: 0}
+  verdict_at: {aggregation: latest, field: fields.at, group_by: fields.unit, filter: "type == 'verdict'"}
+  # The goal's one review (ADR 0015 rule 2): every review record the reviewer wrote, one per critical unit. Zero until it has run.
+  reviews: {aggregation: count, filter: "type == 'review'", default: 0}
   red_files: {aggregation: count, filter: "type == 'suite_run' && (fields.failed > 0 || fields.errors > 0)", default: 0}
   # Where each unit stands (src/loom_devloop/records.py): the newest of its claim, report, verdict and review records. A unit
   # a worker or reviewer holds stands working or reviewing, and is offered nothing. `waiting` counts a unit's usage limit until it lifts.
@@ -36,15 +41,15 @@ measures:
 
 behavior:
   directive: >-
-    You govern goal 2 by the module routine: start a worker for a unit of open checklist lines, publish what a worker
-    reported, review only what a verdict calls for, bounce confirmed findings to the live worker, hold the goal's PR.
+    You govern goal 2 by the module routine: start workers for open checklist lines, publish what they report, review the
+    goal once at its end, bounce each confirmed finding to a fresh fixer, land the goal when every unit is closed.
   principles:
     - "A unit is a few open checklist lines of one lane. Its branch is <lane>/2-<slug> (lower case), its worktree the same name with the slash a dash, and the worktree is the spawn's tag."
     - "The lanes are the documents of docs/modules: api, connectors, harness, io, persistence, safety, schema. Pick the lane whose scope holds the change."
-    - "Read m.unit_state before you act: start a worker only for lines no unit covers; publish when a unit stands reported; review when one stands needs_review; bounce one that stands refused, outside, failed, limit or reviewed_findings."
-    - "A unit that stands working or reviewing is in a child's hands: leave it. A unit gets one review, and stands fixed after its fix."
-    - "A bounce hands the worker the unit's lines (m.unit_lines) and only the findings you confirm (m.findings; a refusal's or failure's m.reasons counts too). An empty list resumes a unit that hit a usage limit."
-    - "Never merge, push, tick a box or edit the goal yourself: the capabilities are all there is."
+    - "Read m.unit_state first: start a worker only for uncovered lines; publish a reported unit; bounce refused, outside, failed, limit or reviewed_findings units; review once (m.reviews == 0)."
+    - "A unit standing working or reviewing is in a child's hands: leave it. Nothing reviews a unit alone: a published unit stands clean or critical until the goal's one review."
+    - "A bounce starts a fresh worker: a new tag (the unit's slug with -fix<N>), m.unit_lines and only the findings you confirm (m.findings; m.reasons too). Never resume the old worker; an empty list resumes a usage limit."
+    - "Never push, tick a box or edit the goal yourself: the capabilities are all there is."
 
 adapters:
   - name: github
@@ -53,10 +58,9 @@ adapters:
     trigger: {mode: poll}
     options: {command: ["loom-tap-github", "--repo", "benja0rtzzz/loom"]}
     streams:
-      # Stamped when read, not when GitHub changed them: the model's recent context then holds the issue's lines and the PRs whatever a
+      # Stamped when read, not when GitHub changed them: the model's recent context then holds the issue's lines whatever a
       # worker's session events have piled up since.
       issues: {normalize: {mode: passthrough, type: issue, identity: {strategy: natural_key, key: ["$.number"]}}}
-      pull_requests: {normalize: {mode: passthrough, type: pull_request, identity: {strategy: natural_key, key: ["$.number"]}}}
   - name: git
     transport: singer
     trigger: {mode: poll}
@@ -119,11 +123,12 @@ capabilities:
       required: [goal]
       additionalProperties: false
     handler: loom_devloop.publish:publish
-  # A review is the reviewer's, and only where a stored verdict says `review: needed`: this condition is the code that decides it.
+  # The goal's one review, at its end (ADR 0015 rule 2): every line is ticked, every unit stands clean or critical, some unit is critical,
+  # and no review has run (`reviews` counts the review records, so this condition cannot fire twice). The reviewer takes the critical units.
   - method: review
     risk: mutating
     approval: auto
-    condition: "m.unit_state.exists(u, m.unit_state[u] == 'needs_review')"
+    condition: "m.unit_state.exists(u, m.unit_state[u] == 'critical') && m.open_lines == 0 && m.reviews == 0 && m.unit_state.all(u, m.unit_state[u] in ['clean', 'critical'])"
     params_schema:
       type: object
       properties:
@@ -159,14 +164,15 @@ capabilities:
             additionalProperties: false
       required: [child, tag, task]
       additionalProperties: false
-    handler: loom.tools.children:hand_to_child
-  # A decision for the maintainer: it waits for a human. It is offered when every line is ticked and every unit is closed (none
-  # reported, refused, in flight, under findings or failed), the suite is green, and the goal's PR is not yet held or merged: one
-  # open but not held (the second door failed) is held by the same capability.
+    handler: loom.tools.children:spawn_child
+  # A decision for the maintainer: it waits for a human. It is offered when every line is ticked, every unit is closed (clean, reviewed
+  # clean, or critical once the goal's review has run: a fixer's commit is never reviewed again), and the suite is green. It lands the goal
+  # on local main; a fix after a failed demo is a new unit, and the same capability lands again (a landed goal is offered only once a
+  # unit has published since its landing).
   - method: hold
     risk: dangerous
     approval: human
-    condition: "m.open_lines == 0 && m.unit_state.all(u, m.unit_state[u] in ['clean', 'reviewed_clean', 'fixed']) && m.held_prs == 0 && m.merged_prs == 0 && m.red_files == 0"
+    condition: "m.open_lines == 0 && m.red_files == 0 && (m.landed == 0 || m.verdict_at.exists(u, m.verdict_at[u] > m.landed_at)) && m.unit_state.all(u, m.unit_state[u] in ['clean', 'reviewed_clean'] || (m.unit_state[u] == 'critical' && m.reviews >= 1))"
     params_schema:
       type: object
       properties: {goal: {const: 2}}

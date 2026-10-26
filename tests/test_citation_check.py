@@ -179,22 +179,51 @@ def _flagged(path: str, text: str) -> list[str]:
     return [lines[n - 1] for n, _ in check.scan(path, text)]
 
 
-def with_goals(text: str) -> str:
-    """The README `text` with a goal on each of its two index lines (`#2 (open)`, then `#1 (open)`), whatever they list now."""
-    goals = iter(["#2 (open)", "#1 (open)"])
-    return "\n".join(line.rsplit(" — ", 1)[0] + " — " + next(goals) if check.INDEX_LINE.match(line) else line
-                     for line in text.split("\n"))
-
-
 def test_the_real_index_passes_the_hook():
-    """The real README with goals listed passes the hook and is refused in any other file, so the allowance is at work."""
+    """The real README, goals and all, passes the hook and is refused in any other file, so the allowance is at work."""
     text = (_ROOT / README).read_text(encoding="utf-8")
     assert sum(1 for line in text.split("\n") if check.INDEX_LINE.match(line)) == 2
-    text = with_goals(text)
     goals = [line for line in text.split("\n") if check.INDEX_LINE.match(line) and "#" in line]
-    assert len(goals) == 2
+    assert len(goals) == 2, "each milestone lists its goals"
     assert _flagged(README, text) == []
     assert _flagged("docs/x.md", text) == goals
+
+
+LEGACY_GOAL = "1"  # goal 1 landed as `feat(#1): ...`, before a goal's one commit was titled `goal(#N): ...`
+
+
+def _landed() -> set[str]:
+    """The goals whose landing commit the history holds."""
+    log = subprocess.run(["git", "log", "--format=%s"], cwd=_ROOT, capture_output=True, text=True).stdout.split("\n")
+    return {n for header in log for n in re.findall(r"^goal\(#(\d+)\):", header)} | {n for header in log for n in re.findall(r"^feat\(#(\d+)\):", header) if n == LEGACY_GOAL}
+
+
+def _index() -> str:
+    return "\n".join(line for line in (_ROOT / README).read_text(encoding="utf-8").split("\n") if check.INDEX_LINE.match(line))
+
+
+def _states(index: str, landed: set[str]) -> list[str]:
+    """Where the index and the history disagree: a goal is `(done)` exactly when its landing commit is in the history."""
+    done, still = (set(re.findall(rf"#(\d+) \({state}\)", index)) for state in ("done", "open"))
+    return ([f"#{n} is listed (done) with no landing commit" for n in sorted(done - landed)] + [f"#{n} is listed (open) and landed" for n in sorted(still & landed)]
+            + [f"#{n} landed and is not listed" for n in sorted(landed - done - still)])
+
+
+def test_the_index_states_agree_with_history():
+    landed = _landed()
+    assert landed, "git log names no landed goal: it is broken here"
+    assert _states(_index(), landed) == []
+
+
+def test_a_flipped_index_state_is_found():
+    """Each goal of the real index, flipped between open and done, or left out when done, is a disagreement."""
+    landed, index = _landed(), _index() + "\n- **Next** — open — #0 (open)"  # every real goal may be done: an unlanded one keeps the open flip tried
+    goals = re.findall(r"#\d+ \((?:open|done)\)", index)
+    assert goals and any("(done)" in g for g in goals) and any("(open)" in g for g in goals)
+    for goal in goals:
+        flipped = goal.replace("(done)", "(open)") if "(done)" in goal else goal.replace("(open)", "(done)")
+        assert _states(index.replace(goal, flipped), landed), f"{goal} flipped passes"
+        assert "(open)" in goal or _states(index.replace(goal, ""), landed), f"{goal} left out passes"
 
 
 @pytest.mark.parametrize("line", [

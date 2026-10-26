@@ -73,10 +73,20 @@ class HttpChatTransport(ChatTransport):
 
         # A provider HTTP response body is the boundary (CLAUDE.md "tolerate at the
         # boundary"); a malformed one is loud (TransportError), never coerced.
+        data: Any = None
         try:
             data = response.json()
-            text = data["choices"][0]["message"]["content"]
+            choice = data["choices"][0]
+            # A choice that ended in error is one, whatever content it carries.
+            if isinstance(choice, dict) and choice.get("error"):
+                raise self._provider_error(choice["error"])
+            text = choice["message"]["content"]
         except (ValueError, LookupError, TypeError) as exc:
+            # A provider can answer 200 with its error where ``choices`` belong
+            # (OpenRouter does); its own words, worded as the >=400 branch, so a
+            # limit reads as one to whoever reads the message.
+            if isinstance(data, dict) and data.get("error"):
+                raise self._provider_error(data["error"]) from exc
             raise TransportError(
                 f"malformed chat-completions response from {self.endpoint}: {exc}"
             ) from exc
@@ -95,6 +105,17 @@ class HttpChatTransport(ChatTransport):
             if isinstance(usage, dict)
             else None,
             raw=data,
+        )
+
+    def _provider_error(self, error: Any) -> TransportError:
+        # Worded by the error's code, else its type, else "an error"; a bare number is the code.
+        if isinstance(error, int):
+            error = {"code": error}
+        fields = error if isinstance(error, dict) else {"message": error}
+        label = fields.get("code") or fields.get("type") or "an error"
+        return TransportError(
+            f"chat request to {self.endpoint} returned {label}: "
+            f"{str(fields.get('message') or fields)[:500]}"
         )
 
     async def aclose(self) -> None:

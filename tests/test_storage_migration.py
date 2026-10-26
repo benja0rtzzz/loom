@@ -27,6 +27,8 @@ from loom.contracts import Bundle
 from loom.storage import ObjectiveStatus, SkipRecord, SqliteStorageBackend, StatusRecord
 from loom.storage import sqlite_backend
 
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
+
 # The audit_ledger DDL every store was created with before version 1 — a fixture of
 # history, deliberately not derived from the live module.
 _PRE_106_LEDGER_DDL = """

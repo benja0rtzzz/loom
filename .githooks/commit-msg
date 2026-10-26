@@ -8,10 +8,6 @@ a brief, a journal, a session — disposed by design, a reference becomes a
 dangling pointer). `Watch:`/`Tests:` lines warn, not block. A commit that
 stages docs/decisions/ states its reason in an `ADR:` line (grammar below).
 
-Composes with, does not replace, the Claude-level guard in
-.claude/settings.json that denies the `git commit` Bash invocation for
-agents outright — this hook enforces message shape at the git layer.
-
 Python, not bash: runs under the system `python3` on PATH (a git hook fires
 outside any `uv run` virtualenv), so it is deliberately stdlib-only,
 Python 3.9+. Merge commits are exempt.
@@ -24,7 +20,7 @@ import subprocess
 import sys
 
 _MAX_BODY_WORDS = 120
-# A word is a run of ASCII non-whitespace: the definition scripts/pr_door.py shares with
+# A word is a run of ASCII non-whitespace: the definition scripts/door.py shares with
 # `LC_ALL=C wc -w`. str.split would also split on Unicode spaces, and wc on the locale's.
 _WORD = re.compile(r"[^ \t\n\r\f\v]+")
 # The line git cuts an editor session's message at (`commit -v`). Git matches the whole line: the same text

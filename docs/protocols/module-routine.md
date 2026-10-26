@@ -2,25 +2,22 @@
 
 The maintainer approves a goal's spec, ratifies ADRs, watches its demo and reads one plain
 report; tests and mechanical gates sit between, and the maintainer judges direction, never
-code (ADR 0015). Workers code in unit worktrees and stage; only the governor writes GitHub. A
-goal has one branch and one PR: each unit is **one commit** on it covering
-checklist lines of its goal issue, and the PR, opened when every line is ticked, is
-squash-merged at demo acceptance into one commit. Binding with this file: CLAUDE.md and `judge-protocol.md`.
+code (ADR 0015). Coders code in unit worktrees and stage; only the governor runs the doors. A goal has one local branch: each unit is **one commit** on it, and landing folds them into one commit on local main, which the maintainer pushes after the demo. Binding with this file: CLAUDE.md and `judge-protocol.md`.
 
 ## Roles
 
 | Class | Who | Holds |
 |---|---|---|
 | Maintainer | human | per goal: spec approval (a schema change included), the demo and its one plain report; every decision question, restricted lanes, critical questions, ADR ratification |
-| Governor | main session (Opus) | the goal issue, spawning, publishing, verification, triggered reviews, opening the goal PR and landing it at demo acceptance |
-| Module worker | `loom-module-worker` (Sonnet 5.5; Haiku for mechanical units) | checklist lines → a staged change and its commit message, in the worktree made for its unit |
+| Governor | main session (Opus) | the goal issue, spawning, publishing, the goal's one review and its fixes, landing the goal commit on local main |
+| Coder | `loom-module-worker` (Haiku) | checklist lines → a staged change and its commit message, in the worktree made for its unit; a fix the review confirmed |
+| Reviewer | `loom-judge` (Sonnet, medium effort) | the goal's critical parts, once, at its end; flags only |
 
 ## Lanes
 
 One goal file per module (`docs/modules/<lane>.md`) names its goal and scope: an area, not a
 limit on workers. A lane owns no worktree: the governor makes one per unit (`git worktree add -b
-<lane>/<N>-<slug> .claude/worktrees/<unit> <base>`, the goal branch's tip, or origin/main for a
-goal's first unit) and it goes when the unit lands. Paths outside every lane's scope are the
+<lane>/<N>-<slug> .claude/worktrees/<unit> <base>`, the goal branch's tip, or local main for a goal's first unit) and it goes when the unit lands. Paths outside every lane's scope are the
 governor's. A wave runs as many workers as the budget breaker allows (`goal-loop.md`), split by
 files: units of one goal that must share a file publish in turn, the later restaging onto the goal
 branch's tip, and goals open together never share files.
@@ -38,22 +35,19 @@ keep it. `docs/modules/README.md` indexes them.
 - **One goal issue per goal, the only issue kind:** the spec, in the shape under Issues and
   bodies. The maintainer approves it before any worker spawns (a `contracts/` change
   rendered with `scripts/render-schema.py` included) and closes it at demo acceptance.
-- **A unit covers some of its goal's checklist lines** (`pr-open.sh --covers`): the
-  commit header `type(#N)` names the issue and the goal PR says `Refs #N`, never
-  `Closes`. A lane boundary never splits a line: the governor authorizes the
-  cross-lane edits in the same commit, as a ruling (Issues and bodies). No line count
-  caps a unit, and one reviewer reads it whatever its size (The unit flow). A goal's units
+- **A unit covers some of its goal's checklist lines** (`unit.sh --covers`): the commit header `type(#N)` names the issue and the goal commit says `Refs #N`, never `Closes`. A lane boundary never splits a line: the governor authorizes the
+  cross-lane edits in the same commit, as a ruling (Issues and bodies). No line count caps a unit (The unit flow). A goal's units
   cannot touch how we work: gate changes come only from
-  a goal opened for them, and `pr-open.sh` refuses the rest. That goal carries the `gates`
+  a goal opened for them, and `unit.sh` refuses the rest. That goal carries the `gates`
   label, which the governor sets when it files the goal (`tracker.sh create goal … --label gates`)
   and only the maintainer adds later. A goal whose spec changes the schema is filed with it too.
-- **Findings and follow-ups are checklist lines on the goal issue**, never issues; there is no tracker.
-- **Governor docs batch per conversation** into one unit of a goal; trivial doc
+- **Findings and follow-ups are checklist lines on the goal issue**, never issues.
+- **Governor docs batch per conversation** into one unit; trivial doc
   fixes ride along with the next related unit.
 
 ## Issues and bodies
 
-`scripts/tracker.sh` and the two PR doors refuse a breach, `scripts/tracker-guard.sh` denies the
+`scripts/tracker.sh` and the doors refuse a breach, `scripts/tracker-guard.sh` denies the
 raw writes, and `tests/test_goal_docs.py` keeps these numbers in step with the scripts' constants.
 
 The delete fence (`scripts/path_guard.py`) is a seatbelt for a subagent's common accidents.
@@ -71,22 +65,16 @@ maintainer turns on in their own settings; no agent changes its own permissions.
   `## Schema`, since the schema doc's gate test is how we work). `tracker.sh` refuses a body
   missing a section or a checklist line without its proof, and schema entries without the `gates`
   label, at filing or added by an edit.
-- **No comments**, on an issue or a PR: the doors and the guard refuse one. Evidence goes
-  in a PR body or `scripts/govlog.py`.
+- **No comments** on an issue: the doors and the guard refuse one. Evidence goes in the goal commit's message or `scripts/govlog.py`.
 - **Word caps** live in the scripts: `MAX_MILESTONE_WORDS` (a milestone's description,
-  `tracker.py`); `MAX_WRITTEN_WORDS` (a unit's written parts, `pr_open.py`);
-  `_MAX_BODY_WORDS` (a commit body, `commit-msg`). The decision file
-  `pr-land.sh` takes with `--record` has its own cap, `MAX_DECISION_WORDS` (300 words), outside
-  the written parts. A word is a run of ASCII non-whitespace, counted alike by hook and
+  `tracker.py`); `MAX_WRITTEN_WORDS` (a unit's written parts, `unit_door.py`);
+  `_MAX_BODY_WORDS` (a commit body, `commit-msg`).  A word is a run of ASCII non-whitespace, counted alike by hook and
   doors; markdown tokens count.
 - **Rulings live in issue and log.** A goal-level ruling goes into the goal issue's
-  `## Decided`, a governor's own into `scripts/govlog.py`. One edit carries every pending ruling: one
-  given by message waits for the next edit, and the judge is spawned after it. A 4th
+  `## Decided`, a governor's own into `scripts/govlog.py`. One edit carries every pending ruling: one given by message waits for the next edit, and the review is spawned after it. A 4th
   body edit is the maintainer's call: raise the cap or split the goal.
-- **The goal PR's body is generated** when it opens (`pr-open.sh <N> --open`, `scripts/pr_open.py`:
-  none per unit); `pr-land.sh` rereads the issue's `## Decided`, fills `## Decision` and the
-  Verified line; it is main's one commit message. After it opens no unit is published; an `--amend` leaves it alone. At most 3
-  edits; `pr-land.sh` spends one.
+- **The goal commit's message is generated** by `land.sh` from the issue: `Refs #N`, what Loom
+  now does, `## Decided`, `## Decision` and `## Verified`. There are no PR bodies.
 - Read edit counts with `scripts/tracker.sh edits <number>`.
 
 ## Questions: critical or decided
@@ -108,10 +96,7 @@ decides a mechanism and says so. A ruling never edits an ADR or a protocol file.
 A question to the maintainer is plain words a non-coder answers yes or no, with its trade-off and
 a recommendation, and names no path, file, function, flag, constant or command. A question whose
 answer changes decision text or this routine carries the new words, so a decision and its wording
-are asked once and the same words never again (the landing's hold on them is answered by the
-merge). A step only the maintainer can take (a merge, a deletion, an install, a settings or
-sandbox change) is one ready command in its own block; a merge carries the full head SHA read at
-that moment.
+are asked once and the same words never again. A step only the maintainer can take (a push, a deletion, an install, a settings or sandbox change) is one ready command in its own block.
 
 ## Sittings and runs
 
@@ -131,29 +116,29 @@ the governor struck. `review --for maintainer` is the sitting's brief, and `govl
 The same file holds each worker's resume checkpoint, the `units` table: a worker
 runs `govlog.py unit set <unit> ...` after every step, and `unit close`
 ends a row, `unit drop` one never published. A row is disposable: the work
-lives on the branch and worktree. `goal-loop.md` holds the rest of a run.
+lives on the branch and worktree.
 
 ## The unit flow
 
 1. **Goal ready.** The governor files the goal issue (`tracker.sh create goal`);
-   the maintainer approves it before anything spawns. The issue body IS the brief: a worker
+   the maintainer approves it before anything spawns. The issue body IS the brief: a coder
    gets the issue number and its checklist lines. A meaning left open means it is not ready.
-2. **Worker,** in its unit worktree, on `<lane>/<N>-<slug>` (N is the goal issue), branched from the
-   goal branch's tip: code and tests in one change; the test files that cover it green (`uv run --offline pytest -q
-   <files>`): the files it edits under `tests/` plus the tests of each source or script file it
-   edits (`tests/test_<module>*.py`, or those that run the script), or the product group when it
-   has none of those; never the full suite, which the landing runs once (step 4);
-   the pre-publish checks; stage; the commit message in a file outside the tree. Report
-   and stop: a worker writes no GitHub. The governor publishes with `scripts/pr-open.sh <N>
-   --covers "<checklist line>" --suite "<result>" --mutation "<what you broke, and the
-   test that failed>" --msg-file <f>`. That commits the change as the unit's one commit, puts it
-   on the goal branch's tip (`goal/<N>-<slug>`, the title in kebab case, made from main by the goal's
-   first publish; a conflict refuses and the unit bounces), pushes the branch, ticks the covered lines (a box-only edit,
-   exempt from the edit cap) and prints the unit's verdict, `review: none` or `review: needed — <reasons>`,
-   then a line per decision question. The governor records the unit (`govlog.py unit set <unit> --status
-   published --head-sha <sha> --review needed|none`). The door refuses a header the diff contradicts
-   (`kinds.toml` decides) and a unit that touches how we work, unless the goal carries the `gates`
-   label. Each pre-publish check is a recurring bounce:
+2. **Coder** (Haiku), in its unit worktree on `<lane>/<N>-<slug>`, branched from the goal branch's
+   tip: one well-scoped change (a unit too large is split), code and tests together; the test files
+   that cover it green (`uv run --offline pytest -q <files>`): the files it edits under `tests/` plus
+   the tests of each source or script file it edits, or the product group when it has none of those;
+   never the full suite, which the landing runs once (step 4); the pre-publish checks; stage; the
+   commit message in a file outside the tree. Report and stop: a coder writes no GitHub. The governor
+   publishes with `scripts/unit.sh <N> --covers "<checklist line>" --suite "<result>" --mutation
+   "<what you broke, and the test that failed>" --msg-file <f>`. That commits the change as the unit's
+   one commit on the tip of the goal's local branch (`goal/<N>-<slug>`, the title in kebab case, made
+   from main by the first unit; a conflict refuses and the unit bounces), ticks the covered lines (a
+   box-only edit, exempt from the edit cap) and prints `critical: none` or `critical: <reasons>`, then
+   a line per decision question. Nothing reaches origin. The governor records the unit (`govlog.py
+   unit set <unit> --status published --head-sha <sha>`) and closes it once its test and mutation
+   check out. The door refuses a header the diff contradicts (`kinds.toml` decides) and a unit that
+   touches how we work, unless the goal carries the `gates` label. Each pre-publish check is a
+   recurring bounce:
    - a change a person sees (the viewer, any page) is opened in a real browser
      with realistic data: nothing in the Scope missing, nothing overflowing;
    - rows another process reads together are written in one transaction;
@@ -162,9 +147,10 @@ lives on the branch and worktree. `goal-loop.md` holds the rest of a run.
 
    A command a guard refuses, or a gate that blocks the change, is a stop-and-report,
    never a substitution.
-3. **Governor verifies** the verdict. `review: none`: the unit stands on its tests, the one that
-   fails without it and the mutation it kills. `review: needed`: a **review trigger** fired, and
-   `loom-judge` runs blind over that unit's commit, once (`judge-protocol.md`):
+3. **Review, once, at the goal's end.** When every checklist line is ticked and every unit is
+   closed, the governor picks the critical parts: what `scripts/danger.py outcome --base main --head
+   <the goal branch>` flags, and the files the scope makes likeliest to need fixing. A **review
+   trigger** is one of:
    - the schema: a path of `src/loom/contracts/`, checked against the entries the spec approved;
    - referee code: how we work except its prose and its caps (scripts, hooks, `.claude/`,
      `kinds.toml`, gate tests and their helpers, the files that decide what the suite runs), or a
@@ -178,45 +164,33 @@ lives on the branch and worktree. `goal-loop.md` holds the rest of a run.
      no change; a new case never fires it), a module-level skip added, or an ADR citation taken
      out of code.
 
-   The governor hands the reviewer the reasons, with `scripts/danger.py outcome --base <the unit's
-   parent> --head <the unit's commit>` (no suite, no Outcome line; a changed or removed test case
-   shows there): one reviewer per unit, whatever its size, reading the diff and the checklist
-   lines it covers. It posts nothing; a finding the governor confirms, or a break, bounces
-   to the same worker, which stages the fix, and the governor republishes with `pr-open.sh <N> --amend`
-   (the unit's commit is replaced, the later ones stay). A unit gets one review, never a re-review:
-   after a bounce the governor checks each fix's named test and mutation. A unit that needs a
-   review stays `published` until the governor records its outcome (`unit set <unit> --review clean`,
-   or `--review bounced --status bounced`; a republished fix is `--status published --head-sha <the
-   fix>`), and `unit close` ends it. The governor counts the findings it
-   confirmed into the outcome as `findings=`, and breaks something the worker did not. It amends itself,
-   from the unit's worktree, only when the fix is about 15 lines or fewer, makes no design choice
-   and touches no path of a class in `scripts/danger.py`, and `scripts/govlog.py` records it.
+   One `loom-judge` (Sonnet, medium effort) reads those parts blind (`judge-protocol.md`), flags,
+   and edits and posts nothing. Each finding the governor confirms goes to a fresh coder (Haiku) as
+   well-scoped units, published like any other; nothing is reviewed twice: the governor checks each
+   fix's named test and mutation. The governor fixes itself only when a fix is about 15 lines or fewer,
+   makes no design choice and touches no path of a class in `scripts/danger.py`, and `scripts/govlog.py`
+   records it.
 4. **Landing** is decided by code alone, from what the goal's units touch.
-   - **Open:** once every checklist line is ticked and every unit closed, `scripts/pr-open.sh <N>
-     --open` opens the goal PR (refused while a line is unticked); it always says `Refs #N`, and the
-     maintainer's demo runs on its branch. `govlog.py unit pr --goal <N> --pr <PR>` records it.
    - **Ask:** a decision question is one plain sentence a non-coder can answer yes or no, like
      "raises the tooling budget from 170 s to 200 s". Code asks one for: decision text, the words of
      `DESIGN.md`, `docs/decisions/`, `connectors/CLAUDE.md` or the charters
      `connectors/adapters/CHARTER.md` and `connectors/providers/CHARTER.md`; how we work, in prose; a cap or budget
      raised, named with old and new; new access (credentials, scopes, signing), said as what Loom
-     can now reach. `pr-land.sh` holds a goal PR with one open under `needs-maintainer`, the only label
-     it sets: the questions reach the maintainer in the report, and they merge once they have answered;
-     the governor resolves no hold. `--record` also holds a PR the governor distrusts
-     (`--decision-file <f>`: Question, Context, Options, Recommendation).
-   - **Land,** at demo acceptance: `scripts/pr-land.sh <PR> --outcome "<line>"` runs the product tests
-     (those not marked `tooling`) on main plus the goal branch, and of the tooling tests the files
-     `scripts/tooling_map.py` maps to what changed (`tests/test_tooling_map.py` keeps the map complete),
-     plus each connector member the goal touches: the
-     suite's one run per goal (the product group always, the tooling group when the goal touches
-     what it covers); goal end runs the tooling group once more. The suite lock stays shared on
-     purpose, so that CPU measure is honest: a worker or reviewer never points `LOOM_SUITE_LOCK`
-     elsewhere. It also refuses while the main checkout is unclean or its referee files differ from
-     origin/main (hooks and doors run from that checkout). It writes the outcome into the PR body,
-     prints the review triggers and any group over its CPU share, labels nothing, and squash-merges
-     the body under the PR's title, pinned to the head SHA; the goal's branch stays. A hold merges
-     nothing: its description goes to a file beside the governor log, with the maintainer's ready
-     `gh pr merge` printed. Then pull main and add follow-ups.
+     can now reach. The landing prints each and the goal commit's `## Decision` carries them; the
+     maintainer answers them at the demo, before pushing.
+   - **Land:** `scripts/land.sh <N> --outcome "<line>"` refuses while a line is unticked, the main
+     checkout is unclean or off main, or main has moved past the goal's fork. It folds the goal branch
+     into one commit (`goal(#N): <title>`, `Refs #N`, what Loom now does, `## Decided`, `## Decision`,
+     `## Verified`) and runs on it the product tests (those not marked `tooling`), and of the tooling
+     tests the files `scripts/tooling_map.py` maps to what changed (`tests/test_tooling_map.py` keeps
+     the map complete), plus each connector member the goal touches: the suite's one run per goal; goal
+     end runs the tooling group once more. The suite lock stays shared on purpose, so that CPU measure is
+     honest: a coder or reviewer never points `LOOM_SUITE_LOCK` elsewhere. Green, it moves local main to
+     that commit, prints any group over its CPU share, and pushes nothing.
+   - **Demo, then push:** the demo runs on local main. Accepted, the maintainer pushes; if not, a fix is
+     a unit like any other and `land.sh <N>` again replaces the unpushed commit. Once origin holds
+     it, a follow-up is a new goal. Once pushed, `land.sh <N> --finish` removes the goal's branch and
+     leftover units and refuses until the push is seen.
 
 ## Authority and harm
 
@@ -239,16 +213,15 @@ decision question as its one sentence (or a recorded Question, Context as plain 
 Options with cost, Recommendation), what the reviews found, then what the loop learned.
 A critical stop, or every running unit blocked on a question, goes out at once.
 
-Every goal ends with one structured line, which `pr-land.sh` writes into the PR
-body (`--record` too), so outcomes are queried, not reconstructed from prose:
+Every goal ends with one structured line `land.sh` writes into the goal commit's message, so outcomes are queried, not reconstructed from prose:
 
 ```
 Outcome: findings=0 bounces=1 mutation=killed fixes=- minutes=95
 ```
 
-`findings` is the judge's missing-proof items the governor confirmed; `mutation` is the
+`findings` is the review's missing-proof items the governor confirmed; `mutation` is the
 governor's breaks-when-broken result (`killed`, `survived`, or `none` when not run);
-`fixes` is the earlier PR this one repairs, or `-`; `minutes` runs from the first worker spawn to
+`fixes` is the earlier goal this one repairs, or `-`; `minutes` runs from the first worker spawn to
 landing. The landing adds ` tooling=<s> product=<s>` to the line it writes: each group's CPU
 from the suite's own `suite:` line, `-` for a group that did not run. The product figure and a
 whole tooling run's are kept beside the governor log for the next landing's delta; a mapped subset's only shows in the line.

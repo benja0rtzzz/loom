@@ -19,6 +19,7 @@ from loom.storage import SqliteStorageBackend
 from .test_api import _bundle
 
 from .support import storage
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 _VIEWER_DIR = Path(__file__).resolve().parents[1] / "clients" / "viewer"
 

@@ -2,10 +2,9 @@
 
 A rule written in prose and again in a script drifts; these checks read the one
 from the other. The routine's "Issues and bodies" numbers are `scripts/tracker.py`'s
-constants, the PR doors spend the same edit cap, the milestone index in the goals README
+constants, the milestone index in the goals README
 lists at most the open goals the routine allows, no document points at a protocol that was retired, the
-goal loop's text (`goal-loop.md`) carries the numbers `scripts/govloop.py` enforces, the
-routine says how a goal lands (one PR per goal, review by risk, decisions for the maintainer: ADR 0015) with the
+goal loop's text (`goal-loop.md`) carries the numbers `scripts/govloop.py` enforces, the routine says how a goal lands (one local commit per goal, one review at its end, decisions for the maintainer: ADR 0015) with the
 review triggers and decision questions `scripts/danger.py` reads, and the judge lists missing proof only.
 """
 from __future__ import annotations
@@ -20,7 +19,8 @@ from pathlib import Path
 import pytest
 
 from . import budget
-from .test_citation_check import check, with_goals  # `.githooks/check-citations`, which holds the one definition of an index line
+from .test_citation_check import check  # `.githooks/check-citations`, which holds the one definition of an index line
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT / "scripts"))
@@ -30,7 +30,7 @@ import govlog  # noqa: E402
 import govloop  # noqa: E402
 import govrun  # noqa: E402
 import kinds  # noqa: E402
-import pr_door  # noqa: E402
+import door  # noqa: E402
 import tracker  # noqa: E402
 import worktrees  # noqa: E402
 _ROUTINE = _ROOT / "docs" / "protocols" / "module-routine.md"
@@ -103,23 +103,14 @@ def test_routine_points_at_the_word_caps():
     set where the routine says, and its number appears nowhere in the section."""
     section = _section(_ROUTINE.read_text(encoding="utf-8"), "Issues and bodies")
     caps = {"MAX_MILESTONE_WORDS": _tracker_const("MAX_MILESTONE_WORDS"),
-            "MAX_WRITTEN_WORDS": _door_const("pr_open.py", "MAX_WRITTEN_WORDS"),
+            "MAX_WRITTEN_WORDS": _door_const("unit_door.py", "MAX_WRITTEN_WORDS"),
             "_MAX_BODY_WORDS": _hook_const("_MAX_BODY_WORDS")}
     for name, number in caps.items():
         assert f"`{name}`" in section, f"the routine does not name {name}"
         assert f"{number} words" not in section, f"the routine restates {name}"
     for name in ("MAX_RULINGS", "MAX_RULING"):  # a ruling is no part of a unit or a body: neither cap is set or named
-        assert f"`{name}`" not in section and name not in (_ROOT / "scripts" / "pr_open.py").read_text(encoding="utf-8"), name
+        assert f"`{name}`" not in section and name not in (_ROOT / "scripts" / "unit_door.py").read_text(encoding="utf-8"), name
     assert "`MAX_MILESTONE_WORDS` (a milestone's description, `tracker.py`)" in section
-
-
-def test_routine_names_the_decision_cap():
-    """The Decision pr-land.sh --record writes has its own cap, named with its number (this test pins it)
-    and outside the PR's written parts, which pr-open.sh counts without it."""
-    section = _section(_ROUTINE.read_text(encoding="utf-8"), "Issues and bodies")
-    words = _door_const("pr_land.py", "MAX_DECISION_WORDS")
-    assert "`MAX_DECISION_WORDS`" in section and f"({words} words), outside the written parts" in section
-    assert "MAX_DECISION_WORDS" not in (_ROOT / "scripts" / "pr_open.py").read_text(encoding="utf-8")
 
 
 def test_one_definition_of_a_word():
@@ -131,23 +122,25 @@ def test_one_definition_of_a_word():
     hook = (_ROOT / ".githooks" / "commit-msg").read_text(encoding="utf-8")
     assert r'_WORD = re.compile(r"[^ \t\n\r\f\v]+")' in hook and ".split()" not in hook.split("def check")[1]
     assert tracker.WORD.pattern == r"[^ \t\n\r\f\v]+", "the tracker door counts a word otherwise than the hook"
-    # The PR doors count in Python, through the one function of pr_door.py: the hook's own pattern.
-    assert pr_door._WORD.pattern == r"[^ \t\n\r\f\v]+"
-    for name in ("pr_open.py", "pr_land.py"):
+    # The PR doors count in Python, through the one function of door.py: the hook's own pattern.
+    assert door._WORD.pattern == r"[^ \t\n\r\f\v]+"
+    for name in ("unit_door.py", "land_door.py"):
         text = (_ROOT / "scripts" / name).read_text(encoding="utf-8")
-        assert "word_count" in text and "wc -w" not in text, f"{name} counts words its own way"
+        assert "wc -w" not in text, f"{name} counts words its own way"
+        # Only a module that counts words is checked for the one function: land_door counts none (no PR bodies), so it has none.
+        assert ("word_count" in text) == (name == "unit_door.py"), f"{name} counts words its own way"
 
 
-def test_a_pr_is_not_sized():
-    """No line cap: the manifest has none, the door has no flag for one, and one reviewer reads a PR whatever its size."""
+def test_a_unit_is_not_sized():
+    """No line cap: the manifest has none, the door has no flag for one, and no line count caps a unit."""
     assert "pr_cap" not in kinds.Manifest.__dataclass_fields__
-    assert "oversize" not in (_ROOT / "scripts" / "pr_open.py").read_text(encoding="utf-8").lower()
+    assert "oversize" not in (_ROOT / "scripts" / "unit_door.py").read_text(encoding="utf-8").lower()
     routine = _ROUTINE.read_text(encoding="utf-8")
     assert "changed lines" not in _section(routine, "Goals and units")
-    assert "one reviewer reads it whatever its size" in _section(routine, "Goals and units")
+    assert "No line count caps a unit" in _section(routine, "Goals and units")
 
 
-# Reviews are not split: one blind reviewer reads a PR whatever its size or the lanes it touches (the maintainer's
+# Reviews are not split: one blind reviewer reads a goal's critical parts whatever their size or the lanes they touch (the maintainer's
 # ruling: more than one costs too much). A phrase about workers per lane is no split of reviews.
 _SPLIT = re.compile(r"(?i)\bper area\b|\beach area\b|\bseveral (?:areas|lanes)\b|\btop folder\b|"
                     r"\b(?:judges?|reviewers?) (?:per|for each) (?:area|lane)\b|\ba judge per\b|\bone judge per\b")
@@ -168,44 +161,35 @@ def test_the_split_pin_bites(text):
     assert _SPLIT.search(text), text
 
 
-@pytest.mark.parametrize("text", ["1 worker per lane", "one reviewer per PR", "one judge reads a PR, whatever its size"])
+@pytest.mark.parametrize("text", ["1 worker per lane", "one reviewer per goal", "one judge reads the critical parts, once"])
 def test_the_split_pin_spares_prs(text):
     assert not _SPLIT.search(text), text
 
 
-def test_pr_doors_spend_the_issue_edit_cap():
-    cap = _tracker_const("MAX_EDITS")
-    assert _door_const("pr_door.py", "MAX_BODY_EDITS") == cap  # the one number both doors spend
-    for name in ("pr_open.py", "pr_land.py"):
-        assert "MAX_BODY_EDITS =" not in (_ROOT / "scripts" / name).read_text(encoding="utf-8"), f"{name} sets its own edit cap"
-    section = _section(_ROUTINE.read_text(encoding="utf-8"), "Issues and bodies")
-    assert f"At most {cap} edits" in section
-
-
 def test_rulings_live_in_issue_and_log():
-    """A goal-level ruling is a `## Decided` line of the goal issue, which its PR's `## Decision` carries; a governor's own is in the
-    log. No PR body takes a ruling: the door has no flag for one and no `Ruling:` line."""
+    """A goal-level ruling is a `## Decided` line of the goal issue, which the goal commit's `## Decision` carries; a governor's own is in the
+    log. No commit message takes a ruling: the door has no flag for one and no `Ruling:` line."""
     routine = _section(_ROUTINE.read_text(encoding="utf-8"), "Issues and bodies")
     for needle in ("`## Decided`", "`## Decision`", "a governor's own into `scripts/govlog.py`", "4th body edit"):
         assert needle in routine, f"the routine no longer says {needle}"
     assert "--ruling" not in routine and "Rulings live in bodies" not in routine
-    opener = (_ROOT / "scripts" / "pr_open.py").read_text(encoding="utf-8")
-    assert "--ruling" not in opener and "Ruling:" not in opener and "## Decision" in opener
+    opener = (_ROOT / "scripts" / "unit_door.py").read_text(encoding="utf-8")
+    assert "--ruling" not in opener and "Ruling:" not in opener
     judge = _JUDGE.read_text(encoding="utf-8")
     assert "SCOPE" not in judge, "the judge reads bodies, not comments"
 
 
-def test_judge_reads_the_units_commit():
-    """A reviewed unit has no PR yet: the judge reads its one commit from the goal branch at the pinned SHA, and its
-    rulings come in the spawn prompt, since the commit message holds the worker's narrative."""
+def test_judge_reads_the_goal_branch():
+    """The judge reads the goal branch's diff at its tip, locally: nothing is fetched. Its rulings come in the spawn prompt,
+    since the units' commit messages hold the coders' narrative."""
     protocol = " ".join(_JUDGE.read_text(encoding="utf-8").split())
-    for needle in ("`git fetch -q origin <goal branch> && git show <sha>:<path>`",
-                   "The unit's **rulings**, alone: the governor hands them in the spawn prompt, verbatim",
-                   "The rest of its commit message holds the worker's results, which would end the blindness",
-                   "the commit message and its trailers, the goal PR"):
+    for needle in ("`git show goal/<N>-<slug>:<path>`",
+                   "The goal's **rulings**, alone: the governor hands them in the spawn prompt, verbatim",
+                   "The commit messages of its units hold the coders' results, which would end the blindness",
+                   "the commit messages and their trailers"):
         assert needle in protocol, f"the judge protocol no longer says '{needle}'"
-    assert "awk" not in protocol and "pull/<PR>/head" not in protocol and "gh pr view" not in protocol, (
-        "a unit under review has no PR to fetch a Decision section from")
+    assert "git fetch" not in protocol and "pull/<PR>/head" not in protocol and "gh pr view" not in protocol, (
+        "the goal branch is local: nothing is fetched and no PR is read")
 
 
 # The milestone index: an intro paragraph, then one bullet per milestone, `- **Name** — open|done — goals`,
@@ -265,7 +249,7 @@ def test_the_index_form_is_the_hooks():
     README, with goals listed on its index lines, passes both, and the form this file matches is the hook's own object
     (`re` shares an equal pattern, so a copy that differs by a character is a different object: the two forms disagreed
     once, and the hook refused the `#N (open)` the index must hold)."""
-    readme = with_goals(_README.read_text(encoding="utf-8"))
+    readme = _README.read_text(encoding="utf-8")
     assert _ROOT / check.INDEX_FILE == _README
     assert _INDEX_LINE is check.INDEX_LINE
     assert _milestones(readme)[1] and check.scan(check.INDEX_FILE, readme) == []
@@ -386,11 +370,20 @@ def test_the_loop_text_has_the_numbers():
     assert not hasattr(govloop, "AUTO_RESUMES"), "a run resumes until its goal is ready to demo: no cap on resumes"
 
 
+def test_the_loop_text_keeps_no_pace_cap():
+    """A run spends the plan to its hard limit (the maintainer): goal-loop.md names no pause below a plan window's
+    100%, and no cap on workers for being ahead of the weekly pace."""
+    text = " ".join(_LOOP.read_text(encoding="utf-8").split())
+    assert "spends the plan to its hard limit" in text
+    assert [govloop.LIMITS[window] for window in ("five-hour", "weekly")] == [100, 100]
+    for old in ("85%", "90%", "pace", "one worker", "one running worker"):
+        assert old not in text, f"goal-loop.md still says '{old}'"
+
+
 def test_the_judge_unit_command_runs(tmp_path, monkeypatch, capsys):
     """goal-loop.md gives the command that records a spawned judge as a unit: with each placeholder filled it runs against a
     log and creates the row the Stop hook reads (a new unit is refused without its master issue, worktree, branch and model).
-    A reviewed unit has no PR yet, so the row names none: it names the commit the judge reads, beside the reviewed
-    unit's worktree and branch."""
+    A review has no PR, so the row names none: it names the commit the review reads, beside the worktree and branch it reads from."""
     monkeypatch.setenv("GOVLOG_DB", str(tmp_path / "log.sqlite"))
     command = re.search(r"`(unit set <name>[^`]*)`", " ".join(_LOOP.read_text(encoding="utf-8").split()))[1]
     assert "--pr" not in command
@@ -405,19 +398,14 @@ def test_the_judge_unit_command_runs(tmp_path, monkeypatch, capsys):
 
 
 def test_the_routine_names_real_commands():
-    """The unit-row commands the routine names parse in `govlog.py` as written, with each placeholder filled: a publish
-    is recorded with its verdict, a review's outcome is a `--review` value (there is no `unit review`), and the goal PR is
-    recorded once it is open."""
+    """The unit-row commands the routine names parse in `govlog.py` as written, with each placeholder filled: a published
+    unit is recorded with its head, and a closed one ends its row."""
     routine = " ".join(_ROUTINE.read_text(encoding="utf-8").split())
     parser = govlog._build_parser()
-    for text, argv in (
-            ("`govlog.py unit set <unit> --status published --head-sha <sha> --review needed|none`",
-             "unit set U1 --status published --head-sha abc1234 --review needed"),
-            ("`unit set <unit> --review clean`", "unit set U1 --review clean"),
-            ("`--review bounced --status bounced`", "unit set U1 --review bounced --status bounced"),
-            ("`--status published --head-sha <the fix>`", "unit set U1 --status published --head-sha abc1234"),
-            ("`govlog.py unit pr --goal <N> --pr <PR>`", "unit pr --goal 5 --pr 9"), ("`unit close`", "unit close U1")):
-        assert text in routine, f"the routine no longer says {text}"
+    for command, argv in (("`govlog.py unit set <unit> --status published --head-sha <sha>`",
+                           "unit set U1 --status published --head-sha abc1234"),
+                          ("`unit close` ends a row", "unit close U1")):
+        assert command in routine, f"the routine no longer says {command}"
         parser.parse_args(shlex.split(argv))
 
 
@@ -441,11 +429,11 @@ def test_the_loop_has_no_main_audit():
     loop = _LOOP.read_text(encoding="utf-8")
     assert "Main audit" not in loop and "mainaudit" not in loop and "main audit" not in loop
     worktree = _section(loop, "Worktrees and branches")
-    for needle in ("`scripts/worktrees.py`", "whose tree is clean and whose work origin keeps", "logging nothing",
-                   "An origin, gh or log with no answer removes nothing that needs it"):
+    for needle in ("`scripts/worktrees.py`", "whose tree is clean and which git keeps", "logging nothing",
+                   "a log with no answer removes nothing that needs it"):
         assert needle in worktree, f"the Worktrees section no longer says '{needle}'"
     end = _section(loop, "Goal end")
-    for needle in ("removes goal N's finished worktrees and branches and its local goal branch (`worktrees.py sweep --goal N`)",
+    for needle in ("removes goal N's finished worktrees, branches, local goal branch and reviewer scratch (`worktrees.py finish --goal N`",
                    "The report ends with a Cleanup section"):
         assert needle in end, f"the Goal end no longer says '{needle}'"
     assert not (_ROOT / "scripts" / "mainaudit.py").exists()
@@ -475,7 +463,7 @@ def test_no_text_keeps_a_lane_worktree():
 
 @pytest.mark.parametrize("path", [
     "docs/protocols/a.md", "scripts/a.sh", ".githooks/a", ".github/a.yml", ".claude/agents/a.md", "CLAUDE.md", "kinds.toml",
-    "tests/budget.py", "tests/tooling.py", "tests/a/conftest.py", "tests/test_pr_doors.py",
+    "tests/budget.py", "tests/tooling.py", "tests/a/conftest.py", "tests/test_door_wrappers.py",
 ])
 def test_how_we_work_is_the_gates(path):
     """The paths the routine calls how we work (the referee layer, the suite's own gates, the prose that sets
@@ -525,86 +513,74 @@ def test_routine_names_the_read_paths():
     assert "no better than chance" not in section, "a claim about retired data, which the tree no longer holds"
 
 
-def test_one_pr_per_goal_squash_merged():
-    """ADR 0015 rule 1: a goal has one branch and one PR; each unit is one commit on the branch, its lines ticked as it
-    lands there; the PR opens when every line is ticked and is squash-merged at demo acceptance into one commit whose message is
-    its description (the PR body as the landing leaves it), pinned to its head, the goal's branch kept. A hold merges nothing: the
-    maintainer runs the ready command. The routine, the worker's file, CLAUDE.md and the ADR say it."""
+def test_one_local_commit_per_goal():
+    """ADR 0015 rule 1: each unit is one commit on the goal's local branch, and landing folds the branch into one commit on
+    local main, which the maintainer pushes after the demo. No PR and no squash: the routine, CLAUDE.md and the ADR say it."""
     routine = " ".join(_ROUTINE.read_text(encoding="utf-8").split())
     flow = _section(_ROUTINE.read_text(encoding="utf-8"), "The unit flow")
-    for needle in ("A goal has one branch and one PR: each unit is **one commit** on it",
-                   "the PR, opened when every line is ticked, is squash-merged at demo acceptance into one commit"):
-        assert needle in routine, f"the routine no longer says '{needle}'"
-    for needle in ("branched from the goal branch's tip", "(`goal/<N>-<slug>`, the title in kebab case, made from main by the goal's "
-                   "first publish; a conflict refuses and the unit bounces)", "ticks the covered lines (a box-only edit, exempt from the edit cap)",
-                   "prints the unit's verdict, `review: none` or `review: needed — <reasons>`",
-                   "`pr-open.sh <N> --amend` (the unit's commit is replaced, the later ones stay)",
-                   "`scripts/pr-open.sh <N> --open` opens the goal PR (refused while a line is unticked); it always says `Refs #N`",
-                   "squash-merges the body under the PR's title, pinned to the head SHA; the goal's branch stays",
-                   "A hold merges nothing: its description goes to a file beside the governor log, with the maintainer's ready `gh pr merge` printed"):
+    assert "A goal has one local branch: each unit is **one commit** on it" in routine
+    for needle in ("branched from the goal branch's tip",
+                   "(`goal/<N>-<slug>`, the title in kebab case, made from main by the first unit; a conflict refuses and the unit bounces)",
+                   "ticks the covered lines (a box-only edit, exempt from the edit cap)",
+                   "prints `critical: none` or `critical: <reasons>`", "Nothing reaches origin.",
+                   "Green, it moves local main to that commit", "pushes nothing",
+                   "a fix is a unit like any other and `land.sh <N>` again replaces the unpushed commit"):
         assert needle in flow, f"the unit flow no longer says '{needle}'"
-    body = _section(_ROUTINE.read_text(encoding="utf-8"), "Issues and bodies")
-    assert ("`pr-land.sh` rereads the issue's `## Decided`, fills `## Decision` and the Verified line; "
-            "it is main's one commit message") in " ".join(body.split())
-    assert "an `--amend` leaves it alone" in body and "`pr-land.sh` spends one" in body
-    assert "<base>`, the goal branch's tip, or origin/main for a goal's first unit" in _section(_ROUTINE.read_text(
-        encoding="utf-8"), "Lanes"), "a unit's worktree starts from the goal branch"
-    worker = " ".join(_AGENT.read_text(encoding="utf-8").split())
-    assert "the governor publishes your change as one commit on the goal branch" in worker
-    assert "A unit is one commit; a bounce is a fix you stage and report, which the governor amends in" in worker
-    claude = " ".join((_ROOT / "CLAUDE.md").read_text(encoding="utf-8").split())
-    assert "one commit per unit on a goal branch, one PR per goal, squash-merged at demo acceptance" in claude
     adr = " ".join(_ADR.read_text(encoding="utf-8").split())
-    assert ("1. **One PR per goal, squash-merged.** It opens when every line is ticked, and lands as one commit carrying its "
-            "description (`docs/protocols/module-routine.md`).") in adr
-    assert "A goal lands as one squash-merged PR of single-commit units" in adr and "rebase" not in adr.lower()
-    assert "rebase" not in claude.lower() and "rebase" not in routine.lower(), "no text keeps the rebase merge"
+    assert "1. **One local commit.** Units commit onto a local goal branch; landing runs the suite and folds it into one main commit" in adr
+    claude = " ".join((_ROOT / "CLAUDE.md").read_text(encoding="utf-8").split())
+    assert "one local commit per unit on a goal branch" in claude
+    assert "squash" not in routine.lower() and "rebase" not in routine.lower() and "rebase" not in claude.lower()
 
 
-def test_review_runs_on_a_trigger_once():
-    """ADR 0015 rule 2: most units land on their tests alone; a blind review reads one unit's commit, once, and
-    only when a review trigger fired. The routine, the judge's protocol and file, the worker's file and CLAUDE.md say so."""
+def test_findings_are_checklist_lines():
+    """A finding or follow-up is a checklist line on the goal issue, never an issue; the governor amends a small fix itself."""
+    routine = " ".join(_ROUTINE.read_text(encoding="utf-8").split())
+    assert "- **Findings and follow-ups are checklist lines on the goal issue**, never issues." in routine
+    assert "The governor fixes itself only when a fix is about 15 lines or fewer" in routine
+
+
+def test_review_runs_once_at_goal_end():
+    """ADR 0015 rule 2: one review, once, at the goal's end, of the critical parts the governor picks; it flags, a fresh coder
+    fixes what is confirmed, and no review runs again. The routine, the judge's protocol and file, the worker's file and CLAUDE.md say so."""
     flow = _section(_ROUTINE.read_text(encoding="utf-8"), "The unit flow")
-    for needle in ("`review: none`: the unit stands on its tests, the one that fails without it and the mutation it kills",
-                   "`review: needed`: a **review trigger** fired, and `loom-judge` runs blind over that unit's commit, once",
-                   "one reviewer per unit, whatever its size", "A unit gets one review, never a re-review",
-                   "A unit that needs a review stays `published` until the governor records its outcome"):
+    for needle in ("**Review, once, at the goal's end.**", "the governor picks the critical parts",
+                   "One `loom-judge` (Sonnet, medium effort) reads those parts blind",
+                   "nothing is reviewed twice: the governor checks each fix's named test and mutation"):
         assert needle in flow, f"the unit flow no longer says '{needle}'"
+    adr = " ".join(_ADR.read_text(encoding="utf-8").split())
+    assert "2. **One review, once, at the goal's end,** of the parts the governor picks" in adr
     protocol = " ".join(_JUDGE.read_text(encoding="utf-8").split())
-    for needle in ("The judge runs only on a trigger, over that unit's commit, once; a unit with none lands on its tests alone",
-                   "The governor spawns the judge for **every** unit whose verdict reads `review: needed`, and for no other",
-                   "One judge reads a unit, whatever its size"):
+    for needle in ("The governor spawns the judge **once**, at the goal's end",
+                   "One judge reads the critical parts, once: after a bounce no judge runs again"):
         assert needle in protocol, f"the judge protocol no longer says '{needle}'"
-    assert "You review a unit's commit once, on a review trigger" in " ".join(_JUDGE_FILE.read_text(encoding="utf-8").split())
+    assert "You review the goal's critical parts once, at its end" in " ".join(_JUDGE_FILE.read_text(encoding="utf-8").split())
     worker = " ".join(_AGENT.read_text(encoding="utf-8").split())
-    for needle in ("Tests land with the code and are the gate (most units land on them alone): bring the test that fails "
-                   "without your change and the mutation that kills it", "Change an existing test case only when the spec's "
-                   "behaviour change needs it, and name it: that earns a blind review"):
+    for needle in ("Tests land with the code and are the gate: bring the test that fails without your change and the mutation that kills it",
+                   "name it: that earns a blind review"):
         assert needle in worker, f"the worker's file no longer says '{needle}'"
-    assert "A unit lands on its tests alone" in " ".join((_ROOT / "CLAUDE.md").read_text(encoding="utf-8").split())
+    claude = " ".join((_ROOT / "CLAUDE.md").read_text(encoding="utf-8").split())
+    assert "one review at goal end" in claude and "A unit lands on its tests alone" in claude
 
 
 def test_the_maintainer_gets_decisions_only():
-    """ADR 0015 rule 3: the maintainer approves specs, ratifies ADRs, watches the demo and reads one plain report per
-    goal; only a decision question reaches them, as one plain sentence answered yes or no, and the door holds the goal
-    PR under the hold label, the only label it sets, until the maintainer merges it. The governor resolves none."""
+    """ADR 0015 rule 3: the maintainer approves specs, ratifies ADRs, watches the demo and pushes; only a decision question
+    reaches them, as one plain sentence answered yes or no. The governor resolves none."""
     routine = _ROUTINE.read_text(encoding="utf-8")
     flat, flow = " ".join(routine.split()), _section(routine, "The unit flow")
     assert "| Maintainer | human | per goal: spec approval (a schema change included), the demo and its one plain report; " \
            "every decision question, restricted lanes, critical questions, ADR ratification |" in flat
-    ask = flow[flow.index("**Ask:**"):flow.index("**Land,**")]
-    for needle in ("one plain sentence a non-coder can answer yes or no",
-                   f"holds a goal PR with one open under `{_door_const('pr_land.py', 'HOLD_LABEL')}`, the only label it sets",
-                   "they merge once they have answered; the governor resolves no hold", "`--record` also holds a PR the governor distrusts"):
+    ask = flow[flow.index("**Ask:**"):flow.index("**Land:**")]
+    for needle in ("one plain sentence a non-coder can answer yes or no", "the maintainer answers them at the demo, before pushing"):
         assert needle in ask, f"the Ask step no longer says '{needle}'"
     assert "The maintainer gets one plain report per goal, no per-unit ping" in _section(routine, "Reports and the outcome line")
     assert "(2) it is a decision the maintainer owns: new access (secrets or credentials)" in _section(
         routine, "Questions: critical or decided"), "a critical question is a decision, not a code concern"
     assert "the maintainer judges direction, never code (ADR 0015)" in flat
     adr = " ".join(_ADR.read_text(encoding="utf-8").split())
-    assert "**The maintainer gets only decisions,**" in adr and "each a yes/no sentence" in adr
+    assert "**The maintainer gets only decisions and the demo,**" in adr and "each a yes/no sentence" in adr
     assert "`--resolve`" not in flat and "governor-decided" not in flat
-    door = (_ROOT / "scripts" / "pr_land.py").read_text(encoding="utf-8")
+    door = (_ROOT / "scripts" / "land_door.py").read_text(encoding="utf-8")
     assert "--resolve" not in door and "governor-decided" not in door and "review-later" not in door, "the door still resolves a hold"
 
 
@@ -614,51 +590,49 @@ def test_workers_publish_nothing():
     agent = " ".join(_AGENT.read_text(encoding="utf-8").split())
     flow = _section(_ROUTINE.read_text(encoding="utf-8"), "The unit flow")
     claude = " ".join((_ROOT / "CLAUDE.md").read_text(encoding="utf-8").split())
-    assert "a worker writes no GitHub. The governor publishes with `scripts/pr-open.sh" in flow
+    assert "a coder writes no GitHub. The governor publishes with `scripts/unit.sh" in flow
     assert "Only the governor writes GitHub" in agent and "only the governor writes GitHub" in claude
     assert "scores Danger" not in agent, "Danger is mechanical: no one scores it"
     assert "Publish only through" not in agent and "the PR URL" not in agent
 
 
 _JUDGE_FILE = _ROOT / ".claude" / "agents" / "loom-judge.md"
-_COVERS = "the product group always, the tooling group when the goal touches what it covers"
+
 
 
 def test_the_full_suite_runs_once_at_landing():
-    """Run once (the maintainer's ruling: "can't we just run once in merge?"): a worker runs the test files that cover
-    its change, a reviewer targeted tests and mutations, and the landing runs the suite once per goal, on main plus the
-    goal branch, the product group always and the tooling group when the goal touches what it covers; goal end runs the
-    tooling group once more. The routine says it; the worker's file, the judge's file and protocol, CLAUDE.md and the door apply it."""
+    """Run once: a coder runs the test files that cover its change, a reviewer targeted tests and mutations, and the landing
+    runs the suite once per goal (the product group, and the tooling tests the map picks); goal end runs the tooling group
+    once more. The routine says it; the coder's file, the judge's file and protocol, CLAUDE.md and the door apply it."""
     flow = _section(_ROUTINE.read_text(encoding="utf-8"), "The unit flow")
     worker = " ".join(_AGENT.read_text(encoding="utf-8").split())
     judge = " ".join(_JUDGE_FILE.read_text(encoding="utf-8").split())
     protocol = " ".join(_JUDGE.read_text(encoding="utf-8").split())
     loop = " ".join(_LOOP.read_text(encoding="utf-8").split())
     claude = " ".join((_ROOT / "CLAUDE.md").read_text(encoding="utf-8").split())
-    door = (_ROOT / "scripts" / "pr_land.py").read_text(encoding="utf-8")
-    assert ("the test files that cover it green (`uv run --offline pytest -q <files>`): the files it edits under `tests/` "
-            "plus the tests of each source or script file it edits (`tests/test_<module>*.py`, or those that run the script), "
-            "or the product group when it has none of those; never the full suite, which the landing runs once (step 4)") in flow
-    assert f"the suite's one run per goal ({_COVERS}); goal end runs the tooling group once more" in flow
+    door = (_ROOT / "scripts" / "land_door.py").read_text(encoding="utf-8")
+    assert ("the files it edits under `tests/` plus the tests of each source or script file it edits, or the product group "
+            "when it has none of those; never the full suite, which the landing runs once (step 4)") in flow
+    assert "the suite's one run per goal; goal end runs the tooling group once more" in flow
     assert ("Run the test files that cover it (`uv run --offline pytest -q <files>`, as the routine's step 2 says), never the "
             "full suite: the landing runs it once") in worker
     assert ("You may run targeted tests (those that cover what the diff touches) and mutations, only in a scratch worktree "
-            "of your own in your scratch folder, at the pinned commit: never the unit's worktree, the live log or the full "
+            "of your own in your scratch folder, at the pinned commit: never a unit's worktree, the live log or the full "
             "suite (the landing runs it once)") in judge
     assert "You edit nothing that ships, gate nothing, message no other agent and post no comment" in judge
     assert "run mutations, message" not in judge, "the judge may run mutations, in a scratch worktree"
     assert ("A judge may run targeted tests (those that cover what the diff touches) and mutations, only in a scratch "
-            "worktree of its own in its scratch folder, at the pinned commit, never the unit's worktree, the live log or "
+            "worktree of its own in its scratch folder, at the pinned commit, never a unit's worktree, the live log or "
             "the full suite, which the landing runs once") in protocol
     assert "It edits nothing that ships, gates nothing and posts nothing, and its inputs stay as listed above" in protocol
     assert "Mutations tried: <each change and the test that failed or survived, or none>." in protocol
     assert "Tests: `uv run --offline pytest -q <files>`, the files that cover your change; the landing runs the suite once " \
            "(`module-routine.md`, The unit flow)" in claude
-    opener = (_ROOT / "scripts" / "pr_open.py").read_text(encoding="utf-8")
+    opener = (_ROOT / "scripts" / "unit_door.py").read_text(encoding="utf-8")
     assert opener.count("the result of the tests run on the change (the landing runs the full suite)") == 2
     assert "the full suite's result" not in opener, "the door's text asks for the whole run again"
-    for text in (flow, worker, judge, protocol):
-        assert "the full suite green" not in text and "the full suite is green" not in text, "an earlier line asks for the whole run"
+    for text_ in (flow, worker, judge, protocol):
+        assert "the full suite green" not in text_ and "the full suite is green" not in text_, "an earlier line asks for the whole run"
     assert "runs the tooling tests once in the main checkout" in loop and "this is the catch-all" in loop
     assert door.count('"-m", PRODUCT_MARK') == 1 and door.count('"-m", TOOLING_MARK') == 1, "the door runs each group once"
 
@@ -672,8 +646,8 @@ def test_the_judge_works_in_its_own_tree():
     loop = " ".join(_LOOP.read_text(encoding="utf-8").split())
     assert "Remove it with `git worktree remove --force` before you report." in judge
     assert "It removes that worktree with `git worktree remove --force` before it reports." in protocol
-    assert "re-check" not in judge and "re-check" not in protocol, "a judge never runs twice on a PR"
-    assert ("A sweep reads only the worktrees under the main checkout's `.claude/worktrees/`: a linked worktree elsewhere "
+    assert "re-check" not in judge and "re-check" not in protocol, "a judge never runs twice on a goal"
+    assert ("Only worktrees under the main checkout's `.claude/worktrees/` are read: a linked worktree elsewhere "
             "(a reviewer's scratch) is neither removed nor flagged") in loop
     assert str(worktrees.UNITS) == ".claude/worktrees"
 
@@ -681,7 +655,7 @@ def test_the_judge_works_in_its_own_tree():
 def test_the_suite_lock_stays_shared():
     """The lock keeps the landing's CPU measurement honest, so no one but the machine's own default points it elsewhere."""
     flow = _section(_ROUTINE.read_text(encoding="utf-8"), "The unit flow")
-    assert ("The suite lock stays shared on purpose, so that CPU measure is honest: a worker or reviewer never points "
+    assert ("The suite lock stays shared on purpose, so that CPU measure is honest: a coder or reviewer never points "
             f"`{budget.LOCK_ENV}` elsewhere") in flow
 
 
@@ -691,19 +665,18 @@ def test_goal_end_checks_the_fit():
     assert "`scripts/danger_calibrate.py --check`" in loop and "`run stop --reason done`" in loop
     assert "it never blocks the stop or a landing" in loop
     assert "a landing never blocks on the fit's age" in routine
-    assert "`--record` also holds a PR the governor distrusts" in routine, "the governor's hold"
 
 
-@pytest.mark.parametrize("path", ["CLAUDE.md", "docs/modules/README.md"])
+@pytest.mark.parametrize("path", ["CLAUDE.md"])
 def test_landing_lines_point_at_landing(path):
-    """What lands, lands flagged or holds is the routine's Landing section, said once: these files point at it and
-    restate none of its reasons (a second list drifts: the old one lacked the citation flag and `--resolve`)."""
-    text = " ".join((_ROOT / path).read_text(encoding="utf-8").split())
-    assert "Landing section" in text, f"{path} does not point at the routine's Landing section"
-    restated = re.findall(r"(?i)credentials?|outside host|destructive|dependenc\w+|decision text|removed test|harm", text)
+    """What lands is the routine's unit flow, step 4, said once: CLAUDE.md points at it and restates none of its reasons
+    (a second list drifts: the old one lacked the citation flag and `--resolve`)."""
+    text_ = " ".join((_ROOT / path).read_text(encoding="utf-8").split())
+    assert "(the routine's step 4)" in text_, f"{path} does not point at the routine's step 4"
+    restated = re.findall(r"(?i)credentials?|outside host|destructive|dependenc\w+|decision text|removed test|harm", text_)
     assert restated == [], f"{path} restates the landing reasons: {restated}"
     section = _section(_ROUTINE.read_text(encoding="utf-8"), "The unit flow")
-    assert "4. **Landing** is decided by code alone" in section or "**Landing** is decided by code alone" in section
+    assert "4. **Landing** is decided by code alone" in section
 
 
 def test_routine_danger_files_exist():
@@ -713,31 +686,29 @@ def test_routine_danger_files_exist():
 
 
 def test_the_judge_lists_missing_proof():
-    """The judge's file, its protocol and the routine say missing proof only, a resumed judge after a bounce, one
-    reviewer per PR and the outcome line's `findings=`."""
+    """The judge's file, its protocol and the routine say missing proof only, a judge that runs once, and the outcome line's
+    `findings=`."""
     agent = (_ROOT / ".claude" / "agents" / "loom-judge.md").read_text(encoding="utf-8")
     protocol = _JUDGE.read_text(encoding="utf-8")
     routine = " ".join(_ROUTINE.read_text(encoding="utf-8").split())
-    for name, text in (("agent", agent), ("protocol", protocol), ("routine", routine)):
-        assert not re.search(r"Risk|Craft|craft=|\bscore", text), f"the {name} scores"
+    for name, text_ in (("agent", agent), ("protocol", protocol), ("routine", routine)):
+        assert not re.search(r"Risk|Craft|craft=|\bscore", text_), f"the {name} scores"
     assert "Missing proof:" in protocol, "the judge names missing proof"
     assert "resumed" not in agent and "once: after a bounce no judge runs again" in " ".join(protocol.split())
-    assert "A unit gets one review, never a re-review: after a bounce the governor checks each fix" in routine
     assert "Outcome: findings=0 bounces=1 mutation=killed fixes=- minutes=95" in routine
     assert "`findings=`" in " ".join(protocol.split())
-    assert "One judge reads a unit, whatever its size" in " ".join(protocol.split())
+    assert "One judge reads the critical parts, once" in " ".join(protocol.split())
 
 
 def test_judge_reads_cases_in_sentences(capsys, tmp_path, monkeypatch):
-    """A unit under review has no PR body, and the rulings name no test case, so the changed or removed cases reach the
+    """A review has no PR body, and the rulings name no test case, so the changed or removed cases reach the
     judge in the sentences `scripts/danger.py outcome` prints for the unit's diff; handing them over keeps the review
     blind (they are computed from the diff alone). Both texts say so, and the command they name is real."""
     protocol = " ".join(_JUDGE.read_text(encoding="utf-8").split())
     routine = " ".join(_ROUTINE.read_text(encoding="utf-8").split())
-    for needle in ("what `scripts/danger.py outcome` prints for the unit's diff", "the diff read by code, with nothing about how the work was made",
+    for needle in ("what `scripts/danger.py outcome` prints for the goal branch's diff", "the diff read by code, with nothing about how the work was made",
                    "where you read each test case the change removes or alters, since rulings name none"):
         assert needle in protocol, f"the judge protocol no longer says '{needle}'"
-    assert "(no suite, no Outcome line; a changed or removed test case shows there)" in routine
     # the command runs with no suite and no Outcome line, in a repository of its own: this checkout's HEAD is not
     # read (the genesis tree is a fresh root with no commit)
     repo = tmp_path / "repo"
@@ -768,8 +739,8 @@ _PROCESS_FILES = ("CLAUDE.md", "connectors/CLAUDE.md", "kinds.toml", "docs/proto
                   "docs/modules/persistence.md", "docs/modules/harness.md", "docs/modules/io.md", "docs/modules/api.md",
                   "docs/decisions/0014-content-kinds.md", "docs/decisions/0015-how-looms-development-lands.md", ".claude/agents/loom-judge.md",
                   ".claude/agents/loom-module-worker.md", ".claude/agents/loom-contractor.md", "scripts/danger.py",
-                  "scripts/danger_calibrate.py", "scripts/pr-land.sh", "scripts/pr-open.sh", "scripts/pr_door.py",
-                  "scripts/pr_land.py", "scripts/pr_open.py", "scripts/tooling_map.py", "scripts/kinds.py",
+                  "scripts/danger_calibrate.py", "scripts/land.sh", "scripts/unit.sh", "scripts/door.py",
+                  "scripts/land_door.py", "scripts/unit_door.py", "scripts/tooling_map.py", "scripts/kinds.py",
                   "scripts/tracker-guard.sh", "scripts/govloop.py", "scripts/govrun.py", "scripts/tracker.sh",
                   "scripts/tracker.py", ".githooks/commit-msg")
 
@@ -789,26 +760,29 @@ def test_the_ranking_pin_spares_nouns(text):
 
 @pytest.mark.parametrize("path", _PROCESS_FILES)
 def test_nothing_in_landing_is_ranked(path):
-    """No landing decision, PR body, script output or process doc carries a rank or a score: harm is the one number,
+    """No landing decision, commit message, script output or process doc carries a rank or a score: harm is the one number,
     and it is named an estimate."""
     hits = [line for line in (_ROOT / path).read_text(encoding="utf-8").splitlines() if _RANKING.search(line)]
     assert hits == [], f"{path} ranks again: {hits[:2]}"
 
 
 def test_claude_md_points_at_the_flow():
-    """CLAUDE.md stays lean: it points at the routine's Landing section and the ADR that says why, and restates neither."""
-    text = " ".join((_ROOT / "CLAUDE.md").read_text(encoding="utf-8").split())
-    assert "docs/protocols/module-routine.md` and ADR 0015" in text and "(the routine's Landing section)" in text
-    assert "code decides which earns one blind review or a plain question for the maintainer" in text
+    """CLAUDE.md stays lean: it points at the routine's step 4 and the ADR that says why, and restates neither."""
+    text_ = " ".join((_ROOT / "CLAUDE.md").read_text(encoding="utf-8").split())
+    assert "docs/protocols/module-routine.md` and ADR 0015" in text_ and "(the routine's step 4)" in text_
+    assert "code decides what asks the maintainer" in text_
     assert _ADR.is_file() and re.match(r"# 0015 — ", _ADR.read_text(encoding="utf-8"))
 
 
-# What the process texts no longer say: a PR per unit, the three outcomes (land, land flagged, hold), the governor
+# What the process texts no longer say: a PR per unit or per goal, a squash, a hold, the three outcomes (land, land flagged, hold), the governor
 # resolving a hold, a review of every unit. Spelled so that the new flow's own sentences pass.
 _RETIRED_FLOW = re.compile(r"(?i)review-later|governor-decided|--resolve|\blands? flagged\b|flagged for review|"
                            r"\bLand and flag\b|one commit per PR|every PR it publishes|a PR covers|\bPR per unit\b|"
-                           r"runs blind on every|for \*\*every\*\* unit it reviews|pr-open\.sh <\w+>\s+--refs|--closes\b|"
-                           r"\bunit review\b|rebase-merged|--rebase\b|--ruling\b")
+                           r"runs blind on every|for \*\*every\*\* unit it reviews|unit\.sh <\w+>\s+--refs|--closes\b|"
+                           r"\bunit review\b|rebase-merged|--rebase\b|--ruling\b|unit commits stay\b|"
+                           r"goal PRs?\b|squash|unit\.sh <\w+> --open|needs-maintainer|land\.sh <PR>|--record\b|"
+                           r"--decision-file|match-head-commit|(?<!no )PR bod|a moved main|\bmerge command\b|--review\b|hold label|"
+                           r"(?<!no )(?-i:(?<![\w-])PRs?(?![\w-]))")
 _FLOW_FILES = ("CLAUDE.md", "docs/protocols/module-routine.md", "docs/protocols/judge-protocol.md",
                "docs/protocols/goal-loop.md", "docs/modules/README.md", "docs/modules/schema.md", "docs/modules/safety.md",
                "docs/modules/persistence.md", "docs/modules/connectors.md", ".claude/agents/loom-judge.md",
@@ -817,26 +791,29 @@ _FLOW_FILES = ("CLAUDE.md", "docs/protocols/module-routine.md", "docs/protocols/
 
 @pytest.mark.parametrize("text", ["lands flagged `review-later`", "Land and flag", "governor-decided", "--resolve --decision-file <f>",
                                   "one commit per PR covering", "Every PR it publishes is one commit", "A PR covers some of its lines",
-                                  "pr-open.sh 7 --closes", "`loom-judge` runs blind on every unit",
+                                  "unit.sh 7 --closes", "`loom-judge` runs blind on every unit",
                                   "The governor spawns the judge for **every** unit it reviews", "`govlog.py unit review <unit> --outcome clean`",
                                   "one PR per goal, rebase-merged at demo acceptance", "merges with `--rebase`, so every unit commit stays",
-                                  "plus `--ruling \"<line>\"` for each ruling"])
+                                  "plus `--ruling \"<line>\"` for each ruling", "a goal is one PR whose unit commits stay on its branch",
+                                  "one goal PR, squash-merged at demo acceptance", "`unit.sh <N> --open` opens the goal PR",
+                                  "needs-maintainer", "`land.sh <PR>` lands the goal", "`--record` writes the decision",
+                                  "a hold label", "`unit set <unit> --review clean`", "the goal's PR body", "the PR body's edit budget"])
 def test_the_retired_flow_pin_bites(text):
     assert _RETIRED_FLOW.search(text), text
 
 
-@pytest.mark.parametrize("text", ["A unit covers some of its goal's checklist lines", "one commit per unit on a goal branch",
-                                  "for **every** unit whose verdict reads `review: needed`", "`pr-open.sh <N> --open`",
-                                  "the goal PR says `Refs #N`, never `Closes`", "`unit set <unit> --review clean`",
-                                  "one PR per goal, squash-merged at demo acceptance", "squash-merges the body under the PR's title"])
+@pytest.mark.parametrize("text", ["A unit covers some of its goal's checklist lines", "one local commit per unit on a goal branch",
+                                  "the goal commit says `Refs #N`, never `Closes`", "`unit.sh <N> --covers`",
+                                  "A goal has one local branch", "the governor picks the critical parts, once, at the goal's end",
+                                  "`land.sh <N> --outcome \"<line>\"`", "There are no PR bodies.",
+                                  "through no PR and pushed by no agent", "a fix is a unit like any other and `land.sh <N>` again replaces it"])
 def test_the_retired_flow_pin_spares_the_new(text):
     assert not _RETIRED_FLOW.search(text), text
 
 
 def test_no_text_keeps_the_retired_flow():
-    """ADR 0015: a goal lands as one PR, a review follows a trigger, a decision goes to the maintainer. No process text
-    still describes a PR per unit, a landing that flags a PR for later review, the governor resolving a hold or a
-    blind review of every unit."""
+    """ADR 0015: a goal lands as one local commit, one review runs at its end, a decision goes to the maintainer. No
+    process text still describes a PR, a squash, a hold or a review of every unit."""
     hits = [f"{path}: {line.strip()}" for path in _FLOW_FILES
             for line in (_ROOT / path).read_text(encoding="utf-8").splitlines() if _RETIRED_FLOW.search(line)]
     assert hits == [], hits[:3]
@@ -854,8 +831,7 @@ def test_the_adr_evidence_is_the_fit():
     quiet_n, quiet_hit = (fit["noncode"][i] + cells["0000"][i] for i in (0, 1))  # no code, or no feature, contracts, config or churn
     adr = " ".join(_ADR.read_text(encoding="utf-8").split())
     for needle in (f"SZZ over {fit['commits']} commits", f"{quiet_hit} of {quiet_n} commits with no feature, contracts/config or churn",
-                   f"{hit} of {n} with a feature over contracts, config or churned files", "`scripts/danger-fit.json`",
-                   "a review costs 30-60 minutes (the governor's observation)", "the referee layer always", "fails silently"):
+                   f"{hit} of {n} with a feature over contracts, config or churned files", "`scripts/danger-fit.json`"):
         assert needle in adr, f"the ADR no longer says '{needle}'"
 
 
@@ -886,8 +862,8 @@ def test_the_triggers_are_the_classes():
     reader's keywords are the ones the routine lists. A class renamed, a path moved or a keyword added in the code fails
     here until the sentence says it. The credentials paths stay in the table, never restated."""
     flow = _section(_ROUTINE.read_text(encoding="utf-8"), "The unit flow")
-    verify = flow[flow.index("3. **Governor verifies**"):flow.index("4. **Landing**")]
-    ask = flow[flow.index("**Ask:**"):flow.index("**Land,**")]
+    verify = flow[flow.index("3. **Review, once, at the goal's end.**"):flow.index("4. **Landing**")]
+    ask = flow[flow.index("**Ask:**"):flow.index("**Land:**")]
     assert {"schema", "how we work", "decision text", "dependencies", "credentials", "sensitive"} <= set(danger.CLASSES)
     for phrase in ("the schema", "referee code", "a gate taken out of a class", "a dependency", "an outside host",
                    "a destructive store change", "a sensitive path", "harm over its line", "an existing test case changed or removed",
@@ -919,7 +895,7 @@ def _lane(text: str) -> tuple[list[str], list[str]]:
     restriction = re.search(r"\*\*Restriction:\*\*(.*?)(?=\n\*\*|\Z)", text, re.DOTALL).group(1)
     scopes, parent = [], ""
     for token in re.findall(r"`([^`]+)`", scope):
-        if token.startswith(("src/", "connectors/")):
+        if token.startswith(("src/", "connectors/")) or token in danger.CLASSES["how we work"]:
             scopes.append(token)
             parent = token.rsplit("/", 2)[0] + "/"
         elif token.endswith("/") and token.count("/") == 1 and "." not in token and parent:
@@ -941,7 +917,7 @@ def _lane_problems(text: str) -> list[str]:
     """What a lane file gets wrong about its paths: each path of its Scope and each path the class table names inside it
     is reviewed, asks the maintainer or is open as `danger.touches` classes it, and its Restriction says so clause by clause."""
     scopes, clauses = _lane(text)
-    expected = {s: _verb(s) for s in scopes if s.startswith("src/loom/")}
+    expected = {s: _verb(s) for s in scopes if s.startswith("src/loom/") or s in danger.CLASSES["how we work"]}
     for patterns in danger.CLASSES.values():
         for pattern in patterns:
             if "*" not in pattern and any(pattern.startswith(s) and pattern != s for s in scopes):
@@ -980,6 +956,40 @@ def test_the_lane_check_bites(lane, old, new):
     assert _lane_problems(text.replace(old, new)), f"{lane}: '{old}' -> '{new}' passes"
 
 
+_GATES = _ROOT / "docs" / "modules" / "gates.md"
+
+
+@pytest.mark.parametrize("old, new", [
+    ("`.gitattributes` are reviewed", "`.gitattributes` are open"), ("`setup.cfg` and `.gitattributes` are reviewed", "`setup.cfg` are reviewed"),
+    ("`CLAUDE.md` ask the maintainer", "`CLAUDE.md` are reviewed"), ("; `docs/protocols/` and `CLAUDE.md` ask the maintainer", ""),
+])
+def test_the_gates_lane_check_bites(old, new):
+    """The gates lane names the how-we-work paths, which the lane check reads as it reads a lane of `src/`."""
+    text = _GATES.read_text(encoding="utf-8")
+    assert _lane_problems(text) == [] and old in text
+    assert _lane_problems(text.replace(old, new)), f"gates: '{old}' -> '{new}' passes"
+
+
+_NAMED = sorted({p.removeprefix("*/") for p in danger.CLASSES["how we work"] if not p.startswith("tests/test_")})  # `*/name` is `name` anywhere
+
+
+def _gaps(text: str) -> list[str]:
+    """What the gates lane's Scope leaves out of the how-we-work class: a path of the table, or the gate tests (the files `GATE_TESTS` lists)."""
+    named = set(_lane(text)[0])
+    return [p for p in _NAMED if p not in named] + ([] if "gate tests" in text.split("**Scope:**")[1].split("**Restriction:**")[0] else ["gate tests"])
+
+
+def test_the_gates_scope_is_the_class():
+    """The lane names every path of the table, so a path added to the class fails here until the lane says it."""
+    assert _gaps(_GATES.read_text(encoding="utf-8")) == [] and {".mcp.json", ".github/", "conftest.py", "tests/doors.py"} <= set(_NAMED)
+
+
+@pytest.mark.parametrize("left_out", [*_NAMED, "gate tests"])
+def test_the_gates_scope_check_bites(left_out):
+    text = _GATES.read_text(encoding="utf-8")
+    assert _gaps(text.replace(f"`{left_out}`, " if left_out != "gate tests" else ", gate tests", "", 1)) == [left_out]
+
+
 def test_the_readme_restates_no_restriction():
     """The lane table names scopes only; each lane file holds its restriction, so there is one place to keep right."""
     table = [line for line in _README.read_text(encoding="utf-8").splitlines() if line.startswith("|")]
@@ -1008,7 +1018,7 @@ def test_a_goal_gets_gates_when_filed():
     section = _section(_ROUTINE.read_text(encoding="utf-8"), "Goals and units")
     assert ("which the governor sets when it files the goal (`tracker.sh create goal … --label gates`) and only the "
             "maintainer adds later") in section
-    assert _door_const("pr_open.py", "GATES_LABEL") == "gates"
+    assert _door_const("unit_door.py", "GATES_LABEL") == "gates"
 
 
 def test_a_schema_goal_is_filed_with_gates():
@@ -1022,7 +1032,7 @@ def test_a_schema_goal_is_filed_with_gates():
                    "`tracker.sh` refuses a body missing a section or a checklist line without its proof, and schema entries "
                    "without the `gates` label, at filing or added by an edit"):
         assert needle in shape, f"the goal shape no longer says '{needle}'"
-    assert tracker.GATES_LABEL == _door_const("pr_open.py", "GATES_LABEL")
+    assert tracker.GATES_LABEL == _door_const("unit_door.py", "GATES_LABEL")
     assert "schema" not in {name for names in tracker.SECTIONS for name in names}, "`## Schema` is optional, like Decided and Open"
 
 
@@ -1054,9 +1064,9 @@ def test_questions_are_plain_words():
     for needle in ("A question to the maintainer is plain words a non-coder answers yes or no, with its trade-off and a "
                    "recommendation, and names no path, file, function, flag, constant or command.",
                    "A question whose answer changes decision text or this routine carries the new words, so a decision and its "
-                   "wording are asked once and the same words never again (the landing's hold on them is answered by the merge).",
-                   "A step only the maintainer can take (a merge, a deletion, an install, a settings or sandbox change) is one "
-                   "ready command in its own block; a merge carries the full head SHA read at that moment."):
+                   "wording are asked once and the same words never again.",
+                   "A step only the maintainer can take (a push, a deletion, an install, a settings or sandbox change) is one "
+                   "ready command in its own block."):
         assert needle in section, f"the routine no longer says '{needle}'"
 
 

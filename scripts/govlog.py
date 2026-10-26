@@ -7,9 +7,9 @@ characters) is what the maintainer decided or must decide, the notes (an outcome
 
   govlog.py add --project P --kind K --summary "<text>" [--ref R] [--by maintainer --quote "<words>"]
   govlog.py strike ID --reason "<=120 chars" --by maintainer|governor    (marks; a goal end's prune deletes it)
-  govlog.py home ID --to REF | answer ID --by RULING | cite --pr N --file F      (resolve an entry)
+  govlog.py home ID --to REF | answer ID --by RULING                              (resolve an entry)
   govlog.py review [--for maintainer | --mark [--by maintainer|governor]] [--all] | list [--all] | report --goal N
-  govlog.py prune --before YYYY-MM-DD | unit set|get|list|pr|run|verify|close|drop ... | run start|stop|limits|resume|status ...
+  govlog.py prune --before YYYY-MM-DD | unit set|get|list|run|verify|close|drop ... | run start|stop|limits|resume|status ...
 The file is ~/.local/share/loom-governor/log.sqlite, $GOVLOG_DB or --db; PRAGMA user_version is its schema, and
 a schema 5 file migrates on first use (an older one is refused). A field that looks like a secret is refused. Stdlib only, Python 3.9+.
 Process: docs/protocols/goal-loop.md.
@@ -49,7 +49,7 @@ AUTHORS = ("maintainer", "governor")  # who a ruling is attributed to; who strik
 # `add`'s, not a CHECK's: migrated rows keep their text (the maintainer's log must survive). `entries_key` serves the duplicate
 # lookup and the per-project review filter. A ruling is the maintainer's or the governor's, and the maintainer's carries their
 # words. A strike stands once made (a goal end's prune deletes it, after saving it in the report), as does a resolution (a
-# finding or blocker closed by a PR, a ruling homed, an escalation answered by the maintainer's ruling). Only the maintainer
+# finding or blocker closed by a commit, a ruling homed, an escalation answered by the maintainer's ruling). Only the maintainer
 # clears an urgent entry (`reviewed_by`), so the resume gate cannot be opened by the party it holds back.
 _ENTRY_RULES = (
     ("ruling_has_author", "(kind = 'ruling') = (attributed_to IS NOT NULL)",
@@ -124,7 +124,7 @@ _UNIT_RULES = (
     ("blocked_on_matches_status", f"(status IN ({quoted(BLOCKING)})) = (blocked_on IS NOT NULL)",
      "status blocked or waiting-maintainer needs --blocked-on (what it waits for), "
      "and no other status takes one"),
-    # A goal has one PR, opened once every unit is closed (ADR 0015): a published unit needs its commit, not a PR.
+    # A goal lands as one local commit once every unit is closed (ADR 0015): a published unit needs its commit on the branch.
     ("commit_on_the_branch", "status NOT IN ('published', 'landed') OR head_sha IS NOT NULL",
      "status published or landed needs the unit's --head-sha (its commit on the goal branch); an unpublished unit "
      "that is abandoned is dropped (`unit drop <unit>`)"),
@@ -133,13 +133,13 @@ _UNIT_RULES = (
     # ADR 0015: a verdict means the unit's commit is on the goal branch, and a drop would let it land unreviewed or known-bad.
     ("commit_is_not_dropped", "status != 'dropped' OR review IS NULL",
      "its commit is on the goal branch, so it is not dropped: bounce it and republish the fix, or rework it with "
-     "`scripts/pr-open.sh <goal> --amend`"),
+     "`scripts/unit.sh <goal> --amend`"),
     ("review_owed_stays_published", "review IS NOT 'needed' OR status = 'published'",
      "a needed review keeps the unit published until its outcome is recorded (--review clean, or --review bounced with "
      "--status bounced)"),
     # The bounced commit is kept (bounce_keeps_its_commit); abbreviations of one commit agree on their first 7 digits.
     ("fix_is_a_new_commit", "status NOT IN ('published', 'landed') OR substr(head_sha, 1, 7) != substr(bounced_sha, 1, 7)",
-     "its review bounced that commit: publish and close only with the fix's own (`scripts/pr-open.sh <goal> --amend`, "
+     "its review bounced that commit: publish and close only with the fix's own (`scripts/unit.sh <goal> --amend`, "
      "then --head-sha <the fix>)"),
     ("bounced_has_findings", "status != 'bounced' OR review = 'bounced'", "status bounced needs --review bounced"),
     ("lines_positive", "lines >= 1", "--lines must be at least 1: a unit covers a checklist line"),
@@ -230,7 +230,7 @@ def _one_line(field: str, value: str | None, required: bool, cap: int | None = N
         raise Refused(f"--{field} must be one line")
     if cap is not None and len(value) > cap:
         raise Refused(f"--{field} is {len(value)} characters; the cap is {cap}. Say what and why in a plain "
-                      "sentence: longer text goes in the issue or PR body, named by --ref.")
+                      "sentence: longer text goes in the goal issue or a commit body, named by --ref.")
     return value
 
 
@@ -257,7 +257,7 @@ def _validate_entry(args: argparse.Namespace) -> dict:
     """Everything add refuses, checked before the database is touched."""
     if args.detail is not None or args.detail_file is not None:
         raise Refused("--detail and --detail-file are gone: an entry is one summary, a plain sentence; longer text goes "
-                      "in the issue or PR body, named by --ref")
+                      "in the goal issue or a commit body, named by --ref")
     if args.kind not in KINDS:
         raise Refused(f"unknown --kind {args.kind!r}; one of {', '.join(KINDS)}")
     if args.severity not in SEVERITIES:
@@ -275,7 +275,7 @@ def _validate_entry(args: argparse.Namespace) -> dict:
     _no_secrets({k: entry[k] for k in ("project", "session", "summary", "ref")})
     _attribute(entry, args.by, args.quote)
     if args.kind in govloop.NOTES and not entry["ref"]:
-        raise Refused(f"a {args.kind} is a note and needs --ref: where its matter is tracked (a PR, an issue, a unit or a file)")
+        raise Refused(f"a {args.kind} is a note and needs --ref: where its matter is tracked (a commit, an issue, a unit or a file)")
     return entry
 
 
@@ -345,7 +345,7 @@ def _ensure_schema(conn: sqlite3.Connection, db: Path) -> str | None:
         backup = db.with_name(f"{db.name}.v{version}.bak")
         shutil.copyfile(db, backup)
         notice = f"govlog: migrated {db} from schema {version} to {SCHEMA_VERSION}; the file as it was is {backup}"
-        # Units gain `review`: a published or landed unit holds the verdict `none`, and the PR it names stays (an older flow's).
+        # Units gain `review`: a published or landed unit holds the verdict `none`, and the pr it names stays (an older flow's).
         conn.execute("ALTER TABLE units RENAME TO units_old")
         conn.execute(_UNITS)
         cols = "unit, master_issue, worktree, branch, model, step_n, step_of, lines, next_action, blocked_on, pr, head_sha, updated_at"
@@ -719,7 +719,7 @@ def cmd_unit_set(args: argparse.Namespace) -> int:
         current = conn.execute("SELECT * FROM units WHERE unit = ?", (unit,)).fetchone()
         row = _merge_unit(unit, current, changes)
         if current is None and row["master_issue"]:  # a spawn: the run for its goal may forbid it
-            why = govloop.admit(conn, govloop.issue_number(row["master_issue"]), datetime.now(timezone.utc))
+            why = govloop.admit(conn, govloop.issue_number(row["master_issue"]))
             if why:
                 raise Refused(f"new unit {unit!r}: {why}")
         try:
@@ -788,23 +788,6 @@ def _finish_unit(args: argparse.Namespace, status: str) -> int:
     return 0
 
 
-def cmd_unit_pr(args: argparse.Namespace) -> int:
-    """The goal PR is open: gh says so, and every unit of the goal then names it (govloop.opened)."""
-    goal, number = govloop.issue_number(args.goal), args.pr.lstrip("#")
-    if not _ISSUE_REF.match(args.goal) or not number.isdigit():
-        raise Refused(f"--goal is an issue number or owner/repo#N and --pr a PR number, got {args.goal!r} and {args.pr!r}")
-    try:  # outside the log's lock: gh may be slow
-        found = govloop.gh_json(["pr", "view", number, "--json", "state,headRefName"], govrun.repo(args)) or {}
-    except govloop.Unavailable as exc:
-        raise Refused(f"gh could not read PR #{number}, so it stays unverified and nothing was recorded: {exc}")
-    if found.get("state") != "OPEN" or not str(found.get("headRefName")).startswith(f"goal/{goal}-"):
-        raise Refused(f"PR #{number} is {found.get('state')} on {found.get('headRefName')}, not an open PR of goal/{goal}-<slug>")
-    with transaction(_db_path(args)) as conn:
-        stamped = govloop.opened(conn, goal, number, datetime.now(timezone.utc))
-    print(f"govlog: goal {goal}'s PR #{number} recorded on {len(stamped)} unit(s): {', '.join(stamped)}")
-    return 0
-
-
 # --- CLI -----------------------------------------------------------------------
 
 
@@ -831,7 +814,7 @@ def _build_parser() -> argparse.ArgumentParser:
     add.add_argument("--summary", required=True,
                      help=f"a plain sentence on one line, no secrets: up to {govloop.MAX_RECORD} characters for a ruling or "
                           f"an escalation (the record), {govloop.MAX_NOTE} for an outcome, finding, deviation or blocker (a note)")
-    add.add_argument("--ref", help="a PR, issue, unit or file: where the matter is tracked (required for a note)")
+    add.add_argument("--ref", help="a commit, issue, unit or file: where the matter is tracked (required for a note)")
     add.add_argument("--severity", default="info", metavar="SEVERITY",
                      help="|".join(SEVERITIES) + " (default info)")
     add.add_argument("--session", help="which session logged it")
@@ -877,7 +860,7 @@ def _build_parser() -> argparse.ArgumentParser:
     prune.add_argument("--project", help="entries of this project only (units are left alone)")
     prune.set_defaults(func=cmd_prune)
 
-    unit = sub.add_parser("unit", help="a worker's resume checkpoint: set, get, list, pr, run, verify, close, drop")
+    unit = sub.add_parser("unit", help="a worker's resume checkpoint: set, get, list, run, verify, close, drop")
     usub = unit.add_subparsers(dest="unit_command", required=True)
 
     uset = usub.add_parser("set", parents=[db_flag],
@@ -913,12 +896,6 @@ def _build_parser() -> argparse.ArgumentParser:
                              help="the unit's commit is on the goal branch and nothing is owed (needs its --head-sha and its review done)")
     uclose.add_argument("unit")
     uclose.set_defaults(func=lambda args: _finish_unit(args, "landed"))
-
-    upr = usub.add_parser("pr", parents=[db_flag, govrun.repo_flag()],
-                          help="the goal PR is open (gh must say so): every unit of the goal names it")
-    upr.add_argument("--goal", required=True, help="the goal issue: N or owner/repo#N")
-    upr.add_argument("--pr", required=True, metavar="N", help="the goal PR's number")
-    upr.set_defaults(func=cmd_unit_pr)
 
     udrop = usub.add_parser("drop", parents=[db_flag],
                             help="the unit is abandoned before its commit reaches the goal branch")

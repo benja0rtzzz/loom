@@ -21,6 +21,9 @@ from .claude_code_support import (  # noqa: F401  (the fixtures)
     ADAPTER, bare, dead_proxy_env, event, loom, needs_system_python, run_hook, run_hook_here, sink,
 )
 
+from .one_certificate import one_certificate  # noqa: F401  (a fixture)
+from .cheap_spawns import spawn_without_fork  # noqa: F401  (a fixture)
+
 pytestmark = needs_system_python
 
 KEY, PASSWORD, ENV_KEY = "sk-live-9f8e7d6c", "correct-horse-battery", "sk-ant-env-secret-1"

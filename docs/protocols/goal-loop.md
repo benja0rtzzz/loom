@@ -9,7 +9,7 @@ progress, the `govlog.py` units table the state, and nothing here changes who la
 
 A sitting begins a run: `govlog.py run start --goal N` (the session is
 `$CLAUDE_CODE_SESSION_ID`). A new unit is refused until `unit verify` has run in this run,
-while it is paused or ended, and past one running worker when it is ahead of the weekly pace.
+and while it is paused or ended.
 `run stop --reason demo-ready|tripped|done` ends it on what the board and GitHub back, never
 on an assertion: demo-ready needs every unit closed and every checklist line ticked, tripped
 needs the efficiency check to have tripped (it logs the urgent escalation), done needs the
@@ -19,12 +19,10 @@ goal issue closed.
 
 The Stop hook (`agent_hooks.py goal-stop`) holds only the session the run names: the
 maintainer's sessions and worker subagents end as they would. It answers `continue: <next
-action>` while the goal has an action the governor can take: a published unit to review or
-close, a bounced one to respawn, a blocked unit, a tripped check, a running unit silent for 45
-minutes, or, with every line ticked and every unit closed, the goal PR to open, then the demo.
-No action waits on a published unit whose judge is running: the governor records the judge as
-a unit of its own (`unit set <name> --status running --head-sha <sha> --master-issue <goal> --worktree <path>
---branch <branch> --model <model>`, the commit it reads, the reviewed unit's worktree and branch) and drops it at its report.
+action>` while the goal has an action the governor can take: a published unit to close, a confirmed finding to respawn as a fix, a bounced one to respawn, a blocked unit, a tripped check, a running unit silent for 45
+minutes, or, with every line ticked and every unit closed, the goal's review and landing, then the demo.
+No action waits on a review that is running: the governor records the review as a unit of its own (`unit set <name> --status running --head-sha <sha> --master-issue <goal> --worktree <path>
+--branch <branch> --model <model>`, the commit it reads, the worktree and branch it reads from) and drops it at its report.
 A silent row is treated as dead, since the units table cannot tell a long step from a worker a
 restart killed: `unit verify`, then respawn it from its row or drop it. It lets the turn
 end while workers run (fresh checkpoints), when everything left waits on the maintainer,
@@ -34,8 +32,9 @@ A crash never blocks.
 
 ## Efficiency check
 
-After each worker run, `govlog.py unit run <unit> --outcome landed|bounced|failed --minutes
-N [--signature "<what failed>"]`; `run status` prints the verdict. Stop the run (`run stop
+After each worker run, `govlog.py unit run <unit> --outcome landed|bounced|failed|limit --minutes
+N [--signature "<what failed>"]`; `limit` is a worker the plan's hard limit stopped: it ran, and
+counts against no check. `run status` prints the verdict. Stop the run (`run stop
 --reason tripped`, which logs one batched urgent escalation entry) when a unit bounces 3 times, a failure
 signature repeats 2 times, no checklist line lands in 4 worker runs, or a unit's minutes per
 checklist line pass 3x the goal's median (from 3 landed units). Runs before the sitting's
@@ -47,11 +46,11 @@ same attempt twice.
 Plan limits and context are readable only by the model, through the app: no hook has them.
 At the start of a run, before each spawn and after each worker report, run `govlog.py run
 limits --five-hour P --five-hour-reset T --weekly P --weekly-reset T --context P`. A run
-pauses at 5-hour 85%, weekly 90% or context 80%: spawn nothing, let workers checkpoint
-(`unit set`), and schedule one one-time task at the latest reset plus 5 minutes (a context
-pause: now plus 5) whose prompt is the exact text of `scripts/resume-prompt.md`. The pausing
-session never writes it: the file must be the committed text, and its hash is kept at the
-pause. A weekly reading ahead of the week's elapsed share runs one worker at a time.
+spends the plan to its hard limit and pauses only at 5-hour 100%, weekly 100% or context 80%:
+spawn nothing, let workers checkpoint (`unit set`), and schedule one one-time task at the
+latest reset plus 5 minutes (a context pause: now plus 5) whose prompt is the exact text of
+`scripts/resume-prompt.md`. The pausing session never writes it: the file must be the
+committed text, and its hash is kept at the pause.
 
 ## Resume
 
@@ -68,29 +67,28 @@ urgent entry reviewed, so the governor cannot clear its own stop. One resume is 
 
 A worktree lives for one unit; no lane worktree or `lane/*` parking branch persists. The SessionStart and Stop
 hooks (`agent_hooks.py sweep`, `scripts/worktrees.py`, whose header holds the rules) remove each worktree and unit branch that no open
-unit holds, whose tree is clean and whose work origin keeps; they keep dirty or unpublished work and tell the governor, logging
-nothing. A sweep reads only the worktrees under the main checkout's `.claude/worktrees/`: a linked worktree elsewhere (a reviewer's
-scratch) is neither removed nor flagged, and no goal branch is touched. An origin, gh or log with no answer removes nothing that needs it; the session start says so.
+unit holds, whose tree is clean and which git keeps: a unit branch once a goal commit on local main or origin's main names it, or
+once it holds no commit of its own; a goal branch once origin's main holds its goal commit. They keep dirty or unlanded work and tell
+the governor, logging nothing. Only worktrees under the main checkout's `.claude/worktrees/` are read: a linked worktree elsewhere
+(a reviewer's scratch) is neither removed nor flagged, and a plain sweep never touches a goal branch. Nothing is fetched; a log with
+no answer removes nothing that needs it, and the session start says so.
 
 ## The record and the notes
 
 The record is what the maintainer decided or must decide (a `ruling`, an `escalation`); the notes are the governor's
 working log (an `outcome`, `finding`, `deviation`, `blocker`). An entry is a plain sentence, up to 400 characters in the
 record and 300 in a note, and a note needs `--ref`: where its matter is tracked. Code resolves an entry; no model reads
-anything. A ruling is in force until struck or homed (`govlog.py home <id> --to <ref>`: an issue or PR number, or a
-tracked file). The home of a maintainer's ruling must hold at least 3 of their words, which code reads (gh, or the file as
+anything. A ruling is in force until struck or homed (`govlog.py home <id> --to <ref>`: an issue number or a tracked file). The home of a maintainer's ruling must hold at least 3 of their words, which code reads (gh, or the file as
 committed; line breaks, spacing and a blockquote's `>` do not matter), else it is refused; a ruling logged before quotes were
 kept is homed only by the maintainer, giving them (`--by maintainer --quote`), and a governor's ruling needs the ref alone. An escalation is open until
 `govlog.py answer <id> --by <ruling id>`, a ruling of the maintainer. A finding or blocker is open until struck or
-cited: when `pr-land.sh` lands a PR, every `govlog <id>` in its body or commit message closes that entry, naming the PR,
-and the goal end does the same for a hold the maintainer merged. The first citation stands; a fenced code block, a URL
+cited: when `land.sh` lands a goal, every `govlog <id>` in its unit commits or its goal commit closes that entry, naming the goal commit. The first citation stands; a fenced code block, a URL
 and a path cite nothing.
 
 `govlog.py review --for maintainer` prints the sitting's brief in plain sentences, each section cut at 30 lines: Needs
 you (urgent entries, never cut, which wait until the maintainer reads or strikes them whatever their status; open escalation
 entries; units waiting on the maintainer); Your rulings in force (each with its
-quote, oldest first); Open problems (open findings and blockers, with their refs); Since the run started (counts by
-kind, the goal's PRs landed or held). `review --mark` stamps entries read as before.
+quote, oldest first); Open problems (open findings and blockers, with their refs); Since the run started (counts by kind, the goal's landings). `review --mark` stamps entries read as before.
 
 ## Session start
 
@@ -108,7 +106,7 @@ When the maintainer accepts the demo and the goal issue closes, `run stop --reas
 checks the harm fit against its retained rows with `scripts/danger_calibrate.py --check`,
 logging a disagreement as a `finding` (it never blocks the stop or a landing), runs the tooling tests
 once in the main checkout (`TOOLING_MARK` in `scripts/govrun.py`; about two minutes quiet, so run it in the background), removes
-goal N's finished worktrees and branches and its local goal branch (`worktrees.py sweep --goal N`), and starts the memory consolidation pass. A landing runs the tooling tests only for the paths that can break them,
+goal N's finished worktrees, branches, local goal branch and reviewer scratch (`worktrees.py finish --goal N`, the path `land.sh <N> --finish` shares), and starts the memory consolidation pass. A landing runs the tooling tests only for the paths that can break them,
 so this is the catch-all: a failure is a notice-level `finding`, never a refusal. The Stop hook holds the governor once to run the
 consolidate-memory skill under `kinds.toml` `[memory]`, retiring what the goal moved into
 the repo, and keeps holding while any memory is over its caps. Stale references are shown

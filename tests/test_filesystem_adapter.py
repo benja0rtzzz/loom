@@ -33,6 +33,8 @@ from loom.contracts import (
 from loom.storage import SqliteStorageBackend
 
 from .support import make_bundle
+from .parse_cache import parsed_once  # noqa: F401  (a fixture)
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 
 def _adapter_config(tmp_path, *, normalize: NormalizeSpec, **overrides) -> AdapterConfig:

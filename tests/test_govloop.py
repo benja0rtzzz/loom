@@ -261,6 +261,108 @@ def test_stop_without_gh_stays_unverified(tmp_path):
     refused(result, "gh could not read issue")
 
 
+# --- malformed gh output reads as no answer, never a crash ------------------------------------------------------------------
+
+
+def gh_prints(tmp_path: Path, payload: bytes) -> dict:
+    """A gh that exits 0 and prints `payload` to every call: what a gh cut short, or a proxy in its way, leaves behind."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    stub = tmp_path / "gh"
+    stub.write_text('#!/bin/sh\nexec cat "${0%/*}/gh-says"\n')
+    stub.chmod(0o755)
+    (tmp_path / "gh-says").write_bytes(payload)
+    return {"GH": str(stub), **_calibrate(tmp_path)}
+
+
+_VIEW, _LIST = b'{"headRefName":"goal/214-the-board","state":"OPEN"}\n', b'[{"number":7,"state":"OPEN"},{"number":8,"state":"MERGED"}]\n'
+# one case per way an answer is no answer, for a verb that answers an object and one that answers an array
+_MALFORMED = {"view": [b"", b"<html>502 Bad Gateway</html>", b'{"state": "\xff\xfe"}', b"[]", b'"rate limited"', b"42", b"null"],
+              "list": [b"", b"<html>502 Bad Gateway</html>", b'[{"number": "\xff\xfe"}]', b'{"message": "Bad credentials"}', b'"rate limited"']}
+
+
+@pytest.mark.parametrize("verb, payload", [(verb, said) for verb, payloads in _MALFORMED.items() for said in payloads],
+                         ids=lambda v: v if isinstance(v, str) else repr(v)[:28])
+def test_malformed_gh_output_is_unavailable(tmp_path, monkeypatch, verb, payload):
+    monkeypatch.setenv("GH", gh_prints(tmp_path, payload)["GH"])
+    with pytest.raises(govloop.Unavailable):
+        govloop.gh_json(["pr", verb, "7", "--json", "state"], tmp_path)
+
+
+@pytest.mark.parametrize("verb, whole", [("view", _VIEW), ("list", _LIST)])
+def test_a_cut_gh_answer_is_unavailable(tmp_path, monkeypatch, verb, whole):
+    """gh killed or its pipe cut at any byte leaves a prefix of its answer: the whole answer reads, no shorter one does."""
+    monkeypatch.setenv("GH", gh_prints(tmp_path, whole)["GH"])
+    assert govloop.gh_json(["pr", verb, "7"], tmp_path) == json.loads(whole)
+    for size in range(len(whole.rstrip())):
+        monkeypatch.setattr(govloop.subprocess, "run", lambda *a, _out=whole[:size].decode(), **k: subprocess.CompletedProcess(a, 0, _out, ""))
+        with pytest.raises(govloop.Unavailable):
+            govloop.gh_json(["pr", verb, "7"], tmp_path)
+
+
+@pytest.mark.parametrize("raised", [subprocess.TimeoutExpired("gh", 60), FileNotFoundError("gh"), PermissionError("gh")], ids=["a hang", "no gh", "not allowed"])
+def test_a_gh_that_cannot_run_is_unavailable(monkeypatch, tmp_path, raised):
+    def run(*args, **kwargs):
+        raise raised
+    monkeypatch.setattr(govloop.subprocess, "run", run)
+    with pytest.raises(govloop.Unavailable):
+        govloop.gh_json(["pr", "view", "7"], tmp_path)
+
+
+def test_a_revoked_credential_is_unavailable(tmp_path, monkeypatch):
+    stub = tmp_path / "gh"
+    stub.write_text('#!/bin/sh\necho "HTTP 401: Bad credentials (https://api.github.com/graphql)" >&2\nexit 4\n')
+    stub.chmod(0o755)
+    monkeypatch.setenv("GH", str(stub))
+    with pytest.raises(govloop.Unavailable, match="Bad credentials"):
+        govloop.gh_json(["pr", "view", "7"], tmp_path)
+
+
+@pytest.mark.parametrize("payload", [b'{"state": "OPEN"', b'{"state": "\xff"}', b'"rate limited"'], ids=["cut short", "not UTF-8", "a string"])
+def test_a_caller_survives_malformed_gh(tmp_path, monkeypatch, payload):
+    """The callers that crashed on it: the Stop hook's review read of the goal issue (silent) and a goal-end stop, which
+    refuses with its own words."""
+    log = Log(tmp_path)
+    env = gh_prints(tmp_path, payload)
+    ready(log)
+    closed_unit(log, "A")
+    refused(log.run("run", "stop", "--goal", "214", "--reason", "done", "--repo", str(tmp_path), env=env), "gh could not read issue")
+    assert runs(log)[0]["state"] == "active"
+    monkeypatch.setenv("GH", env["GH"])
+    with closing(sqlite3.connect(log.db)) as conn:
+        conn.row_factory = sqlite3.Row
+        assert govloop.handoff(conn, "214", tmp_path) == ("", [])
+
+
+# well-formed JSON that is not the shape gh gives: an array of non-objects, or an object with a field of the wrong type
+WRONG_LISTS = [b"[1]", b"[null]", b'["x"]', b'[{"body": 5}]', b'[{"state": ["OPEN"]}]', b'[{"number": "7"}]', b'[{"labels": "x"}]', b'[{"labels": ["x"]}]',
+               b'[{"labels": [{"id": 1}]}]']
+_WRONG_VIEWS = [b'{"body": 5}', b'{"headRefName": ["goal/214-the-board"]}', b'{"labels": {"name": "x"}}']
+
+
+@pytest.mark.parametrize("verb, payload", [("list", p) for p in WRONG_LISTS] + [("view", p) for p in _WRONG_VIEWS], ids=lambda v: v if isinstance(v, str) else repr(v)[:30])
+def test_a_wrong_shape_is_unavailable(tmp_path, monkeypatch, verb, payload):
+    monkeypatch.setenv("GH", gh_prints(tmp_path, payload)["GH"])
+    with pytest.raises(govloop.Unavailable, match="wrong shape"):
+        govloop.gh_json(["pr", verb, "7", "--json", "state"], tmp_path)
+
+
+def test_the_shape_gh_gives_is_read(tmp_path, monkeypatch):
+    """A null field, a label with more than its name and a field this check does not type are all read."""
+    listed = b'[{"number": 7, "state": "OPEN", "body": null, "labels": [{"id": 1, "name": "needs-maintainer"}], "commits": [{"oid": "a"}]}]'
+    monkeypatch.setenv("GH", gh_prints(tmp_path, listed)["GH"])
+    assert govloop.gh_json(["pr", "list"], tmp_path) == json.loads(listed)
+    monkeypatch.setenv("GH", gh_prints(tmp_path / "view", b'{"state": "OPEN", "body": "", "headRefName": "goal/214-x"}')["GH"])
+    assert govloop.gh_json(["pr", "view", "7"], tmp_path)["headRefName"] == "goal/214-x"
+
+
+@pytest.mark.parametrize("payload", _WRONG_VIEWS, ids=repr)
+def test_a_stop_refuses_a_wrong_issue(tmp_path, payload):
+    log = Log(tmp_path)
+    ready(log)
+    refused(log.run("run", "stop", "--goal", "214", "--reason", "done", "--repo", str(tmp_path), env=gh_prints(tmp_path / "gh", payload)), "gh could not read issue")
+    assert runs(log)[0]["state"] == "active"
+
+
 def test_stops_that_the_board_backs(tmp_path):
     log = Log(tmp_path)
     log.ok("run", "start", "--goal", "214", "--session", "s")
@@ -274,7 +376,7 @@ def test_stops_that_the_board_backs(tmp_path):
     assert runs(log)[0]["state"] == "consolidating"
 
 
-# Goal bodies and the unticked boxes the doors read in each (tracker.py, pr_open.py): task lines under `## Checklist`, outside code
+# Goal bodies and the unticked boxes the doors read in each (tracker.py, unit_door.py): task lines under `## Checklist`, outside code
 # fences, with a `-`, `*` or `+` bullet. The first three are where the board read otherwise (any `-` or `*` box of the body).
 BODIES = {
     "a box outside the checklist": ("## Why\n- [ ] a thought, not a line\n## Checklist\n- [x] a\n- [x] b\n## Never\n- [ ] a promise\n", 0),
@@ -322,10 +424,10 @@ def test_goal_end_runs_the_tooling_tests(tmp_path):
 
 def test_goal_end_logs_a_red_run_as_finding(tmp_path):
     log = Log(tmp_path)
-    result = _done(tmp_path, log, says="FAILED tests/test_pr_doors.py::test_a - boom\n1 failed, 896 passed in 130s", code=1)
+    result = _done(tmp_path, log, says="FAILED tests/test_door_wrappers.py::test_a - boom\n1 failed, 896 passed in 130s", code=1)
     assert result.returncode == 0, "a red run never blocks the stop"
     assert runs(log)[0]["state"] == "consolidating"
-    assert "FAILED tests/test_pr_doors.py::test_a - boom" in result.stdout
+    assert "FAILED tests/test_door_wrappers.py::test_a - boom" in result.stdout
     finding = [e for e in log.entries() if e["kind"] == "finding"]
     assert [(e["severity"], e["ref"], e["summary"]) for e in finding] == [
         ("notice", "#214", "goal 214 end: tooling tests failed: 1 failed, 896 passed in 130s")]
@@ -566,8 +668,8 @@ def limits(log: Log, repo: Path, *readings: str, goal: str = "214"):
 
 
 @pytest.mark.parametrize(("flag", "percent", "action"), [
-    ("--five-hour", 84, "within"), ("--five-hour", 85, "PAUSE"),
-    ("--weekly", 89, "within"), ("--weekly", 90, "PAUSE"),
+    ("--five-hour", 85, "within"), ("--five-hour", 99, "within"), ("--five-hour", 100, "PAUSE"),
+    ("--weekly", 90, "within"), ("--weekly", 99, "within"), ("--weekly", 100, "PAUSE"),
     ("--context", 79, "within"), ("--context", 80, "PAUSE"),
 ])
 def test_each_limit_trips_at_its_number(tmp_path, prompt_repo, flag, percent, action):
@@ -585,11 +687,11 @@ def test_a_pause_resumes_after_the_reset(tmp_path, prompt_repo):
     log = Log(tmp_path)
     log.ok("run", "start", "--goal", "214", "--session", "s")
     reset = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(hours=2)
-    result = limits(log, prompt_repo, "--five-hour", "90", "--five-hour-reset", zulu(reset))
+    result = limits(log, prompt_repo, "--five-hour", "100", "--five-hour-reset", zulu(reset))
     resume_at = zulu(reset + timedelta(minutes=5))
     assert f"for {resume_at} whose prompt is the exact text of" in result.stdout
     (run,) = runs(log)
-    assert (run["state"], run["resume_at"], run["reason"]) == ("paused", resume_at, "five-hour 90% >= 85%")
+    assert (run["state"], run["resume_at"], run["reason"]) == ("paused", resume_at, "five-hour 100% >= 100%")
     (entry,) = log.entries()
     assert (entry["kind"], entry["ref"]) == ("blocker", "#214") and resume_at in entry["summary"]
 
@@ -598,11 +700,11 @@ def test_two_limits_wait_for_the_later_reset(tmp_path, prompt_repo):
     log = Log(tmp_path)
     log.ok("run", "start", "--goal", "214", "--session", "s")
     weekly = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(days=3)
-    limits(log, prompt_repo, "--five-hour", "86", "--five-hour-reset", later(hours=1),
-           "--weekly", "95", "--weekly-reset", zulu(weekly), "--context", "10")
+    limits(log, prompt_repo, "--five-hour", "100", "--five-hour-reset", later(hours=1),
+           "--weekly", "100", "--weekly-reset", zulu(weekly), "--context", "10")
     (run,) = runs(log)
     assert run["resume_at"] == zulu(weekly + timedelta(minutes=5))
-    assert run["reason"] == "five-hour 86% >= 85%, weekly 95% >= 90%"
+    assert run["reason"] == "five-hour 100% >= 100%, weekly 100% >= 100%"
 
 
 def test_a_context_pause_resumes_in_five(tmp_path, prompt_repo):
@@ -613,42 +715,18 @@ def test_a_context_pause_resumes_in_five(tmp_path, prompt_repo):
     assert timedelta(minutes=4) < stamp - datetime.now(timezone.utc) <= timedelta(minutes=5)
 
 
-def test_ahead_of_pace_runs_one_worker(tmp_path, prompt_repo):
+def test_no_pace_cap_on_a_weekly_lead(tmp_path, prompt_repo):
     log = Log(tmp_path)
     ready(log)
     unit(log, "U1")
-    # 6 of 7 days left: 14% of the week is gone, and 40% is used.
-    assert "ahead of the weekly pace" in limits(log, prompt_repo, "--weekly", "40", "--weekly-reset",
-                                                later(days=6)).stdout
-    assert runs(log)[0]["max_workers"] == 1
-    refused(log.run("unit", "set", "U2", *_UNIT), "ahead of the weekly pace: 1 worker(s) running, the cap is 1")
-    log.ok("unit", "set", "U1", "--step", "1/3")  # a worker's own checkpoint is no spawn
-    # 3 of 7 days left: 57% of the week is gone, and 40% is used: back on pace.
-    assert "within" in limits(log, prompt_repo, "--weekly", "40", "--weekly-reset", later(days=3)).stdout
-    assert runs(log)[0]["max_workers"] is None
+    # 6 of 7 days left: 14% of the week is gone, and 99% is used: far ahead of an even pace.
+    said = limits(log, prompt_repo, "--weekly", "99", "--weekly-reset", later(days=6)).stdout
+    assert "within every limit" in said and "pace" not in said and "worker" not in said
     unit(log, "U2")
-
-
-def test_a_partial_reading_keeps_the_pace(tmp_path, prompt_repo):
-    log = Log(tmp_path)
-    ready(log)
-    unit(log, "U1")
-    limits(log, prompt_repo, "--weekly", "40", "--weekly-reset", later(days=6))  # ahead: 14% of the week is gone
-    for reading in (["--context", "10"], ["--five-hour", "10", "--five-hour-reset", later(hours=2)]):
-        assert "one worker at a time" in limits(log, prompt_repo, *reading).stdout  # no weekly figure: the cap stands
-        assert runs(log)[0]["max_workers"] == 1
-        refused(log.run("unit", "set", "U2", *_UNIT), "ahead of the weekly pace: 1 worker(s) running")
-    limits(log, prompt_repo, "--weekly", "40", "--weekly-reset", later(days=3))  # a weekly reading is what lifts it
-    assert runs(log)[0]["max_workers"] is None
-
-
-def test_a_silent_worker_is_no_worker(tmp_path, prompt_repo):
-    log = Log(tmp_path)
-    ready(log)
-    unit(log, "U1")
-    limits(log, prompt_repo, "--weekly", "40", "--weekly-reset", later(days=6))
-    log.sql("UPDATE units SET updated_at = '2020-01-01T00:00:00Z'")  # its worker died with a restart
-    unit(log, "U2")
+    unit(log, "U3")
+    (run,) = runs(log)
+    assert run["state"] == "active" and "max_workers" not in run
+    assert "worker" not in log.ok("run", "--help").stdout
 
 
 def test_a_pause_forbids_new_spawns(tmp_path, prompt_repo):
@@ -748,6 +826,55 @@ def test_an_urgent_entry_stops_the_resume(tmp_path, prompt_repo):
 
 def _resume(log: Log, repo: Path, n: int = 1):
     return log.run("run", "resume", "--repo", str(repo), "--session", f"s{n}")
+
+
+def test_a_hard_limit_pause_resumes(tmp_path, prompt_repo):
+    log = Log(tmp_path)
+    ready(log)
+    limits(log, prompt_repo, "--weekly", "100", "--weekly-reset", later(days=3))
+    refused(log.run("unit", "set", "U1", *_UNIT), "the run is paused until")
+    refused(_resume(log, prompt_repo), "the pause lasts until")  # the reset has not come
+    log.sql("UPDATE runs SET resume_at = '2020-01-01T00:00:00Z' WHERE state = 'paused'")
+    assert "automatic resume 1" in _resume(log, prompt_repo).stdout
+    log.ok("unit", "verify")
+    unit(log, "U1")
+
+
+def test_cut_off_workers_keep_resuming(tmp_path, prompt_repo):
+    """The plan's hard limit ends a window with a worker still running, window after window: each cut-off worker is
+    recorded as `limit`, which is a worker that ran, so the next pause is no idle resume and the run resumes again."""
+    log = Log(tmp_path)
+    ready(log)
+    unit(log, "U1")
+    for n in (1, 2):
+        paused = limits(log, prompt_repo, "--five-hour", "100", "--five-hour-reset", later(hours=2))
+        assert "PAUSE" in paused.stdout and "has tripped" not in paused.stdout
+        log.sql("UPDATE runs SET resume_at = '2020-01-01T00:00:00Z' WHERE state = 'paused'")
+        assert f"automatic resume {n})" in _resume(log, prompt_repo, n).stdout
+        finished(log, "U1", "limit")  # the worker was cut off again before it reported
+    assert not tripped(log)
+
+
+def test_limit_stops_trip_no_check(tmp_path):
+    log = Log(tmp_path)
+    ready(log)
+    _baseline(log)
+    for name in ("U1", "U2"):
+        unit(log, name)
+    for name in ("U1", "U2", "U1", "U2", "U1"):  # one signature five times, no line landing, 600 minutes a unit
+        finished(log, name, "limit", minutes=600)
+    assert not tripped(log)
+    finished(log, "U1", "failed", signature="boom")  # the stops swallow no real failure
+    assert "failure signature 'boom' seen 2 times" in finished(log, "U2", "failed", signature="boom").stdout
+
+
+def test_a_limit_stop_takes_no_signature(tmp_path):
+    log = Log(tmp_path)
+    unit(log, "U1")
+    refused(log.run("unit", "run", "U1", "--outcome", "limit", "--minutes", "5", "--signature", "x"), "takes no --signature")
+    assert rows(log, "SELECT count(*) FROM worker_runs") == [(0,)]
+    finished(log, "U1", "limit")
+    assert rows(log, "SELECT outcome, signature FROM worker_runs") == [("failed", govloop.LIMIT_STOPPED)]
 
 
 def test_a_run_keeps_resuming_until_the_demo(tmp_path, prompt_repo):
@@ -884,68 +1011,131 @@ def test_a_run_verifies_before_it_spawns(tmp_path):
     unit(log, "U9", issue="300")  # another goal has no run: not governed
 
 
-# --- the goal PR: every unit names it once it is open, and nothing before (ADR 0015) ----------------------------------------
+# --- the goal's landing: its phase is read from git, never from a PR (ADR 0015) -----------------------------------------------
+
+_GIT = ("-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false")
+_TICKED_BODY = {"state": "OPEN", "body": "## Checklist\n- [x] a\n- [x] b\n"}
 
 
-def closed(log: Log, name: str, issue: str = "214") -> None:
-    """A unit whose commit is on the goal branch and whose review is not owed, closed: no PR names it yet."""
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True).stdout
+
+
+def goal_repo(root: Path) -> Path:
+    """A main checkout as the doors leave it: `main` with a base commit, and the goal's local branch at it. A unit's commit is
+    what the unit door adds; the phases read the branch's name and the landed commits on main and origin/main."""
+    root.mkdir(parents=True)
+    _git(root, "init", "-q", "-b", "main")
+    _git(root, *_GIT, "commit", "-q", "--allow-empty", "-m", "base")
+    _git(root, "branch", "goal/214-the-board")
+    return root
+
+
+def land_goal(repo: Path, goal: str = "214", title: str = "the board") -> str:
+    """Local main with a goal's commit on top, as the landing writes it (header, `Refs`, the `Goal: N` trailer); returns its sha."""
+    _git(repo, *_GIT, "commit", "-q", "--allow-empty", "-m", f"goal(#{goal}): {title}", "-m", f"Refs #{goal}", "-m", f"Goal: {goal}")
+    return _git(repo, "rev-parse", "HEAD").strip()
+
+
+def origin_has(repo: Path, sha: str) -> None:
+    """Origin's remote-tracking main holds `sha`, as the maintainer's push leaves it. Nothing here fetches it."""
+    _git(repo, "update-ref", "refs/remotes/origin/main", sha)
+
+
+def closed_unit(log: Log, name: str, issue: str = "214") -> None:
+    """A unit whose commit is on the goal branch and whose review is not owed, closed."""
     unit(log, name, "--status", "published", "--head-sha", "abc1234", "--review", "none", issue=issue)
     log.ok("unit", "close", name)
 
 
-def goal_pr(tmp_path: Path, number: str = "7", **answer: str) -> dict:
-    """A gh that knows PR `number`: open on the goal's branch unless `answer` says otherwise."""
-    return _gh(tmp_path, **{f"pr_view_{number}": {"state": "OPEN", "headRefName": "goal/214-the-board", **answer}})
+def phase_of(log: Log, repo: Path, goal: str = "214") -> tuple:
+    with closing(sqlite3.connect(log.db)) as conn:
+        conn.row_factory = sqlite3.Row
+        return govloop.handoff(conn, goal, repo)
 
 
-def record_pr(log: Log, tmp_path: Path, env: dict, *extra: str):
-    return log.run("unit", "pr", "--goal", "214", "--pr", "7", "--repo", str(tmp_path), *extra, env=env)
-
-
-def test_the_goal_pr_names_every_unit(tmp_path):
+def test_review_once_every_line_is_ticked(tmp_path, monkeypatch):
     log = Log(tmp_path)
-    ready(log)
-    for name in ("A", "B"):
-        closed(log, name)
-    closed(log, "elsewhere", issue="300")
-    unit(log, "quit")
-    log.ok("unit", "drop", "quit")
-    assert rows(log, "SELECT unit, pr FROM units ORDER BY unit") == [("A", None), ("B", None), ("elsewhere", None), ("quit", None)]
-    done = record_pr(log, tmp_path, goal_pr(tmp_path))
-    assert done.returncode == 0 and "goal 214's PR #7 recorded on 2 unit(s): A, B" in done.stdout, done.stderr
-    assert rows(log, "SELECT unit, pr, status FROM units ORDER BY unit") == [  # the closed ones too; nothing of another goal or dropped
-        ("A", "7", "landed"), ("B", "7", "landed"), ("elsewhere", None, "landed"), ("quit", None, "dropped")]
-    again = record_pr(log, tmp_path, goal_pr(tmp_path))
-    assert again.returncode == 0 and "recorded on 0 unit(s)" in again.stdout
+    closed_unit(log, "A")
+    repo = goal_repo(tmp_path / "repo")
+    monkeypatch.setenv("GH", _gh(tmp_path / "gh", issue_view=_TICKED_BODY)["GH"])
+    phase, actions = phase_of(log, repo)
+    assert phase == "review"
+    assert actions == [("every checklist line of #214 is ticked and every unit is closed, and goal #214 is not landed: pick the "
+                        "critical parts with `scripts/danger.py outcome --base main --head goal/214-the-board`, run one review, publish each "
+                        "confirmed fix as a unit, then land with `scripts/land.sh 214 --outcome \"<line>\"`")]
 
 
-@pytest.mark.parametrize(("how", "text"), [
-    ("a unit still open", "the goal PR opens when every unit is closed: C still open"),
-    ("merged", "PR #7 is MERGED on goal/214-the-board, not an open PR of goal/214-<slug>"),
-    ("closed", "PR #7 is CLOSED on goal/214-the-board, not an open PR of goal/214-<slug>"),
-    ("another branch", "PR #7 is OPEN on lane/214-x, not an open PR of goal/214-<slug>"),
-    ("another goal", "PR #7 is OPEN on goal/300-x, not an open PR of goal/214-<slug>"),
-    ("gh has no answer", "gh could not read PR #7, so it stays unverified"),
+@pytest.mark.parametrize(("how", "answer"), [
+    ("a line is unticked", {"issue_view": {"state": "OPEN", "body": "## Checklist\n- [x] a\n- [ ] b\n"}}),
+    ("the issue is closed", {"issue_view": {"state": "CLOSED", "body": "## Checklist\n- [x] a\n"}}),
+    ("gh has no answer", {}),
 ])
-def test_no_pr_before_the_goal_pr_opens(tmp_path, how, text):
+def test_no_review_while_goal_unfinished(tmp_path, monkeypatch, how, answer):
     log = Log(tmp_path)
-    ready(log)
-    closed(log, "A")
-    if how == "a unit still open":
-        unit(log, "C")
-    answer = {"merged": {"state": "MERGED"}, "closed": {"state": "CLOSED"}, "another branch": {"headRefName": "lane/214-x"},
-              "another goal": {"headRefName": "goal/300-x"}}.get(how, {})
-    env = _gh(tmp_path) if how == "gh has no answer" else goal_pr(tmp_path, **answer)
-    refused(record_pr(log, tmp_path, env), text)
-    assert {pr for _, pr in rows(log, "SELECT unit, pr FROM units")} <= {None}  # nothing was recorded
+    closed_unit(log, "A")
+    repo = goal_repo(tmp_path / "repo")
+    monkeypatch.setenv("GH", _gh(tmp_path / "gh", **answer)["GH"])
+    assert phase_of(log, repo) == ("", [])
 
 
-@pytest.mark.parametrize(("argv", "text"), [(["--goal", "x", "--pr", "7"], "--goal is an issue number or owner/repo#N and --pr a PR number"),
-                                            (["--goal", "214", "--pr", "seven"], "--goal is an issue number or owner/repo#N and --pr a PR number")])
-def test_unit_pr_refuses_bad_names(tmp_path, argv, text):
+def test_no_review_without_one_goal_branch(tmp_path, monkeypatch):
     log = Log(tmp_path)
-    refused(log.run("unit", "pr", *argv, "--repo", str(tmp_path), env=goal_pr(tmp_path)), text)
-    assert not (tmp_path / "gh-calls").exists()  # gh was not asked
+    closed_unit(log, "A")
+    repo = goal_repo(tmp_path / "repo")
+    _git(repo, "branch", "goal/214-other")  # two branches for one goal: the unit door refuses those, so the phase says nothing
+    monkeypatch.setenv("GH", _gh(tmp_path / "gh", issue_view=_TICKED_BODY)["GH"])
+    assert phase_of(log, repo) == ("", [])
+    _git(repo, "branch", "-D", "goal/214-other")
+    assert phase_of(log, repo)[0] == "review"
+
+
+def test_landed_locally_is_demo_no_gh(tmp_path, monkeypatch):
+    log = Log(tmp_path)
+    closed_unit(log, "A")
+    repo = goal_repo(tmp_path / "repo")
+    sha = land_goal(repo)
+    monkeypatch.setenv("GH", _gh(tmp_path / "gh", issue_view=_TICKED_BODY)["GH"])
+    assert phase_of(log, repo) == ("demo", [f"goal #214 is landed locally as {sha[:7]}: lead the maintainer's demo; they push. "
+                                            "Record the run first with `scripts/govlog.py run stop --goal 214 --reason demo-ready`"])
+    assert not (tmp_path / "gh" / "gh-calls").exists()
+
+
+def test_pushed_landing_owes_nothing(tmp_path, monkeypatch):
+    log = Log(tmp_path)
+    closed_unit(log, "A")
+    repo = goal_repo(tmp_path / "repo")
+    origin_has(repo, land_goal(repo))
+    monkeypatch.setenv("GH", _gh(tmp_path / "gh", issue_view=_TICKED_BODY)["GH"])
+    assert phase_of(log, repo) == ("pushed", [])
+    assert not (tmp_path / "gh" / "gh-calls").exists()
+
+
+def test_later_main_commits_keep_pushed(tmp_path):
+    log = Log(tmp_path)
+    closed_unit(log, "A")
+    repo = goal_repo(tmp_path / "repo")
+    origin_has(repo, land_goal(repo))
+    land_goal(repo, goal="300", title="a later goal")  # main has moved past 214's landing: origin still holds it
+    assert phase_of(log, repo) == ("pushed", [])
+
+
+def test_another_goals_landing_not_this(tmp_path, monkeypatch):
+    log = Log(tmp_path)
+    closed_unit(log, "A")
+    repo = goal_repo(tmp_path / "repo")
+    origin_has(repo, land_goal(repo, goal="300"))
+    monkeypatch.setenv("GH", _gh(tmp_path / "gh", issue_view=_TICKED_BODY)["GH"])
+    assert phase_of(log, repo)[0] == "review"
+
+
+def test_header_without_trailer_not_landed(tmp_path, monkeypatch):
+    log = Log(tmp_path)
+    closed_unit(log, "A")
+    repo = goal_repo(tmp_path / "repo")
+    _git(repo, *_GIT, "commit", "-q", "--allow-empty", "-m", "goal(#214): the board", "-m", "Refs #214")
+    monkeypatch.setenv("GH", _gh(tmp_path / "gh", issue_view=_TICKED_BODY)["GH"])
+    assert phase_of(log, repo)[0] == "review"
 
 
 # --- the reconciler: a unit has no PR of its own, so it is held to what git says (ADR 0015) -----------------------------------
@@ -984,186 +1174,75 @@ def test_a_silent_worker_is_flagged(clone, minutes, flags):
     assert govloop.judge(row, clone, NOW) == flags
 
 
-# --- the goal report -------------------------------------------------------------------------------------
-# Real PR bodies, as the doors wrote them: one held for the maintainer (its Decision filled in), one with the
-# placeholders a hold has not filled yet, and one held and merged by the maintainer.
-_PR_HELD = (
-    'Refs #214\n'
-    '\n'
-    '## Covers\n'
-    '- IM: issues are declared goals only, with no comments; caps count words; theme text lives in milestones and one repo file indexes them\n'
-    '\n'
-    '## Change\n'
-    "Issues are goal issues filed into a theme's milestone: the tracker kind and the\n"
-    'comment subcommand are gone, and the doors and the guard say where text goes.\n'
-    "Caps count words: milestone 500, a PR's written parts 250, a commit body 120,\n"
-    'rulings 4 of 200 characters. A milestone holds its theme text and the README\n'
-    'only indexes milestones. The routine sizes a goal at about 2 days.\n'
-    '\n'
-    'Why: rulings 159, 160, 172, 173 and 174 make one kind of issue with no comments, and a cap in words cannot be passed by a long line.\n'
-    'Risk: the doors, the guard and the commit hook change; each refusal is tested beside its allowed neighbour.\n'
-    'Refs #214\n'
-    '\n'
-    '## Verified\n'
-    'Suite: 3366 passed, 2 skipped, 3 deselected; product 41.7s CPU of 80s, tooling 130.8s CPU of 170s\n'
-    'Mutation: pr-open drops # lines again: test_hash_lines_count_as_words[251] fails; split() in the hook: test_hook_and_door_count_alike\n'
-    'Gate: suite green (2007 passed, 2 skipped, 1362 deselected, 3 warnings in 63.77s (0:01:03)) on d86f077 over main 5919839; tooling tests green (1359 passed, 2012 deselected in 223.46s (0:03:43)), run for .claude/agents/loom-module-worker.md\n'
-    'Outcome: findings=1 bounces=1 mutation=killed fixes=- minutes=120\n'
-    '\n'
-    '## Danger\n'
-    'Authority: present, the diff changes a decision: changes how we work in scripts/tracker.sh; changes how we work in docs/protocols/module-routine.md\n'
-    'Harm estimate: not computed (history=false; scripts/danger-fit.json)\n'
-    'Governor: held for the maintainer, who merges (docs/protocols/module-routine.md)\n'
-    '\n'
-    '## Decision\n'
-    'Ruling: Issues (maintainer, 2026-10-06): declared goals only; no tracker or master kinds; no comments; a goal is about 2 days at 10-15k lines.\n'
-    'Ruling: Caps (maintainer, 2026-10-05): in words: milestone 500, issue 400, PR written parts 250, commit body 120; rulings 4 x 200 characters.\n'
-    'Ruling: Themes (maintainer, 2026-10-05): theme text lives in GitHub milestones; one repo file only indexes them, open and done.\n'
-    'Ruling: Bounce 1 (governor; Decision cap, maintainer 2026-10-08): # lines count; one definition of a word; thread tests restored; the Decision keeps its own 300-word cap.\n'
-    'Question: merge the issue model (it changes how we work: the doors, the tracker guard, the commit hook, the protocols, CLAUDE.md, the worker agent and gate tests)?\n'
-    'Context: goals are the only issue kind and there are no comments; caps count words (milestone 500, issue 400, a PR\'s written parts 250, commit body 120, rulings 4 of 200 characters), one definition of a word in the hook and the doors, and `#` lines count; pr-land\'s Decision keeps its own 300-word cap (maintainer); docs/modules/README.md is an index of milestones and lanes, its old goal text kept outside the repo in milestone-texts.md for filing at genesis; the routine says 2 days at 10-15k lines and points at the cap constants; "master issue" is "goal issue". Sonnet worker; blind judge listed 3 missing proofs, bounce 1, all fixed (25 of 26 targeted mutations killed). Missing proof, follow-ups: six exotic separators (U+2028, U+2029, U+0085, 0x1c-0x1e) make the hook over-count against the doors; the hook still honours the scissors line under -F; the end-to-end git commit path is untested; pr-land\'s LC_ALL=C is pinned by source shape only; prose above the Milestones section or under Lanes passes the README test; #214\'s body still states the old goal size (its edits are spent; it closes at genesis).\n'
-    'Options: (a) merge; the follow-ups go to the next cleanup. (b) bounce 2 for the separators and the scissors line.\n'
-    'Recommendation: (a): each residual over-counts or fails closed, and genesis files the milestone text this unit set aside.'
-)
+# --- the goal report: the landed commit read from git, its Decision lines and the rulings (ADR 0015) ----------------------
 
-_PR_PENDING = (
-    'Refs #214\n'
-    '\n'
-    '## Covers\n'
-    '- AL1 (autonomous landing, brief lines 1-2): land, land flagged or hold by code alone; --resolve with checked decisions; the score goes\n'
-    '\n'
-    '## Change\n'
-    'Refs #214\n'
-    'Why: the maintainer merges unread, so code decides from the diff: land, land flagged review-later, or hold for reasons a to g. The governor resolves a low-impact hold with a checked decision, never the schema, how we work or decision text. The score goes: findings replace it.\n'
-    'Risk: a sensitive path now lands flagged. Gates are read for loosening and this change holds for the maintainer itself.\n'
-    "Fix: the content check's grep -q quit at the first match and cut off a large diff's writer under pipefail (exit 141), so the doors stopped silently; it now reads all input, with a regression case.\n"
-    '\n'
-    '## Verified\n'
-    'Suite: 3481 passed, 2 skipped; product 39.9s of 80, tooling 156.5s of 170, run alone\n'
-    'Mutation: resolve a|b|c to b|c fails test_resolve_refuses_what_it_reads[schema]; grep -q restored fails test_content_check_reads_all_input; governor: dropping reason d fails [a dependency beside a script]\n'
-    'Gate: pending (pr-land.sh runs the suite on main plus this commit)\n'
-    'Outcome: pending (pr-land.sh writes it)\n'
-    '\n'
-    '## Danger\n'
-    'Authority: present, the diff changes a decision: changes how we work in CLAUDE.md; changes how we work in docs/protocols/judge-protocol.md; changes how we work in docs/protocols/module-routine.md\n'
-    'Harm estimate: not computed (history=false; scripts/danger-fit.json)\n'
-    'Governor: pending\n'
-    '\n'
-    '## Decision\n'
-    'Ruling: Maintainer: code decides landing; only schema, how we work, commit or restrict, and ADR or DESIGN.md decision text wait for them; the governor may resolve other holds (govlog 283, 290, 291).\n'
-    "Ruling: Maintainer: a PR over the harm line lands flagged review-later; the judge lists missing proof and a confirmed finding bounces; a bounced unit's judge is resumed on its own findings (govlog 281, 282, 304).\n"
-    'Ruling: Maintainer: the code index holds as how we work, a removed test lands flagged, --resolve cites current ADRs only (govlog 293, 300).\n'
-    "Ruling: Governor: a header hiding new code and safety/ land flagged, not held, as the maintainer's hold list (291) is exhaustive; theirs to change at merge.\n"
-    'Question: pending (the governor investigates; pr-land.sh --record writes it)\n'
-    'Context: pending\n'
-    'Options: pending\n'
-    'Recommendation: pending'
-)
-
-_PR_HELD_THEN_MERGED = (
-    'Refs #214\n'
-    '\n'
-    '## Covers\n'
-    "- CL1: no tracked file names the old tracker or its commits; the routine points at the class table instead of restating it; pr-land's refusal and decision texts read true\n"
-    '\n'
-    '## Change\n'
-    'Why: the routine restated the how-we-work list and had drifted (no .mcp.json), its authority\n'
-    'text left out danger.py\'s type-label rule, and pr-land wrote "harm within the\n'
-    'line" when harm was not computed. Tracked files still named the old tracker.\n'
-    "kinds.py untracked printed its paths on stderr, so pr-land took uv's warnings\n"
-    'for stray paths: the paths now go to stdout, and pr-land lists stdout only.\n'
-    "Risk: pr-land's decision text changes only when the fit has history=false. The\n"
-    "stray refusal states kinds.py's instruction in its header; a failed check with\n"
-    'no stdout is refused as a failure, never an empty list. The class test pins the\n'
-    'pointer to danger.py, not the enumerated paths.\n'
-    'Refs #214\n'
-    '\n'
-    '## Verified\n'
-    'Suite: 3321 passed, 2 skipped, 3 deselected; product 42.5s CPU of 80s, tooling 125.8s CPU of 170s\n'
-    'Mutation: the old stray header restored: test_pr_land_refusals[stray_in_main] fails; silent exit as an empty list: test_stray_check_silent_failure_says_so\n'
-    'Gate: suite green (1995 passed, 2 skipped, 1329 deselected, 3 warnings in 87.24s (0:01:27)) on ef8dbcb over main 788827d; tooling tests green (1326 passed, 2000 deselected in 221.75s (0:03:41)), run for docs/protocols/module-routine.md\n'
-    'Outcome: findings=2 bounces=1 mutation=killed fixes=- minutes=150\n'
-    '\n'
-    '## Danger\n'
-    'Authority: present, the diff changes a decision: changes how we work in scripts/pr-land.sh; changes how we work in docs/protocols/module-routine.md\n'
-    'Harm estimate: not computed (history=false; scripts/danger-fit.json)\n'
-    'Governor: held for the maintainer, who merges (docs/protocols/module-routine.md)\n'
-    '\n'
-    '## Decision\n'
-    "Ruling: Class list (governor, 2026-10-07): the routine names what how-we-work covers in kind and points at danger.py's table, the only list (CLAUDE.md: no second sources of truth).\n"
-    'Ruling: Streams (governor, 2026-10-07): kinds.py untracked prints its paths on stdout and its hint on stderr; pr-land reads stdout and shows stderr when stdout is empty.\n'
-    "Ruling: Bounce 1 (governor, 2026-10-07): the Lanes sentence states only what is true, the stray refusal says what to do, a silent failure says so, and the routine's label-check clause is pinned.\n"
-    'Question: merge CL1 (it changes how we work: scripts/pr-land.sh, scripts/kinds.py, the routine and gate tests; harm not computed while history is off)?\n'
-    'Context: the seven old tracker and commit references in governor files are gone; the routine names what how-we-work covers in kind and points at danger.py\'s table instead of a list that had drifted; its Lanes sentence states only what is true; its Authority paragraph names the label check, pinned; pr-land writes "harm not computed" when history is off; kinds.py untracked prints paths on stdout and its hint on stderr, so a uv warning is never listed as a stray path, the refusal says what to do, and a crash or a silent failure is refused as a failure. Haiku worker; blind judge listed 2 missing proofs, bounce 1, both fixed. Missing proof, follow-ups: nothing mechanical keeps old hashes or bare #N out of scripts/ and tests/ (the genesis rehearsal\'s scan must); the pointer test checks presence, not the absence of a restated list; the test file\'s module docstring still says the routine names the classes.\n'
-    'Options: (a) merge; the follow-ups go to the genesis rehearsal and the issue-model unit. (b) bounce 2 for a reference guard first.\n'
-    'Recommendation: (a): every claim the diff makes is now true and tested; the guard belongs to the genesis scan, which runs over the whole tree.'
-)
+def land_message(repo: Path, message: str) -> str:
+    """A commit on local main with `message` as its whole text, as the landing writes a goal's commit; returns its sha."""
+    text = repo.parent / "goal-message.txt"
+    text.write_text(message, encoding="utf-8")
+    _git(repo, *_GIT, "commit", "-q", "--allow-empty", "-F", str(text))
+    return _git(repo, "rev-parse", "HEAD").strip()
 
 
-def _pr(number: int, state: str, body: str, *labels: str, title: str | None = None) -> dict:
-    return {"number": number, "state": state, "labels": [{"name": n} for n in labels], "body": body,
-            "title": title or f"feat(#214): change {number}"}
+def goal_message(decision: str) -> str:
+    """Goal 214's commit text: the header, a checklist, its `## Decision` section as given, a verified slot and the `Goal: 214` trailer."""
+    return ("goal(#214): the board\n\nRefs #214\n\n## What Loom now does\n- [x] a\n\n"
+            f"## Decision\n{decision}\n\n## Verified\nOutcome: x\n\nUnit: A\nGoal: 214\n")
 
 
-def _report_env(tmp_path: Path, listed: list) -> dict:
-    return _gh(tmp_path / "gh", pr_list=listed)
+def report_of(log: Log, repo: Path) -> str:
+    """The report for goal 214 read from the checkout `repo`."""
+    return log.ok("report", "--goal", "214", "--repo", str(repo)).stdout
 
 
-_MIXED = [
-    _pr(240, "MERGED", _PR_HELD, "needs-maintainer"),
-    _pr(241, "OPEN", _PR_PENDING, "needs-maintainer"),
-    _pr(239, "MERGED", _PR_HELD_THEN_MERGED, "needs-maintainer"),
-    _pr(254, "MERGED", "Refs #214\n\n## Decision\nNot escalated: no hold, no flag, harm within the line."),
-    _pr(250, "MERGED", "Refs #214\n\n## Decision\nFlagged: removes a test outside the gate tests.", "review-later"),  # retired labels
-    _pr(251, "MERGED", "Refs #214\n\n## Decision\nResolved: adds the lockfile pin for numpy.", "governor-decided",  # class nothing
-        "review-later"),
-    _pr(255, "MERGED", "Refs #214\n\n## Decision\nResolved: a dependency pin.", "needs-maintainer", "governor-decided"),
-    _pr(252, "OPEN", "Refs #214\n\n## Covers\n- a line"),
-    _pr(253, "CLOSED", "Refs #214\n\n## Covers\n- a line"),
-    _pr(300, "MERGED", "Refs #177\n\n## Decision\nNot this goal."),
-    _pr(301, "MERGED", "Mentions Refs #214 in the middle\n\nRefs #214"),
-]
-
-
-def test_report_groups_prs_by_label(tmp_path):
+def test_report_names_the_landed_commit(tmp_path):
     log = Log(tmp_path)
-    out = log.ok("report", "--goal", "214", env=_report_env(tmp_path, _MIXED)).stdout
-    assert out.startswith("# Goal #214: 9 pull request(s)\n")
-    sections = {s.splitlines()[0]: s for s in out.split("\n## ")[1:]}
-    held = sections["Held for the maintainer (needs-maintainer): 4"]
-    assert "- #240 feat(#214): change 240 [merged]" in held
-    assert "    Question: merge the issue model (it changes how we work" in held  # the Decision's sentences, whole
-    assert "    Recommendation: (a): each residual over-counts or fails closed" in held
-    assert "Ruling:" not in held and "pending" not in held  # rulings are listed below; a placeholder is no sentence
-    assert "- #241 " in held and "- #239 feat(#214): change 239 [merged]" in held
-    landed = sections["Landed: 3"]  # a label the doors no longer set (review-later, governor-decided) classes nothing
-    assert "- #254 " in landed and "    Not escalated: no hold" in landed and "- #250 feat(#214): change 250\n" in landed
-    assert "- #251 feat(#214): change 251\n" in landed and "    Resolved: adds" in landed and "- #251 " not in held
-    assert "- #255 feat(#214): change 255 [merged]" in held and "review later" not in out and "governor-decided" not in out
-    assert "- #252 " in sections["Open, no label yet: 1"] and "- #253 " in sections["Closed without landing: 1"]
-    assert "#300" not in out and "#301" not in out  # another goal's PR; a body that only mentions the goal
+    repo = goal_repo(tmp_path / "repo")
+    sha = land_message(repo, goal_message("Question: merge the issue model (it changes how we work).\nRecommendation: (a)."))
+    out = report_of(log, repo)
+    assert out.startswith(f"# Goal #214: landed locally as {sha[:7]}\n")
+    assert "## Decision: 2\n    Question: merge the issue model (it changes how we work).\n    Recommendation: (a).\n" in out
+    assert "Nothing is pushed: after the demo the maintainer pushes local main." in out
+
+
+def test_report_names_a_pushed_goal(tmp_path):
+    log = Log(tmp_path)
+    repo = goal_repo(tmp_path / "repo")
+    sha = land_message(repo, goal_message("none"))
+    origin_has(repo, sha)
+    out = report_of(log, repo)
+    assert out.startswith(f"# Goal #214: pushed as {sha[:7]}\n") and "## Decision: none" in out
+    assert "Nothing is pushed" not in out
+
+
+def test_report_not_landed_without_trailer(tmp_path):
+    log = Log(tmp_path)
+    repo = goal_repo(tmp_path / "repo")
+    _git(repo, *_GIT, "commit", "-q", "--allow-empty", "-m", "goal(#214): the board", "-m", "Refs #214")
+    assert report_of(log, repo).startswith("# Goal #214: not landed\n")
 
 
 def test_long_decision_is_counted(tmp_path):
     log = Log(tmp_path)
-    body = "Refs #214\n\n## Decision\n" + "".join(f"Reason {i}.\n" for i in range(1, 12)) + "\n## Verified\nOutcome: x\n"
-    out = log.ok("report", "--goal", "214", env=_report_env(tmp_path, [_pr(260, "OPEN", body, "needs-maintainer")])).stdout
-    assert "    Reason 8." in out and "Reason 9." not in out and "(+3 more lines in the PR body)" in out
+    repo = goal_repo(tmp_path / "repo")
+    land_message(repo, goal_message("".join(f"Reason {i}.\n" for i in range(1, 12)).rstrip("\n")))
+    out = report_of(log, repo)
+    assert "## Decision: 11" in out and "    Reason 8." in out and "Reason 9." not in out and "(+3 more lines in the goal commit)" in out
 
 
 def test_report_lists_rulings_strikes(tmp_path):
     log = Log(tmp_path)
-    env = _report_env(tmp_path, _MIXED)
+    repo = goal_repo(tmp_path / "repo")
     log.add("loom", "ruling", "Maintainer: no PR size cap", "--ref", "acme/widgets#214", "--by", "maintainer",
             "--quote", 'I don\'t want to keep the cap\nbut "no errors"')
-    log.add("loom", "ruling", "the governor orders the merges", "--ref", "#240")
-    log.add("loom", "ruling", "Maintainer: the cap stays", "--ref", "#241", "--by", "maintainer", "--quote", "7. Okay")
+    log.add("loom", "ruling", "the governor orders the merges", "--ref", "#214")
+    log.add("loom", "ruling", "Maintainer: the cap stays", "--ref", "#214", "--by", "maintainer", "--quote", "7. Okay")
     log.add("loom", "ruling", "Maintainer: another goal", "--ref", "#177", "--by", "maintainer", "--quote", "other")
     log.add("loom", "ruling", "Maintainer: from before quotes", "--ref", "#214", "--by", "maintainer", "--quote", "x")
     log.sql("UPDATE entries SET quote = NULL WHERE summary LIKE '%before quotes'")  # a row the old file held
     log.add("oka", "ruling", "Maintainer: another project", "--ref", "#214", "--by", "maintainer", "--quote", "y")
     log.ok("strike", "3", "--reason", "replaced by the cap going", "--by", "maintainer")
-    out = log.ok("report", "--goal", "214", env=env).stdout
+    out = report_of(log, repo)
     rulings, struck = out.split("\n## Rulings: ")[1].split("\n## Struck rulings: ")
     assert rulings.startswith("3\n")
     assert "- 1 [maintainer] Maintainer: no PR size cap\n    > I don't want to keep the cap\n    > but \"no errors\"" in rulings
@@ -1175,19 +1254,8 @@ def test_report_lists_rulings_strikes(tmp_path):
     assert "    struck by maintainer" in struck and ": replaced by the cap going" in struck
 
 
-_NOT_WRITTEN = "Refs #214\n\n## Verified\nOutcome: pending (the door writes it)\n"
-
-
-def test_report_has_no_label_merges(tmp_path):
-    """The main audit that took the hold label as the maintainer's merge is gone, and so is the list of merges that rested on it."""
-    listed = [_pr(256, "MERGED", _NOT_WRITTEN, "needs-maintainer"), _pr(257, "MERGED", "No Refs line.", "needs-maintainer"), _pr(259, "MERGED", _NOT_WRITTEN)]
-    out = Log(tmp_path).ok("report", "--goal", "214", env=_report_env(tmp_path, listed)).stdout
-    assert "#256" in out and "only the hold label" not in out and "label alone" not in out and "writable by anyone" not in out
-
-
 def test_report_lists_clearings(tmp_path, monkeypatch):
     log = Log(tmp_path)
-    env = _report_env(tmp_path, [])
     # The run's window opens at its start (govreport reads created_at >= started_at, to the second), so the run starts
     # first. The clock moves a second at every reading: a start after the adds would land past every one of them.
     seconds = iter(range(10_000))
@@ -1216,7 +1284,7 @@ def test_report_lists_clearings(tmp_path, monkeypatch):
     log.ok("strike", "5", "--reason", "mine", "--by", "maintainer")
     log.ok("strike", "6", "--reason", "old", "--by", "governor")
     log.ok("strike", "7", "--reason", "old", "--by", "governor")
-    out = log.ok("report", "--goal", "214", env=env).stdout
+    out = report_of(log, tmp_path)
     cleared = out.split("## Urgent entries marked reviewed: 2")[1].split("\n## ")[0]
     assert "- 1 escalation a critical stop\n    marked 2026-10-09T10:00:00Z by maintainer" in cleared
     assert "- 2 escalation an old stop\n    marked 2026-10-01T10:00:00Z by unknown (before the log kept who)" in cleared
@@ -1228,17 +1296,15 @@ def test_report_lists_clearings(tmp_path, monkeypatch):
     log2 = Log(tmp_path / "b")
     log2.add("loom", "escalation", "a critical stop", "--severity", "urgent")
     log2.ok("review", "--mark", "--by", "maintainer")
-    assert "## Urgent entries marked reviewed: 1" in log2.ok("report", "--goal", "214", env=env).stdout
+    assert "## Urgent entries marked reviewed: 1" in report_of(log2, tmp_path)
 
 
-def test_a_report_needs_gh_and_a_goal(tmp_path):
+def test_a_report_needs_a_goal(tmp_path):
     log = Log(tmp_path)
-    down = log.run("report", "--goal", "214", env=_gh(tmp_path / "none"))  # a gh with no answer
-    assert down.returncode == 1 and "gh could not list the pull requests" in down.stderr
-    bad = log.run("report", "--goal", "two", env=_report_env(tmp_path, []))
+    bad = log.run("report", "--goal", "two", "--repo", str(tmp_path))
     assert bad.returncode == 1 and "--goal must be an issue number" in bad.stderr
-    empty = log.ok("report", "--goal", "214", env=_report_env(tmp_path, [])).stdout
-    assert empty.startswith("# Goal #214: 0 pull request(s)") and "## Rulings: 0" in empty
+    empty = report_of(log, tmp_path)  # not a checkout: no goal commit, so not landed
+    assert empty.startswith("# Goal #214: not landed") and "## Rulings: 0" in empty
 
 
 def test_a_struck_urgent_lets_resume_go(tmp_path, prompt_repo):
@@ -1330,7 +1396,8 @@ def stop(log: Log, tmp_path: Path, reason: str = "done", prs: list | None = [_PR
     """`run stop` in the checkout `repo` (default: tmp_path) with a gh that knows the goal's issue and, unless `prs`
     is None, its pull requests."""
     issue = {"done": {"state": "CLOSED", "body": ""}, "demo-ready": {"state": "OPEN", "body": "- [x] a\n"}}.get(reason)
-    env = _gh(tmp_path, **({"issue_view": issue} if issue else {}), **({} if prs is None else {"pr_list": prs}))
+    views = {f"pr_view_{pr['number']}": {"commits": pr.get("commits", [])} for pr in prs or [] if "number" in pr}  # a PR's commits are asked for alone
+    env = _gh(tmp_path, **({"issue_view": issue} if issue else {}), **({} if prs is None else {"pr_list": prs}), **views)
     return log.ok("run", "stop", "--goal", "214", "--reason", reason, "--repo", str(repo or tmp_path), env=env)
 
 
@@ -1417,9 +1484,11 @@ def test_other_stops_delete_nothing(tmp_path, reason):
 def test_the_report_is_saved_first(tmp_path):
     log = Log(tmp_path)
     history(log)
-    stop(log, tmp_path)
+    repo = goal_repo(tmp_path / "repo")
+    sha = land_message(repo, goal_message("none"))
+    stop(log, tmp_path, repo=repo)
     saved = (log.db.parent / "reports" / "goal-214.md").read_text()
-    assert "feat(#214): the first line" in saved and "use the other table" in saved and "> this way instead" in saved
+    assert f"# Goal #214: landed locally as {sha[:7]}" in saved and "use the other table" in saved and "> this way instead" in saved
     assert "use the other table" not in " ".join(summaries(log))  # the homed ruling is in the file, no longer in the log
     assert os.listdir(log.db.parent / "reports") == ["goal-214.md"]
 
@@ -1453,20 +1522,16 @@ def test_an_earlier_report_is_never_replaced(tmp_path):
     assert "use the other table" in (log.db.parent / "reports" / second).read_text()
 
 
-@pytest.mark.parametrize("how", ["a file in the way", "gh cannot list the PRs"])
-def test_a_failed_save_deletes_nothing(tmp_path, how):
+def test_a_failed_save_deletes_nothing(tmp_path):
     log = Log(tmp_path)
     history(log)
     before = rows(log, "SELECT * FROM entries ORDER BY id")
-    if how == "a file in the way":
-        (log.db.parent / "reports").write_text("not a folder\n")
-        result = stop(log, tmp_path)
-    else:
-        result = stop(log, tmp_path, prs=None)  # gh has no answer for the list
+    (log.db.parent / "reports").write_text("not a folder\n")
+    result = stop(log, tmp_path)
     assert "was not pruned" in result.stdout and "nothing was deleted" in result.stdout
     after = rows(log, "SELECT * FROM entries ORDER BY id")
     assert after[:len(before)] == before and len(rows(log, "SELECT * FROM units")) == 5
-    (finding,) = [r for r in after[len(before):] if r[4] == "finding" and "log not pruned" in r[6]]  # (gh down also leaves the merged PRs unread: its own finding)
+    (finding,) = [r for r in after[len(before):] if r[4] == "finding" and "log not pruned" in r[6]]
     assert finding[6].startswith("goal 214 end: log not pruned: ") and (finding[5], finding[7]) == ("notice", "#214")
     assert rows(log, "SELECT state FROM runs") == [("consolidating",)]
 

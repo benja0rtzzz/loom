@@ -19,6 +19,7 @@ from loom.contracts import Bundle
 from loom.core import LazyCommands
 
 from .claude_code_support import PLUGIN, bundle_dict
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 TOOLS = runpy.run_path(str(PLUGIN / "mcp" / "loom_mcp.py"))["TOOLS"]
 RELEASE = "a headless worker session must never release its parent's human-gated proposals"

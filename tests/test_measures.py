@@ -47,6 +47,8 @@ from loom.storage import ObjectiveStatus, RollupStateCorruption, SqliteStorageBa
 from loom.storage.rollup import compile_row_predicate, row_matches
 
 from .support import make_bundle
+from .parse_cache import parsed_once  # noqa: F401  (a fixture)
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 NOW = datetime(2026, 7, 18, 12, 0, 0, tzinfo=timezone.utc)
 

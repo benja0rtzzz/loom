@@ -30,12 +30,11 @@ from loom.secrets import FileSecretBackend
 from loom_devloop import proc, publish, records
 
 from .claude_code_support import PLUGIN, event
-from .devloop_support import (
-    BUNDLES, GOAL_BRANCH, PARENT, ROOT, UNIT, GitHub, Loop, QUIET, install_standins, lines_body, proposal, pull_item, review_request,
-    start_worker,
-)
+from .devloop_support import BUNDLES, PARENT, ROOT, UNIT, GitHub, Loop, QUIET, install_standins, lines_body, proposal, review_request, start_worker
+
 from .parse_cache import parsed_once  # noqa: F401  (a fixture)
 from .test_handler_import_boundary import _scan
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 # The measures that show the model what to hand back (`unit_lines`, `findings`, `reasons`) are read in its prompt, not by a condition.
 pytestmark = pytest.mark.filterwarnings("ignore::loom.contracts.UnusedMeasureWarning")
@@ -103,7 +102,7 @@ def test_handlers_are_the_ones_named():
     handlers = {c.method: c.handler for c in load_bundle(PARENT).capabilities}
     assert handlers == {
         "start_worker": "loom.tools.children:spawn_child", "publish": "loom_devloop.publish:publish",
-        "review": "loom.tools.children:spawn_child", "bounce": "loom.tools.children:hand_to_child", "hold": "loom_devloop.hold:hold",
+        "review": "loom.tools.children:spawn_child", "bounce": "loom.tools.children:spawn_child", "hold": "loom_devloop.hold:hold",
     }
     assert config(WORKER)["capabilities"][0]["handler"] == "loom_devloop.worker:work"
     assert config(REVIEWER)["capabilities"][0]["handler"] == "loom_devloop.reviewer:judge"
@@ -112,7 +111,8 @@ def test_handlers_are_the_ones_named():
 
 _FORBIDDEN = {"merge", "approve", "--merge", "--squash", "--rebase", "--admin", "--delete-branch", "label"}
 #: Every git subcommand the package runs. `push` is not among them: the loop reaches origin through the publish door alone.
-_GIT = {"fetch", "for-each-ref", "rev-parse", "worktree", "symbolic-ref", "status", "add", "apply", "reset", "diff", "show", "merge-base"}
+_GIT = {"fetch", "for-each-ref", "rev-parse", "worktree", "symbolic-ref", "status", "add", "apply", "reset", "diff", "show", "merge-base", "log",
+     "archive", "init", "commit", "-c"}  # the reviewer's scratch: a one-commit repository of the goal tip, made in the package
 
 
 def _calls(tree):
@@ -228,23 +228,23 @@ async def test_zero_open_lines_park_the_agent(tmp_path, monkeypatch, github):
         return result, status
 
     first, status = await turn(0)  # two lines open: the tap counted them from the issue body
-    assert loop.measures(T0)["open_lines"] == 2 and first.reasoned and status == {"lines_done": "active", "pr_held": "active"}
+    assert loop.measures(T0)["open_lines"] == 2 and first.reasoned and status == {"lines_done": "active", "landed": "active"}
 
     github.holder["ticked"] = 3
     second, status = await turn(1)  # zero open: the objective passes, but one passing cycle resolves nothing
     assert loop.measures(T0)["open_lines"] == 0 and status["lines_done"] == "active" and not second.served
-    _, status = await turn(7, poll=False)  # held across the window: met. The PR is not held yet, so the agent is not served and still reasons
-    assert status == {"lines_done": "met", "pr_held": "active"}
+    _, status = await turn(7, poll=False)  # held across the window: met. The goal has not landed yet, so the agent is not served and still reasons
+    assert status == {"lines_done": "met", "landed": "active"}
 
-    github.pulls.append(pull_item(7, GOAL_BRANCH))  # a PR that is open and not held (the land door failed): not the objective
+    loop.put("events", records.landing(3, "9f8e7d6"))  # another goal's landing: not this objective
     await turn(8)
     still, status = await turn(14, poll=False)
-    assert status == {"lines_done": "met", "pr_held": "active"} and not still.served and loop.measures(T0)["held_prs"] == 0
+    assert status == {"lines_done": "met", "landed": "active"} and not still.served and loop.measures(T0)["landed"] == 0
 
-    github.pulls[:] = [pull_item(7, GOAL_BRANCH, held=True)]  # the door's label is on it now: held
+    loop.put("events", records.landing(2, "1a2b3c4"))  # the landing door moved local main to the goal's commit: landed
     await turn(15)
     last, status = await turn(21, poll=False)
-    assert status == {"lines_done": "met", "pr_held": "met"} and last.served and not last.reasoned
+    assert status == {"lines_done": "met", "landed": "met"} and last.served and not last.reasoned
 
     github.holder["ticked"] = 2  # a box unticked again: the reading fails, the retired objective stays retired
     woke, status = await turn(40)
@@ -288,7 +288,7 @@ def standing(loop: Loop, *states: str) -> None:
     for n, state in enumerate(states):
         kind = {"reported": records.REPORT, "outside": records.REPORT, "failed": records.REPORT, "limit": records.REPORT,
                 "working": records.CLAIM, "reviewing": records.CLAIM,
-                "needs_review": records.VERDICT, "clean": records.VERDICT, "refused": records.VERDICT, "fixed": records.VERDICT}.get(state, records.REVIEW)
+                "critical": records.VERDICT, "clean": records.VERDICT, "refused": records.VERDICT}.get(state, records.REVIEW)
         loop.push(kind, f"harness/2-unit{n}", state)
 
 
@@ -296,37 +296,38 @@ def standing(loop: Loop, *states: str) -> None:
 @pytest.mark.parametrize("states, wanted", [
     (["reported"], {"publish": "auto", "review": "deny", "bounce": "deny"}),
     (["clean"], {"publish": "deny", "review": "deny", "bounce": "deny"}),
-    (["needs_review"], {"publish": "deny", "review": "auto", "bounce": "deny"}),
+    (["critical"], {"publish": "deny", "review": "auto", "bounce": "deny"}),  # the goal's one review, once every line is done
     (["reviewed_clean"], {"publish": "deny", "review": "deny", "bounce": "deny"}),
-    (["reviewed_findings"], {"publish": "deny", "review": "deny", "bounce": "auto"}),
+    (["reviewed_findings"], {"publish": "deny", "review": "deny", "bounce": "auto"}),  # the findings go to a fresh fixer
     (["refused"], {"publish": "deny", "review": "deny", "bounce": "auto"}),
     (["outside"], {"publish": "deny", "review": "deny", "bounce": "auto"}),
     (["failed"], {"publish": "deny", "review": "deny", "bounce": "auto"}),
     (["limit"], {"publish": "deny", "review": "deny", "bounce": "auto"}),  # a usage limit mid-wave: nothing is published
-    (["clean", "needs_review"], {"publish": "deny", "review": "auto", "bounce": "deny"}),
+    (["clean", "critical"], {"publish": "deny", "review": "auto", "bounce": "deny"}),
     (["reviewed_clean", "reported", "refused"], {"publish": "auto", "review": "deny", "bounce": "auto"}),
     (["working"], {"publish": "deny", "review": "deny", "bounce": "deny"}),  # work in flight is offered nothing: no second hand, no second judge
     (["reviewing"], {"publish": "deny", "review": "deny", "bounce": "deny"}),
-    (["fixed"], {"publish": "deny", "review": "deny", "bounce": "deny"}),  # reviewed once and fixed: no second review
-    (["working", "needs_review"], {"publish": "deny", "review": "auto", "bounce": "deny"}),
+    (["critical", "reviewed_clean"], {"publish": "deny", "review": "deny", "bounce": "deny"}),  # reviewed once: no second review, even of a critical unit
+    (["working", "critical"], {"publish": "deny", "review": "deny", "bounce": "deny"}),  # a unit in flight holds the review back
     (["reviewing", "refused"], {"publish": "deny", "review": "deny", "bounce": "auto"}),
 ], ids=lambda value: "+".join(value) if isinstance(value, list) and isinstance(value[0], str) else "")
 def test_a_unit_stands_and_the_gate_follows(loop, states, wanted):
-    loop.issue(ticked=1)
+    loop.issue(ticked=3)  # every line done: the goal's end, where its one review is asked
     standing(loop, *states)
     assert {method: loop.decision(method).value for method in wanted} == wanted
 
 
 @pytest.mark.parametrize("states, held", [
     ([], "human"),  # (nothing known of any unit: the lines are all ticked)
-    (["clean"], "human"), (["reviewed_clean", "fixed", "clean"], "human"),
-    (["reported"], "deny"), (["refused"], "deny"), (["needs_review"], "deny"), (["reviewed_findings"], "deny"), (["failed"], "deny"),
+    (["clean"], "human"), (["reviewed_clean", "critical"], "human"),  # a critical unit is closed once the goal's review has run
+    (["critical"], "deny"),  # a critical unit no review has read yet
+    (["reported"], "deny"), (["refused"], "deny"), (["reviewed_findings"], "deny"), (["failed"], "deny"),
     (["outside"], "deny"), (["limit"], "deny"), (["working"], "deny"), (["reviewing"], "deny"),
-    (["clean", "fixed", "needs_review"], "deny"),  # one unit that is not closed holds the whole goal back
+    (["clean", "critical", "reviewed_findings"], "deny"),  # one unit that is not closed holds the whole goal back
 ], ids=lambda value: "+".join(value) if isinstance(value, list) else str(value) or "none")
 def test_hold_needs_every_unit_closed(loop, states, held):
-    """Module-routine Open: the PR opens once every line is ticked AND every unit closed. The door ticks a line at publish, so
-    the lines can be done while a unit still waits for its review or its fix."""
+    """Module-routine Open: the goal lands once every line is ticked AND every unit closed. The door ticks a line at publish, so
+    the lines can be done while a unit still waits for the goal's review or its fix."""
     loop.issue(ticked=3)
     standing(loop, *states)
     assert loop.decision("hold").value == held
@@ -359,8 +360,10 @@ def test_a_lifted_limit_is_bounced(loop):
 
 def test_a_cold_start_asks_a_human(loop):
     assert loop.measures()["unit_state"] == {}  # an empty log reads empty, not as a unit that stands anywhere
-    assert {m: loop.decision(m).value for m in ("publish", "review", "bounce")} == {"publish": "deny", "review": "deny", "bounce": "deny"}
-    assert loop.decision("start_worker") is ApprovalMode.human and loop.decision("hold") is ApprovalMode.human  # no issue seen: absent signal
+    assert {m: loop.decision(m).value for m in ("publish", "bounce")} == {"publish": "deny", "bounce": "deny"}
+    # no issue seen: the lines' state is an absent signal, so the three that read it wait for a person (review: no unit is critical yet)
+    assert loop.decision("start_worker") is ApprovalMode.human and loop.decision("hold") is ApprovalMode.human
+    assert loop.decision("review") is ApprovalMode.human
 
 
 def test_a_worker_starts_only_for_open_lines(loop):
@@ -372,12 +375,10 @@ def test_a_worker_starts_only_for_open_lines(loop):
 
 @pytest.mark.parametrize("change, held", [
     (lambda loop: None, "human"),
-    (lambda loop: loop.pull(), "human"),  # a PR open and not held (the land door failed after the open door): held by the same capability
-    (lambda loop: loop.pull(held=True), "deny"),  # the door's label is on it: held already
-    (lambda loop: loop.pull(merged=True), "deny"),  # merged outside Loom: the tap sees it merged, and there is nothing to hold
+    (lambda loop: loop.push(records.VERDICT, UNIT, records.CRITICAL), "deny"),  # a critical unit no review has read
     (lambda loop: loop.suite("harness-2-demo.xml", failed=1), "deny"),  # a red covering run
     (lambda loop: loop.issue(ticked=2), "deny"),  # a line still open
-], ids=["ready", "pr-open", "pr-held", "pr-merged", "suite-red", "line-open"])
+], ids=["ready", "critical-unreviewed", "suite-red", "line-open"])
 def test_hold_waits_or_is_refused(loop, change, held):
     loop.issue(ticked=3)
     change(loop)
@@ -385,18 +386,21 @@ def test_hold_waits_or_is_refused(loop, change, held):
 
 
 async def test_an_uncalled_review_is_refused(loop):
-    """The model proposes a review while the stored verdict says `none`: the condition refuses it and no reviewer is started."""
-    loop.issue(ticked=1)
-    loop.push(records.VERDICT, UNIT, records.CLEAN, review="none")
+    """The model proposes the goal's review while no unit stands critical: the condition refuses it and no reviewer is started. Once a unit
+    stands critical, with every line done, the same proposal reaches the engine, once."""
+    loop.issue(ticked=3)
+    loop.push(records.VERDICT, UNIT, records.CLEAN)
     result = await loop.cycle(review_request(), at=T0)
     [execution] = result.executions
     assert execution.outcome is LedgerOutcome.rejected and "evaluated false" in execution.errors[0]
     assert loop.runner.launches == []
 
-    loop.push(records.VERDICT, "harness/2-other", records.NEEDS_REVIEW, review="needed")  # another unit's verdict says it is needed
+    loop.push(records.VERDICT, "harness/2-other", records.CRITICAL, reasons=["a referee file changed"])  # another unit stands critical
     result = await loop.cycle(review_request(), at=T0 + MINUTE)
     assert [launch.alias for launch in loop.runner.launches] == ["reviewer"]  # now the same proposal reaches the engine
     assert result.executions[0].outcome is not LedgerOutcome.rejected
+    loop.push(records.REVIEW, "harness/2-other", records.REVIEWED_CLEAN)  # the review has run: it is never asked again
+    assert loop.decision("review") is ApprovalMode.deny
 
 
 async def test_the_hold_waits_for_the_maintainer(loop):
@@ -418,13 +422,23 @@ async def test_the_model_cannot_name_a_second_goal(loop, reply, method):
     assert result.emission_errors and all(f"(method '{method}')" in error for error in result.emission_errors)
 
 
-async def test_a_merged_pr_leaves_nothing_to_ask(loop):
-    """Someone merges the goal's PR outside Loom: the tap shows it merged, both objectives pass, and the model is not so much as asked."""
+async def test_a_landed_goal_leaves_nothing_to_ask(loop):
+    """The landing door moved local main to the goal's commit: both objectives pass, and the model is not so much as asked."""
     loop.issue(ticked=3)
-    loop.pull(merged=True)
+    loop.put("events", records.landing(2, "1a2b3c4"))
     result = await loop.cycle(proposal("hold", goal=2), at=T0)
     assert not result.reasoned and result.executions == [] and loop.transport.calls == []
-    assert loop.measures(T0)["merged_prs"] == 1 and loop.decision("hold") is ApprovalMode.deny  # and were it asked, the condition refuses
+    assert loop.measures(T0)["landed"] == 1
+
+
+def test_a_landed_goal_offered_on_publish(loop):
+    """Once the goal has landed, hold is offered again only when a unit has published since (a fix after a failed demo), not before."""
+    loop.issue(ticked=3)
+    standing(loop, "clean")
+    loop.put("events", records.landing(2, "1a2b3c4"))
+    assert loop.decision("hold") is ApprovalMode.deny
+    loop.push(records.VERDICT, "harness/2-fix", records.CLEAN)
+    assert loop.decision("hold") is ApprovalMode.human
 
 
 def test_session_events_land_beside(loop):
@@ -458,7 +472,7 @@ async def test_every_action_is_an_audit_row(loop, tmp_path, monkeypatch):
         [execution] = result.executions
         ended[method] = execution
     loop.issue(ticked=3)
-    loop.push(records.VERDICT, UNIT, records.CLEAN)  # (the unit is closed now: a PR is held when every unit is)
+    loop.push(records.VERDICT, UNIT, records.CLEAN)  # (the unit is closed now: the goal lands when every unit is)
     result = await loop.cycle(proposal("hold", goal=2), at=T0 + 9 * MINUTE)
     [ended["hold, lines done"]] = result.executions
 

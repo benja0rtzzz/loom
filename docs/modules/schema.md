@@ -8,7 +8,5 @@ before a worker spawns; illegal states stay unspellable (ADR 0007).
 `tests/bundles/`, their tests.
 **Restriction:** `contracts/` is reviewed (the schema); `config/` is reviewed. The schema gate precedes the
 issue: the governor brings the proposed spelling as a question first.
-**Known inputs:** ADR 0007 §7 (declared-but-unhonored, schema side); ADR 0010 §2
-(NotificationTransport/Channel spelling).
 **Done when:** every field in the `Bundle` model has a runtime reader or a
 load-time refusal, pinned by a test that fails when either goes missing.

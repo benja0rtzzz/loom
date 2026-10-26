@@ -468,7 +468,7 @@ def test_cli_untracked_names_the_leftovers(repo, tmp_path):
     manifest_file.write_text(_BASE + _DOCS)
     (repo / "stray.txt").write_text("x\n")
     result = run(repo, "untracked", str(repo), "--manifest", str(manifest_file))
-    # the paths are data, on stdout one a line; the hint is a diagnostic, on stderr (pr-land.sh lists stdout only)
+    # the paths are data, on stdout one a line; the hint is a diagnostic, on stderr (land.sh lists stdout only)
     assert result.returncode == 1 and result.stdout == "stray.txt\n"
     assert "Move each out of the checkout" in result.stderr and "stray.txt" not in result.stderr
     (repo / "stray.txt").unlink()
@@ -521,6 +521,23 @@ def test_gitignore_is_the_allowlist():
     """What git ignores is what a checkout may hold untracked: one list, written twice."""
     lines = [line.strip().rstrip("/") for line in (_ROOT / ".gitignore").read_text().splitlines()]
     assert sorted(line for line in lines if line and not line.startswith("#")) == sorted(_REAL.allow)
+
+
+@pytest.mark.parametrize(("held", "clean"), [
+    (".claude/scheduled_tasks.lock", True), (".claude/other.lock", False), (".claude/scheduled_tasks.json", False),
+    (".claude/scheduled_tasks.lock.bak", False), (".claude/sub/scheduled_tasks.lock", False), ("docs/scheduled_tasks.lock", False),
+], ids=["the lock", "a stray", "a sibling", "a backup", "a subfolder", "another folder"])
+def test_the_scheduler_lock_is_clean(repo, held, clean):
+    """Claude Code's session scheduler holds `.claude/scheduled_tasks.lock` while a session's task is pending: a checkout
+    holding only that is clean under the real allowlist, and no other file is, not even a sibling of the same stem, the same
+    name in another folder or a backup of it."""
+    (repo / ".gitignore").write_text((_ROOT / ".gitignore").read_text())
+    git(repo, "add", ".gitignore")
+    git(repo, "commit", "-q", "-m", "ignore")
+    (repo / held).parent.mkdir(parents=True)
+    (repo / held).write_text("x\n")
+    result = run(repo, "untracked", str(repo))
+    assert (result.returncode, result.stdout) == ((0, "") if clean else (1, held + "\n"))
 
 
 @pytest.mark.parametrize("held", [None, "log"], ids=["empty", "with a file"])

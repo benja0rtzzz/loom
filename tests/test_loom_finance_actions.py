@@ -22,6 +22,8 @@ from loom.contracts.action import ActionProposal
 from loom.safety.registry import Registry
 from loom_finance.actions import ALERT_FILENAME, AlertAlreadyExists, write_alert
 
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
+
 _BUNDLE_PATH = Path(__file__).resolve().parent / "bundles" / "bundle.finance.yaml"
 
 

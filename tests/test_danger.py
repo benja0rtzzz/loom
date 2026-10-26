@@ -42,7 +42,7 @@ _MANIFEST = kinds.load_manifest(kinds.default_manifest_path())
     ("tests/budget.py", ["how we work"]), ("tests/tooling.py", ["how we work"]),
     ("tests/doors.py", ["how we work"]),  # the helper the gate tests stand on
     ("tests/conftest.py", ["how we work"]), ("tests/sub/conftest.py", ["how we work"]),
-    ("tests/sub/deeper/conftest.py", ["how we work"]), ("tests/test_pr_doors.py", ["how we work"]),
+    ("tests/sub/deeper/conftest.py", ["how we work"]), ("tests/test_door_wrappers.py", ["how we work"]),
     # what decides which tests run, and how a diff is read: a conftest anywhere, the runner configs, .gitattributes
     ("conftest.py", ["how we work"]), ("connectors/adapters/gmail/tests/conftest.py", ["how we work"]),
     ("src/loom/conftest.py", ["how we work"]), ("pytest.ini", ["how we work"]), ("tox.ini", ["how we work"]),
@@ -103,7 +103,7 @@ def test_a_near_miss_is_not_a_match(path):
 @pytest.mark.parametrize(("path", "classes"), [
     ("Scripts/x.sh", ["how we work"]), (".Claude/settings.json", ["how we work"]), ("Claude.md", ["how we work"]),
     ("DOCS/protocols/x.md", ["how we work"]), ("docs/Protocols/x.md", ["how we work"]), (".GITHOOKS/pre-commit", ["how we work"]),
-    ("Kinds.TOML", ["how we work"]), ("Tests/Budget.py", ["how we work"]), ("TESTS/TEST_PR_DOORS.PY", ["how we work"]),
+    ("Kinds.TOML", ["how we work"]), ("Tests/Budget.py", ["how we work"]), ("TESTS/TEST_DOOR_WRAPPERS.PY", ["how we work"]),
     ("CONFTEST.PY", ["how we work"]), (".GitAttributes", ["how we work"]), ("Connectors/Adapters/Gmail/Src/AUTH.PY", ["credentials"]),
     ("Docs/Decisions/0001-x.md", ["decision text"]), ("Design.md", ["decision text"]),
     ("Pyproject.toml", ["dependencies"]), ("UV.LOCK", ["dependencies"]),
@@ -134,7 +134,7 @@ def test_no_class_names_a_gone_connector():
 
 def test_gate_tests_are_the_listed_files():
     gates = danger.GATE_TESTS
-    assert "tests/test_pr_doors.py" in gates and "tests/budget.py" not in gates and "tests/conftest.py" not in gates
+    assert "tests/test_door_wrappers.py" in gates and "tests/budget.py" not in gates and "tests/conftest.py" not in gates
     assert all(danger.touches(p) == ["how we work"] for p in gates)
 
 
@@ -230,7 +230,7 @@ _DANGER = _CLASSES.format('"scripts/", "kinds.toml"') + 'PROSE = ("docs/protocol
 _GATES = {
     "scripts/danger.py": _DANGER,
     "tests/budget.py": "CPU_SECONDS = {PRODUCT: 80.0, TOOLING: 170.0}\nMIN_ITEMS = 100\n",
-    "scripts/pr_land.py": "MAX_DECISION_WORDS = 300\nCPU_FLAG_PERCENT = 85\n",
+    "scripts/land_door.py": "CPU_FLAG_PERCENT = 85\n",
     "scripts/tracker.py": "MAX_WORDS = 400\nWHY_MIN = 200\n",
     "kinds.toml": "[kind.adr]\nper_file = 1500\n",
     ".claude/settings.json": _DENY,
@@ -288,7 +288,7 @@ _HEADS = {
         "tests/test_added.py": "def test_a():\n    pass\n", "connectors/tool/tests/test_new.py": "def test_b():\n    pass\n",
         "tests/test_plain.py": "def test_a():\n    pass\n\n\ndef test_extra():\n    pass\n"}),
 }
-_LAND = "MAX_DECISION_WORDS = {}\nCPU_FLAG_PERCENT = 85\n"
+_LAND = "CPU_FLAG_PERCENT = {}\n"
 _TRACKER = "MAX_WORDS = {}\nWHY_MIN = {}\n"
 _BUDGET = "CPU_SECONDS = {{PRODUCT: 80.0, TOOLING: {}}}\nMIN_ITEMS = {}\n"
 _PYPROJECT = '[project]\nname = "x"\ndependencies = [{}]\n'
@@ -381,12 +381,12 @@ _CHANGES = {
     "min_items_raised": ({"tests/budget.py": _BUDGET.format(170.0, 200)},
                          [("b", "raises the fewest tests of a group its budget judges from 100 to 200")], [_ref("tests/budget.py")]),
     "budget_lowered": ({"tests/budget.py": _BUDGET.format(100.0, 50)}, [], [_ref("tests/budget.py")]),
-    "cap_removed": ({"scripts/pr_land.py": "CPU_FLAG_PERCENT = 85\n"},
-                    [("b", "removes the most words in a decision for the maintainer (it was 300)")], [_ref("scripts/pr_land.py")]),
+    "cap_removed": ({"scripts/land_door.py": "CAP_OTHER = 85\n"},
+                    [("b", "removes the budget share at which a test group is listed (it was 85%)")], [_ref("scripts/land_door.py")]),
     "minimum_lowered": ({"scripts/tracker.py": _TRACKER.format(400, 100)},
                         [("b", "lowers the fewest characters in a goal's Why section from 200 to 100")], [_ref("scripts/tracker.py")]),
     "minimum_raised": ({"scripts/tracker.py": _TRACKER.format(400, 300)}, [], [_ref("scripts/tracker.py")]),
-    "cap_lowered": ({"scripts/pr_land.py": _LAND.format(200)}, [], [_ref("scripts/pr_land.py")]),
+    "cap_lowered": ({"scripts/land_door.py": _LAND.format(70)}, [], [_ref("scripts/land_door.py")]),
     "max_words_raised": ({"scripts/tracker.py": _TRACKER.format(500, 200)},
                          [("b", "raises the most words in a goal issue from 400 to 500")], [_ref("scripts/tracker.py")]),
     "kinds_raised": ({"kinds.toml": "[kind.adr]\nper_file = 1600\n"},
@@ -949,7 +949,7 @@ def _hidden(repo, head, subject):
     ("lock_only", "test(unit): lock", True),
 ], ids=lambda v: v if isinstance(v, str) else None)
 def test_a_type_cannot_hide_code(repo, head, subject, refused):
-    """The type is what the PR's reader sees: docs touches prose only, test touches tests and their data only, any
+    """The type is what the goal's reader sees: docs touches prose only, test touches tests and their data only, any
     other type that may not carry code (chore, a type nobody listed) touches no code, by the kinds of kinds.toml."""
     got = _hidden(repo, head, subject)
     assert (got is not None) is refused, got
@@ -1055,7 +1055,7 @@ def test_churn_keeps_log_order_for_ties(repo, monkeypatch):
     assert danger.recent_sets(repo, "main", 1, _MANIFEST) == [{"src/newest.py"}]
 
 
-# --- the holds and the flags (what the PR doors read: `danger.py outcome`) --------------------------------------
+# --- the holds and the flags (what the unit and landing doors read: `danger.py outcome`) --------------------------------------
 
 
 def _landing(repo, head, fit=None, subject=None):
@@ -1128,8 +1128,8 @@ def test_prose_is_no_referee_code(path):
 
 
 @pytest.mark.parametrize("path", [
-    "scripts/pr_land.py", ".githooks/pre-commit", ".claude/settings.json", ".claude/hooks/h.sh", ".claude/agents/a.json", ".mcp.json",
-    ".github/CODEOWNERS", "kinds.toml", "tests/budget.py", "tests/doors.py", "tests/test_pr_doors.py", "conftest.py", "pytest.ini",
+    "scripts/land_door.py", ".githooks/pre-commit", ".claude/settings.json", ".claude/hooks/h.sh", ".claude/agents/a.json", ".mcp.json",
+    ".github/CODEOWNERS", "kinds.toml", "tests/budget.py", "tests/doors.py", "tests/test_door_wrappers.py", "conftest.py", "pytest.ini",
 ])
 def test_the_rest_is_referee_code(path):
     assert danger.work_paths([path]) == ([], [path])
@@ -1215,7 +1215,7 @@ def test_no_false_credential_hold(repo):
 
 def test_every_cap_is_still_set():
     """The reader of the caps finds them by name: a renamed constant would drop out of the specifics unseen. Each
-    table is read in full: a file in both (scripts/pr_land.py, scripts/tracker.py) is held to its names in each, so
+    table is read in full: a file in both (scripts/land_door.py, scripts/tracker.py) is held to its names in each, so
     one table cannot shadow the other. tests/test_tooling_map.py keeps each file read here mapped to this test."""
     for table_name, table in (("CAPS", danger.CAPS), ("MINS", danger.MINS)):
         for path, names in table.items():

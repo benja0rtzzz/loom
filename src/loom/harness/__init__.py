@@ -1,12 +1,14 @@
-"""Harnesses: Claude Code and Codex as agents that edit files in a workspace.
+"""Harnesses: Claude Code, Codex and Loom itself as agents that edit files in a workspace.
 
-:mod:`.types` is the type both share; :mod:`.claude_code` and :mod:`.codex` are
+:mod:`.types` is the type they share; :mod:`.claude_code` and :mod:`.codex` are
 separate implementations that import neither each other nor anything of this
-package beyond the type. Nothing under ``loom.core`` calls them yet.
+package beyond the type, and :mod:`.native` drives a bundle's own cycles
+(:mod:`loom.core.run`) in their place. Nothing under ``loom.core`` calls a harness.
 """
 
 from .claude_code import ClaudeCodeHarness
 from .codex import CodexHarness
+from .native import NativeHarness
 from .types import (
     Harness,
     HarnessError,
@@ -27,4 +29,5 @@ __all__ = [
     "HarnessRunFailed",
     "HarnessUnavailable",
     "HarnessUsage",
+    "NativeHarness",
 ]

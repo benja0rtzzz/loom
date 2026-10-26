@@ -36,6 +36,9 @@ from loom.safety.executor import Executor
 from loom.safety.registry import Registry
 from loom.storage import SqliteStorageBackend
 
+from .one_certificate import one_certificate  # noqa: F401  (a fixture)
+from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
+
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
 _ACTOR = Principal(id="scheduler", kind=PrincipalKind.schedule, roles=[], authenticated=True)
