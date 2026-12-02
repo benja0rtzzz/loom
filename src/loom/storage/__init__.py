@@ -12,6 +12,7 @@ from ..audit.ledger import AuditEntry, CheckpointStage
 from .backend import (
     GENESIS_CURSOR,
     AuditWindowUsage,
+    TokenCounts,
     CycleCursor,
     CycleLockUnavailable,
     CyclePage,
@@ -63,6 +64,7 @@ from .workspace import children_dir, workspace_dir
 __all__ = [
     "AuditEntry",
     "AuditWindowUsage",
+    "TokenCounts",
     "KeptSession",
     "SessionOwner",
     "CheckpointStage",

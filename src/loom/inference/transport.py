@@ -1,9 +1,10 @@
 """``ChatTransport`` — one interface, N ways to reach a model.
 
-Four implementations today: OpenAI-compatible HTTP (:mod:`loom.inference.http`),
-the ``codex-cli`` subprocess (:mod:`loom.inference.codex`), the ``claude`` (Claude
-Code CLI) subprocess (:mod:`loom.inference.claude`), and the in-process
-``mlx-lm`` transport (:mod:`loom.inference.mlx`). Everything above this seam
+Five implementations today: OpenAI-compatible HTTP (:mod:`loom.inference.http`),
+Anthropic's Messages API (:mod:`loom.inference.anthropic`), the ``codex-cli``
+subprocess (:mod:`loom.inference.codex`), the ``claude`` (Claude Code CLI)
+subprocess (:mod:`loom.inference.claude`), and the in-process ``mlx-lm``
+transport (:mod:`loom.inference.mlx`). Everything above this seam
 (structured output, the core loop) sees only this interface, so a bundle swaps
 brains by config alone (``InferenceConfig.provider``).
 """
@@ -22,6 +23,7 @@ from .types import Completion, Message, SessionRef, TransportError
 #: anything else (local mlx_lm.server, vLLM, a self-hosted proxy) states its
 #: ``endpoint`` explicitly in the bundle.
 _DEFAULT_ENDPOINTS = {
+    "anthropic": "https://api.anthropic.com/v1",
     "openai": "https://api.openai.com/v1",
     "openrouter": "https://openrouter.ai/api/v1",
 }
@@ -36,6 +38,10 @@ CODEX_PROVIDER = "codex-cli"
 #: transport instead of HTTP. Same failure mode as `CODEX_PROVIDER` if the
 #: spelling drifts from what a bundle declares (`provider: claude-cli`).
 CLAUDE_PROVIDER = "claude-cli"
+
+#: The provider name that routes to the Anthropic Messages API transport instead of the
+#: OpenAI-compatible HTTP one (its wire protocol differs, so the HTTP branch would mis-speak it).
+ANTHROPIC_PROVIDER = "anthropic"
 
 #: The provider name that routes to the in-process mlx-lm transport
 #: instead of HTTP. `endpoint` is meaningless here — there is no server — so
@@ -128,6 +134,24 @@ def build_transport(
         from .mlx import MlxChatTransport
 
         return MlxChatTransport(model=config.model)
+
+    if config.provider == ANTHROPIC_PROVIDER:
+        from .anthropic import AnthropicChatTransport
+
+        env_key = os.environ.get(f"{ANTHROPIC_PROVIDER.upper()}_API_KEY")
+        # A key is required: the start fails here, as a missing secret does, not on the first call.
+        if key_source is None and not (api_key or env_key):
+            raise ValueError(
+                "provider 'anthropic' needs a key: set inference.secret_ref, or ANTHROPIC_API_KEY "
+                "in the environment"
+            )
+        return AnthropicChatTransport(
+            endpoint=config.endpoint or _DEFAULT_ENDPOINTS[ANTHROPIC_PROVIDER],
+            model=config.model,
+            api_key=api_key or env_key,
+            api_key_source=key_source,
+            prompt_cache=config.prompt_cache,
+        )
 
     endpoint = config.endpoint or _DEFAULT_ENDPOINTS.get(config.provider)
     if endpoint is None:

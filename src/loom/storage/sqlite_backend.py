@@ -43,6 +43,8 @@ from ..contracts.runtime import Notification
 from ..util.time import from_utc_iso, now_utc, to_utc, to_utc_iso
 from .backend import (
     AuditWindowUsage,
+    TokenCounts,
+    turn_cycle_id,
     CycleCursor,
     CyclePage,
     KeptSession,
@@ -129,7 +131,8 @@ _TOMBSTONE_MIN_FLOOR = timedelta(days=1)
 # 15 = the `conversation_session` table, one kept session per conversation -- brand-new, so no step of its own.
 # 16 = `conversations` gain channel/customer/state/operator/last_turn_at/closed_at/deleted_at (ALTERs), and
 # `turns.role` also admits `operator`: a CHECK cannot be altered, so the table is rebuilt (the migration's one DROP).
-_STORE_VERSION = 16
+# 17 = the audit ledger gains the cache-read, cache-creation and reasoning token counts (ALTERs, like 10).
+_STORE_VERSION = 17
 
 # The closed `select` vocabulary: the envelope's own
 # columns (including the raw `fields` JSON blob, selectable whole) plus any
@@ -918,6 +921,15 @@ class SqliteStorageBackend(StorageBackend):
                     "(SELECT MAX(ts) FROM turns WHERE turns.conversation_id = conversations.id) "
                     "WHERE last_turn_at IS NULL"
                 )
+            if version < 17:
+                # The three token counts: the same idempotent helper as the other ledger
+                # columns -- a store rebuilt under the version-0 step already carries them.
+                for column in (
+                    audit_ledger.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS,
+                    audit_ledger.GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS,
+                    audit_ledger.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS,
+                ):
+                    self._add_column_if_absent("audit_ledger", column, "INTEGER")
             if version < _STORE_VERSION:
                 self._conn.execute(f"PRAGMA user_version = {_STORE_VERSION}")
             self._conn.commit()
@@ -1755,6 +1767,30 @@ class SqliteStorageBackend(StorageBackend):
         )
         self._conn.commit()
         return seq
+
+    def _tokens(self, cycle_ids: str, params: tuple[str, ...]) -> TokenCounts:
+        """The five counts summed over the model-call rows whose `cycle_id` (indexed) is in `cycle_ids`, a
+        parameter list or subquery. SQL's SUM is NULL when no row reports the count."""
+        sums = ", ".join(f'SUM("{column}")' for column in (
+            audit_ledger.GEN_AI_USAGE_INPUT_TOKENS, audit_ledger.GEN_AI_USAGE_OUTPUT_TOKENS,
+            audit_ledger.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS, audit_ledger.GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS,
+            audit_ledger.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS,
+        ))
+        row = self._conn.execute(
+            f"SELECT {sums} FROM audit_ledger WHERE checkpoint_stage = ? AND cycle_id IN ({cycle_ids})",
+            (audit_ledger.CheckpointStage.inferred.value, *params),
+        ).fetchone()
+        return TokenCounts(*row)
+
+    def turn_tokens(self, turn_id: str) -> TokenCounts:
+        return self._tokens("?, ?", (turn_id, turn_cycle_id(turn_id)))
+
+    def conversation_tokens(self, conversation_id: str) -> TokenCounts:
+        return self._tokens(
+            "SELECT turn_id FROM turns WHERE conversation_id = ? "
+            "UNION ALL SELECT ? || turn_id FROM turns WHERE conversation_id = ?",
+            (conversation_id, turn_cycle_id(""), conversation_id),
+        )
 
     def conversation_of_turn(self, turn_id: str) -> str | None:
         row = self._conn.execute(

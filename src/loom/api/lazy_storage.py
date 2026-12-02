@@ -33,6 +33,7 @@ from ..contracts.runtime import Notification
 from ..safety.measures import NO_DATA, MeasureValue
 from ..storage import (
     AuditWindowUsage,
+    TokenCounts,
     ChildExit,
     ConversationState,
     CycleCommandRecord,
@@ -552,6 +553,12 @@ class PendingStorage(StorageBackend):
 
     def turns_after(self, cursor: int, *, limit: int) -> list[tuple[int, TurnRecord]]:
         return self._read([], lambda real: real.turns_after(cursor, limit=limit))
+
+    def turn_tokens(self, turn_id: str) -> TokenCounts:
+        return self._read(TokenCounts(), lambda real: real.turn_tokens(turn_id))
+
+    def conversation_tokens(self, conversation_id: str) -> TokenCounts:
+        return self._read(TokenCounts(), lambda real: real.conversation_tokens(conversation_id))
 
     def conversation_of_turn(self, turn_id: str) -> str | None:
         return self._read(None, lambda real: real.conversation_of_turn(turn_id))

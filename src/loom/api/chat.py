@@ -21,6 +21,7 @@ import asyncio
 import logging
 import uuid
 from collections.abc import Callable
+from dataclasses import asdict
 from datetime import datetime
 from typing import Any
 
@@ -35,7 +36,7 @@ from ..core.chat import (
 )
 from ..core import handoff
 from ..core.commands import Commands, CommandsUnavailable, ErrorKind, LazyCommands
-from ..storage.backend import CycleLockUnavailable, StorageBackend, StorageFull
+from ..storage.backend import CycleLockUnavailable, StorageBackend, StorageFull, TokenCounts
 from ..util.time import now_utc
 from .lazy_storage import PendingStorage
 from .zone import refuse_host_timezone
@@ -130,9 +131,10 @@ def _require_conversation(storage: StorageBackend, conversation_id: str) -> None
         raise HTTPException(status_code=404, detail=f"no conversation {conversation_id!r}")
 
 
-def _turn_wire(conversation_id: str, result: TurnResult) -> dict[str, Any]:
+def _turn_wire(conversation_id: str, result: TurnResult, total: TokenCounts) -> dict[str, Any]:
     """The turn as the API names it: its seq, the reply, each action of every round (with its 1-based `round`)
-    and its recorded outcome, and the closed error kind of a failed turn (`None` when it answered) and its `cause` (`core.chat.TurnResult`)."""
+    and its recorded outcome, and the closed error kind of a failed turn (`None` when it answered) and its `cause` (`core.chat.TurnResult`). `usage` is the turn's
+    tokens, `conversation_usage` the conversation's running total; a count no model call reported is `None`."""
     return {
         "conversation_id": conversation_id,
         "turn_id": result.turn_id,
@@ -144,6 +146,8 @@ def _turn_wire(conversation_id: str, result: TurnResult) -> dict[str, Any]:
         "left_out": result.left_out,
         "actions": result.actions,
         "state": result.state,
+        "usage": asdict(result.usage),
+        "conversation_usage": asdict(total),
     }
 
 
@@ -222,7 +226,7 @@ def build_router(
             raise HTTPException(status_code=507, detail=str(exc)) from exc
         except ValueError as exc:  # the bundle's own wiring refuses a turn (`core.chat.take_turn`)
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        wire = _turn_wire(conversation_id, result)
+        wire = _turn_wire(conversation_id, result, storage.conversation_tokens(conversation_id))
         if result.error is None:
             return wire
         raise HTTPException(
@@ -277,6 +281,8 @@ def build_router(
             "conversation_id": conversation_id,
             "turns": [t.model_dump(mode="json") for t in page],
             "next_after": page[-1].seq if more else None,
+            # The whole conversation's, whatever page is read.
+            "conversation_usage": asdict(storage.conversation_tokens(conversation_id)),
         }
 
     return router

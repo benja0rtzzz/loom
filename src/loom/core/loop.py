@@ -1076,6 +1076,9 @@ class _LedgeredTransport(ChatTransport):
             gen_ai_provider_name=self._bundle.inference.provider,
             gen_ai_client_operation_duration=duration,
             gen_ai_conversation_id=conversation,
+            gen_ai_usage_cache_read_input_tokens=usage.cache_read_tokens if usage is not None else None,
+            gen_ai_usage_cache_creation_input_tokens=usage.cache_write_tokens if usage is not None else None,
+            gen_ai_usage_reasoning_output_tokens=usage.reasoning_tokens if usage is not None else None,
         )
         if self._bundle.audit.transcripts:
             self._storage.write_model_call(

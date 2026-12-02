@@ -217,11 +217,11 @@ def test_v14_store_migrates_once(tmp_path):
     assert storage.conversation_session("conv-none") is None
     storage.close()
     conn = sqlite3.connect(str(db_path))
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == sqlite_backend._STORE_VERSION == 16
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == sqlite_backend._STORE_VERSION == 17
     conn.close()
 
     again = SqliteStorageBackend(make_bundle("v14-store", storage={"options": {"path": str(db_path)}}))
     again.close()
     conn = sqlite3.connect(str(db_path))
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 16
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 17
     conn.close()

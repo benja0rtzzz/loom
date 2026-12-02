@@ -17,6 +17,30 @@ from .transport import ChatTransport
 from .types import Completion, Message, TokenUsage, TransportError
 
 
+def _detail(block: Any, key: str) -> int | None:
+    """One count out of a provider's ``*_details`` block (OpenAI and OpenRouter
+    report cached and reasoning tokens there). Absent, or a block or value of
+    the wrong shape, reads as ``None``: the count was not reported, so it is
+    never guessed, and a malformed block never costs the completion."""
+    if not isinstance(block, dict):
+        return None
+    value = block.get(key)
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _token_usage(usage: dict[str, Any]) -> TokenUsage:
+    prompt_details = usage.get("prompt_tokens_details")
+    completion_details = usage.get("completion_tokens_details")
+    return TokenUsage(
+        prompt_tokens=usage.get("prompt_tokens"),
+        completion_tokens=usage.get("completion_tokens"),
+        total_tokens=usage.get("total_tokens"),
+        cache_read_tokens=_detail(prompt_details, "cached_tokens"),
+        cache_write_tokens=_detail(prompt_details, "cache_write_tokens"),
+        reasoning_tokens=_detail(completion_details, "reasoning_tokens"),
+    )
+
+
 class HttpChatTransport(ChatTransport):
     """Chat against ``<endpoint>/chat/completions``.
 
@@ -104,13 +128,7 @@ class HttpChatTransport(ChatTransport):
         return Completion(
             text=text,
             model=data.get("model"),
-            usage=TokenUsage(
-                prompt_tokens=usage.get("prompt_tokens"),
-                completion_tokens=usage.get("completion_tokens"),
-                total_tokens=usage.get("total_tokens"),
-            )
-            if isinstance(usage, dict)
-            else None,
+            usage=_token_usage(usage) if isinstance(usage, dict) else None,
             raw=data,
         )
 

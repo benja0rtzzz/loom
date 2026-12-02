@@ -163,6 +163,24 @@ class CyclePage:
     next_cursor: CycleCursor | None
 
 
+def turn_cycle_id(turn_id: str) -> str:
+    """The id of the cycle a turn runs: how that cycle's ledger rows are found again from the turn."""
+    return f"cycle-{turn_id}"
+
+
+@dataclass(frozen=True)
+class TokenCounts:
+    """The tokens some model-call (``inferred``) ledger rows report, each count summed over the rows that
+    report it and ``None`` when none does: never estimated. ``input_tokens`` is the whole prompt, cached
+    parts included."""
+
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cache_read_tokens: int | None = None
+    cache_write_tokens: int | None = None
+    reasoning_tokens: int | None = None
+
+
 @dataclass(frozen=True)
 class AuditWindowUsage:
     """One rolling-window aggregate over the audit ledger: how many inference
@@ -786,6 +804,15 @@ class StorageBackend(ABC):
     def turns_after(self, cursor: int, *, limit: int) -> list[tuple[int, TurnRecord]]:
         """Up to ``limit`` turns appended after journal id ``cursor``, in append order across every
         conversation, each with its journal id: the store-wide tail `api.stream` drains."""
+
+    @abstractmethod
+    def turn_tokens(self, turn_id: str) -> TokenCounts:
+        """The tokens of one turn's model calls, its opening cycle's included (`turn_cycle_id`)."""
+
+    @abstractmethod
+    def conversation_tokens(self, conversation_id: str) -> TokenCounts:
+        """`turn_tokens` over every turn the conversation holds: a query of the ledger, no stored counter. Rows
+        no longer in the store (archived, ADR 0013 §9) and a conversation whose turns were deleted add nothing."""
 
     @abstractmethod
     def conversation_of_turn(self, turn_id: str) -> str | None:

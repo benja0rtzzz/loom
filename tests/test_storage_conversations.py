@@ -92,7 +92,7 @@ def test_store_at_twelve_gains_the_tables(tmp_path):
     assert storage.append_turn("conv-a", turn_id="t1", role="customer", text="hi", ts=_T0) == 1
     storage.close()
     conn = sqlite3.connect(str(db_path))
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == sqlite_backend._STORE_VERSION == 16
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == sqlite_backend._STORE_VERSION == 17
     conn.close()
 
 
@@ -113,7 +113,7 @@ def test_store_at_thirteen_gains_the_rest(tmp_path):
     assert storage.append_turn("conv-a", turn_id="t1", role="customer", text="hi", ts=_T0) == 1
     storage.close()
     conn = sqlite3.connect(str(db_path))
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == sqlite_backend._STORE_VERSION == 16
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == sqlite_backend._STORE_VERSION == 17
     assert conn.execute("SELECT COUNT(*) FROM turn_journal").fetchone()[0] == 1
     assert conn.execute("SELECT COUNT(*) FROM conversation_session").fetchone()[0] == 0
     conn.close()
@@ -121,5 +121,5 @@ def test_store_at_thirteen_gains_the_rest(tmp_path):
     reopened = SqliteStorageBackend(_bundle(db_path))
     reopened.close()
     conn = sqlite3.connect(str(db_path))
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 16
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 17
     conn.close()

@@ -16,12 +16,13 @@ conversation resumes its own session (`core.loop.request_kept`).
 from __future__ import annotations
 
 import copy
+import functools
 import json
 import unicodedata
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
 
@@ -46,7 +47,7 @@ from ..safety.executor import Executor
 from ..safety.measures import MeasureValue
 from ..safety.registry import Registry
 from ..secrets import SecretBackend
-from ..storage.backend import CycleRunning, SessionOwner, StorageBackend
+from ..storage.backend import CycleRunning, SessionOwner, StorageBackend, TokenCounts, turn_cycle_id
 from ..storage.records import TurnRecord
 from ..tools.claude_cli import ClaudeCliTimeout
 from ..tools.codex_cli import CodexCliTimeout
@@ -237,7 +238,8 @@ class TurnResult:
     `rejected`, `invalid`, `handler_error`, `invalid_result`), `result` and `errors`, taken from what the
     executor returned. A failed turn keeps the actions that ran before the failure. `cause` is the failure
     as `core.loop.failure_text` states it (a failed turn only), so a broken model and a bad reply tell apart;
-    it is stored with the turn's `error` and says when no ledger row was written."""
+    it is stored with the turn's `error` and says when no ledger row was written. `usage` is the tokens the
+    turn's model calls reported, its opening cycle's included (`StorageBackend.turn_tokens`)."""
 
     conversation_id: str
     turn_id: str
@@ -249,6 +251,7 @@ class TurnResult:
     actions: list[dict[str, Any]]
     cause: str | None = None
     state: str = "agent"  # who holds the conversation after the turn; outside `agent` the model said nothing
+    usage: TokenCounts = TokenCounts()
 
 
 def _reply_of(output: dict[str, Any]) -> str | None:
@@ -487,6 +490,17 @@ async def _round_after(
     raise EmissionInvalid(errors, attempts=1 + schema.max_retries)
 
 
+def _with_usage(turn: Callable[..., Awaitable[TurnResult]]) -> Callable[..., Awaitable[TurnResult]]:
+    """Every way a turn ends reports its tokens, read from the ledger after its last call."""
+    @functools.wraps(turn)
+    async def counted(bundle: Bundle, storage: StorageBackend, *args: Any, **kwargs: Any) -> TurnResult:
+        result = await turn(bundle, storage, *args, **kwargs)
+        return replace(result, usage=storage.turn_tokens(result.turn_id))
+
+    return counted
+
+
+@_with_usage
 async def take_turn(
     bundle: Bundle,
     storage: StorageBackend,
@@ -570,7 +584,7 @@ async def take_turn(
                 await run_cycle(
                     bundle, storage, registry, executor, actor=actor, transport=transport,
                     now=now, timezone=timezone, supervisor=supervisor, adapters=adapters, secrets=secrets,
-                    embedder=embedder, http_client=http_client,
+                    embedder=embedder, http_client=http_client, cycle_id=turn_cycle_id(turn_id),
                 )
                 cycle_ran = True
             except CycleRunning:

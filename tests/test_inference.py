@@ -314,6 +314,78 @@ async def test_http_usage_partial_keys_none():
     assert completion.usage.total_tokens is None
 
 
+async def test_http_details_counts_recorded():
+    # OpenRouter's cached/cache-written/reasoning counts land beside the totals, as reported.
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = chat_response("hi", usage=False)
+        body["usage"] = {
+            "prompt_tokens": 40, "completion_tokens": 9, "total_tokens": 49,
+            "prompt_tokens_details": {"cached_tokens": 30, "cache_write_tokens": 4},
+            "completion_tokens_details": {"reasoning_tokens": 6},
+        }
+        return httpx.Response(200, json=body)
+
+    usage = (await http_transport(handler).complete(MESSAGES)).usage
+    assert usage is not None
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (40, 9, 49)
+    assert (usage.cache_read_tokens, usage.cache_write_tokens, usage.reasoning_tokens) == (30, 4, 6)
+
+
+async def test_http_details_absent_stay_none():
+    # No details block reports nothing: the counts are None, never 0 and never estimated.
+    completion = await http_transport(lambda r: httpx.Response(200, json=chat_response("hi"))).complete(MESSAGES)
+    assert completion.usage is not None
+    assert completion.usage.cache_read_tokens is None
+    assert completion.usage.cache_write_tokens is None
+    assert completion.usage.reasoning_tokens is None
+
+
+@pytest.mark.parametrize("details", [
+    {"prompt_tokens_details": "cached"},
+    {"prompt_tokens_details": None},
+    {"prompt_tokens_details": {"cached_tokens": "30", "cache_write_tokens": 3.5}},
+    {"prompt_tokens_details": {"cached_tokens": True}},
+    {"completion_tokens_details": ["reasoning_tokens"]},
+    {"completion_tokens_details": {"reasoning_tokens": None}},
+], ids=["block text", "block null", "value text or float", "value bool", "block list", "value null"])
+async def test_http_malformed_details_none(details):
+    # A malformed details block costs the count, never the completion or the totals.
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = chat_response("hi", usage=False)
+        body["usage"] = {"prompt_tokens": 40, "completion_tokens": 9, **details}
+        return httpx.Response(200, json=body)
+
+    completion = await http_transport(handler).complete(MESSAGES)
+    assert completion.text == "hi"
+    assert completion.usage is not None
+    assert (completion.usage.prompt_tokens, completion.usage.completion_tokens) == (40, 9)
+    assert (completion.usage.cache_read_tokens, completion.usage.cache_write_tokens, completion.usage.reasoning_tokens) == (None, None, None)
+
+
+async def test_http_revoked_key_401_raises():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, json={"error": {"code": 401, "message": "No auth credentials found"}})
+
+    with pytest.raises(TransportError, match="401"):
+        await http_transport(handler).complete(MESSAGES)
+
+
+async def test_http_timeout_raises():
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("slow")
+
+    with pytest.raises(TransportError, match="failed"):
+        await http_transport(handler).complete(MESSAGES)
+
+
+async def test_http_non_json_body_raises():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="<html>upstream gateway</html>")
+
+    with pytest.raises(TransportError, match="malformed"):
+        await http_transport(handler).complete(MESSAGES)
+
+
 async def test_http_no_api_key_no_auth():
     seen: dict = {}
 

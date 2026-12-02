@@ -117,12 +117,12 @@ INSERT INTO audit_ledger (
 
 
 def _pre_106_params(entry: AuditEntry) -> tuple:
-    """`entry_params(entry)` minus `cycle_id` (index 4) and the three
+    """`entry_params(entry)` minus `cycle_id` (index 4) and the six
     trailing columns, `gen_ai_provider_name`,
-    `gen_ai_client_operation_duration` and `gen_ai_conversation_id` -- the
-    version-0 shape predates all four."""
+    `gen_ai_client_operation_duration`, `gen_ai_conversation_id` and the three
+    token counts -- the version-0 shape predates all of them."""
     full = audit_ledger.entry_params(entry)
-    return full[:4] + full[5:-3]
+    return full[:4] + full[5:-6]
 
 
 def _pre_106_store(tmp_path) -> sqlite3.Connection:
@@ -183,9 +183,9 @@ def test_old_store_rebuilt_once(tmp_path):
     storage = SqliteStorageBackend(_bundle(), base_dir=tmp_path)
 
     # A 0 -> current jump lands on today's full DDL in one rebuild: every old row gains `cycle_id` spliced in at its live-DDL
-    # position, plus three trailing NULLs for the new gen_ai.provider.name,
-    # gen_ai.client.operation.duration and gen_ai.conversation.id columns it never had.
-    migrated_rows = [row + (None, None, None) for row in _with_cycle_id(rows)]
+    # position, plus six trailing NULLs for the new gen_ai.provider.name,
+    # gen_ai.client.operation.duration, gen_ai.conversation.id and three token-count columns it never had.
+    migrated_rows = [row + (None,) * 6 for row in _with_cycle_id(rows)]
     assert _snapshot(storage._conn) == (migrated_rows, seq, sqlite_backend._STORE_VERSION)
     assert storage.recoverable_proposals() == recoverable
     assert storage.pending_release() == ["p-pending"]
@@ -249,7 +249,7 @@ def test_failed_rebuild_keeps_old_store(tmp_path, monkeypatch):
 
     monkeypatch.undo()
     storage = SqliteStorageBackend(_bundle(), base_dir=tmp_path)
-    migrated_rows = [row + (None, None, None) for row in _with_cycle_id(before[0])]
+    migrated_rows = [row + (None,) * 6 for row in _with_cycle_id(before[0])]
     assert _snapshot(storage._conn) == (migrated_rows, before[1], sqlite_backend._STORE_VERSION)
     storage.close()
 
@@ -445,11 +445,11 @@ INSERT INTO audit_ledger (
 
 
 def _v2_params(entry: AuditEntry) -> tuple:
-    """`entry_params(entry)` minus the three trailing columns,
-    `gen_ai_provider_name`, `gen_ai_client_operation_duration` and
-    `gen_ai_conversation_id` -- a v2 store already has `cycle_id`, just
-    not any of those."""
-    return audit_ledger.entry_params(entry)[:-3]
+    """`entry_params(entry)` minus the six trailing columns,
+    `gen_ai_provider_name`, `gen_ai_client_operation_duration`,
+    `gen_ai_conversation_id` and the three token counts -- a v2 store already has
+    `cycle_id`, just not any of those."""
+    return audit_ledger.entry_params(entry)[:-6]
 
 
 def _v2_store(tmp_path) -> sqlite3.Connection:
@@ -535,11 +535,11 @@ INSERT INTO audit_ledger (
 
 
 def _v3_params(entry: AuditEntry) -> tuple:
-    """`entry_params(entry)` minus the two trailing columns,
-    `gen_ai_client_operation_duration` and `gen_ai_conversation_id`
-    -- a v3 store already has `gen_ai.provider.name`, just
+    """`entry_params(entry)` minus the five trailing columns,
+    `gen_ai_client_operation_duration`, `gen_ai_conversation_id` and the three
+    token counts -- a v3 store already has `gen_ai.provider.name`, just
     not those."""
-    return audit_ledger.entry_params(entry)[:-2]
+    return audit_ledger.entry_params(entry)[:-5]
 
 
 def _v3_store(tmp_path) -> sqlite3.Connection:
@@ -801,6 +801,7 @@ def test_v6_cycle_skips_no_rebuild_alter(tmp_path, monkeypatch):
         if column in (
             audit_ledger.GEN_AI_CONVERSATION_ID, "changed_at", "changed_cycle",
             "unextracted_reason", "error_kind", "error_type", "summary",
+            *_V17_COLUMNS,
         ) or (table == "conversations" and column in (
             "channel", "customer", "state", "operator", "last_turn_at", "closed_at", "deleted_at",
         )):
@@ -883,4 +884,67 @@ def test_current_store_gains_indexes(tmp_path):
     ):
         names = {r["name"] for r in storage._conn.execute(f"PRAGMA index_list({table})")}
         assert index in names, f"{index} missing from {table} after reopen"
+    storage.close()
+
+
+# --- v16 -> v17: the cache-read, cache-creation and reasoning token counts ----
+
+_V17_COLUMNS = (
+    "gen_ai.usage.cache_read.input_tokens",
+    "gen_ai.usage.cache_creation.input_tokens",
+    "gen_ai.usage.reasoning.output_tokens",
+)
+
+
+def _v16_store(tmp_path) -> None:
+    """A populated store as version 16 left it: today's ledger minus the three token columns,
+    ``user_version`` 16, with one model-call row written before they existed."""
+    SqliteStorageBackend(_bundle(), base_dir=tmp_path).close()
+    conn = sqlite3.connect(tmp_path / "migrate.sqlite3")
+    for column in _V17_COLUMNS:
+        conn.execute(f'ALTER TABLE audit_ledger DROP COLUMN "{column}"')
+    conn.execute(
+        "INSERT INTO audit_ledger (proposal_id, timestamp, checkpoint_stage, outcome, "
+        '"gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens") '
+        "VALUES ('call-old', '2026-01-01T00:00:00+00:00', 'inferred', 'success', 10, 5)"
+    )
+    conn.execute("PRAGMA user_version = 16")
+    conn.commit()
+    conn.close()
+
+
+def test_v16_gains_token_columns_no_rebuild(tmp_path, monkeypatch):
+    _v16_store(tmp_path)
+
+    def _boom(conn):
+        raise AssertionError("rebuild_table ran on a store past the CHECK-widening step")
+
+    monkeypatch.setattr(audit_ledger, "rebuild_table", _boom)
+    storage = SqliteStorageBackend(_bundle(), base_dir=tmp_path)
+
+    assert storage._conn.execute("PRAGMA user_version").fetchone()[0] == sqlite_backend._STORE_VERSION == 17
+    columns = {r[1] for r in storage._conn.execute("PRAGMA table_info(audit_ledger)")}
+    assert set(_V17_COLUMNS) <= columns
+    # the old row reads its existing counts, and the new ones as NULL -- never backfilled
+    [old] = [e for e in storage.query_audit() if e.proposal_id == "call-old"]
+    assert (old.gen_ai_usage_input_tokens, old.gen_ai_usage_output_tokens) == (10, 5)
+    assert (
+        old.gen_ai_usage_cache_read_input_tokens,
+        old.gen_ai_usage_cache_creation_input_tokens,
+        old.gen_ai_usage_reasoning_output_tokens,
+    ) == (None, None, None)
+    # and a row written after the upgrade keeps all three
+    storage.write_audit(
+        AuditEntry(
+            proposal_id="call-new", timestamp=_TS, checkpoint_stage=CheckpointStage.inferred,
+            outcome=LedgerOutcome.success, gen_ai_usage_cache_read_input_tokens=4,
+            gen_ai_usage_cache_creation_input_tokens=2, gen_ai_usage_reasoning_output_tokens=3,
+        )
+    )
+    [new] = [e for e in storage.query_audit() if e.proposal_id == "call-new"]
+    assert (
+        new.gen_ai_usage_cache_read_input_tokens,
+        new.gen_ai_usage_cache_creation_input_tokens,
+        new.gen_ai_usage_reasoning_output_tokens,
+    ) == (4, 2, 3)
     storage.close()

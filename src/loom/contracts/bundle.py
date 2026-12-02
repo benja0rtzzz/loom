@@ -536,7 +536,11 @@ _PROCESS_PROVIDERS = frozenset({"codex-cli", "claude-cli"})
 # Providers `build_transport` reaches at a well-known OpenAI-compatible URL when `endpoint` is
 # unset (`inference/transport.py`'s `_DEFAULT_ENDPOINTS`, pinned to this set by
 # `tests/test_bindings.py`). Any other HTTP provider, `local` included, states its endpoint.
-_DEFAULT_ENDPOINT_PROVIDERS = frozenset({"openai", "openrouter"})
+_DEFAULT_ENDPOINT_PROVIDERS = frozenset({"anthropic", "openai", "openrouter"})
+
+# The one provider `inference.prompt_cache` is read by (`inference/anthropic.py`); the name is
+# spelled here, not imported, because the inference layer imports this contract.
+_PROMPT_CACHE_PROVIDER = "anthropic"
 
 # Providers whose CLI keeps a session a later call can resume -- the only ones
 # `inference.session: keep` admits. `tests/test_session.py` pins this set to the two
@@ -573,9 +577,9 @@ class InferenceConfig(BaseModel):
         description="Which transport Loom builds: 'claude-cli' and 'codex-cli' run the "
         "coding-agent CLI as a subprocess, 'mlx' runs mlx-lm in process (Apple silicon), "
         "'host' means the host embedding Loom supplies the model and transport (ADR 0012), "
-        "and any other name is an OpenAI-compatible HTTP server at `endpoint`: 'openai' and "
-        "'openrouter' have a default endpoint, every other name ('local' too) is refused "
-        "at load without one."
+        "and 'anthropic' is Anthropic's Messages API; any other name is an OpenAI-compatible "
+        "HTTP server at `endpoint`: 'anthropic', 'openai' and 'openrouter' have a default "
+        "endpoint, every other name ('local' too) is refused at load without one."
     )
     model: str | None = Field(
         default=None,
@@ -585,8 +589,9 @@ class InferenceConfig(BaseModel):
     )
     endpoint: str | None = Field(
         default=None,
-        description="OpenAI-compatible base URL, an http(s) URL with a host. Required unless "
-        "the provider has a default endpoint ('openai', 'openrouter'). With provider "
+        description="Base URL, an http(s) URL with a host: OpenAI-compatible, or the Messages "
+        "API for 'anthropic'. Required unless the provider has a default endpoint ('anthropic', "
+        "'openai', 'openrouter'). With provider "
         "'local' its host must be loopback (localhost, 127.0.0.0/8, ::1). Refused for "
         "providers with no server ('codex-cli', 'claude-cli', 'mlx', 'host').",
     )
@@ -609,6 +614,11 @@ class InferenceConfig(BaseModel):
         "agent's own last session each cycle and sends it only what arrived since; "
         "only the coding-agent providers ('claude-cli', 'codex-cli') keep one, any "
         "other is refused at load, and so is one whose `audit.payloads` keeps no model text.",
+    )
+    prompt_cache: bool = Field(
+        default=False,
+        description="Anthropic prompt caching: the transport asks for the request prefix to be "
+        "cached. Only provider 'anthropic' reads it; any other provider refuses it at load.",
     )
     secret_ref: str | None = Field(
         default=None,
@@ -684,6 +694,15 @@ class InferenceConfig(BaseModel):
                 f"inference.session 'keep' needs a coding-agent provider "
                 f"({', '.join(sorted(_SESSION_PROVIDERS))}), but provider {self.provider!r} keeps no "
                 "session -- remove session, or choose one of those providers"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _prompt_cache_is_anthropic(self) -> InferenceConfig:
+        if self.prompt_cache and self.provider != _PROMPT_CACHE_PROVIDER:
+            raise ValueError(
+                f"inference.prompt_cache is read by provider '{_PROMPT_CACHE_PROVIDER}' only, "
+                f"not '{self.provider}' -- remove prompt_cache"
             )
         return self
 

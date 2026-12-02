@@ -219,6 +219,38 @@ async def test_model_key_env_fallback_kept(monkeypatch):
     assert seen == ["Bearer from-env"]
 
 
+_ANSWER = {"type": "message", "stop_reason": "end_turn", "content": [{"type": "text", "text": "hi"}]}
+
+
+def _anthropic(**extra) -> InferenceConfig:
+    return InferenceConfig(provider="anthropic", model="claude-x", location="remote", **extra)
+
+
+def _answering(transport, seen: list[str]):
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("x-api-key", ""))
+        return httpx.Response(200, json=_ANSWER)
+
+    transport._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    return transport
+
+
+async def test_anthropic_key_from_secret_ref(tmp_path, monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    seen: list[str] = []
+    t = _answering(build_transport(_anthropic(secret_ref=REF), secrets=_store(tmp_path)), seen)
+    await t.complete([Message(role="user", content="x")])
+    assert seen == [KEY]
+
+
+async def test_anthropic_env_key_in_header(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "from-env")
+    seen: list[str] = []
+    t = _answering(build_transport(_anthropic()), seen)
+    await t.complete([Message(role="user", content="x")])
+    assert seen == ["from-env"]
+
+
 @pytest.mark.parametrize(
     "provider, location", [("claude-cli", "remote"), ("codex-cli", "remote"), ("mlx", "local"), ("host", "local")]
 )

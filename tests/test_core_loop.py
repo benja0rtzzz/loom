@@ -76,7 +76,7 @@ from loom.core.loop import (
     run_cycle,
 )
 from loom.core.value_check import check_extracted_value as _check_extracted_value
-from loom.inference import ChatTransport, Completion, Role, TransportError
+from loom.inference import ChatTransport, Completion, Role, TokenUsage, TransportError
 from loom.inference.embeddings import Embedder
 from loom.safety.executor import Executor
 from loom.safety.notify import FiredNotification
@@ -1438,6 +1438,36 @@ async def test_two_run_cycles_no_cycle_id_leak(tmp_path):
 
 
 # --- run_cycle: off-target path — full chain --------------------------------------
+
+
+class _Metered(_ScriptedTransport):
+    """A scripted transport whose every reply reports the same usage, as OpenRouter's cache and reasoning counts do."""
+
+    async def complete(self, messages, *, temperature=None, max_tokens=None, session=None) -> Completion:
+        done = await super().complete(messages, temperature=temperature, max_tokens=max_tokens, session=session)
+        return done.model_copy(update={"usage": TokenUsage(
+            prompt_tokens=10, completion_tokens=5, cache_read_tokens=4, cache_write_tokens=2, reasoning_tokens=3,
+        )})
+
+
+async def test_model_call_row_carries_token_counts(tmp_path):
+    # The reported cache and reasoning counts land on the call's own ledger row, beside its input and output.
+    # Fails if the loop stops passing them through: the row would read None for all three.
+    from loom.audit import CheckpointStage
+
+    bundle = _bundle()
+    storage, registry, executor = wire(tmp_path / "db", bundle)
+    transport = _Metered([json.dumps(_FLAG_EMISSION)])
+
+    await run_cycle(bundle, storage, registry, executor, actor=_ACTOR, transport=transport, now=_NOW)
+
+    [call] = [e for e in storage.query_audit() if e.checkpoint_stage is CheckpointStage.inferred]
+    assert (call.gen_ai_usage_input_tokens, call.gen_ai_usage_output_tokens) == (10, 5)
+    assert (
+        call.gen_ai_usage_cache_read_input_tokens,
+        call.gen_ai_usage_cache_creation_input_tokens,
+        call.gen_ai_usage_reasoning_output_tokens,
+    ) == (4, 2, 3)
 
 
 async def test_run_cycle_off_target_disposes(tmp_path):

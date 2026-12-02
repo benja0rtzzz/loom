@@ -30,7 +30,7 @@ from loom.contracts import (
 )
 from loom.contracts.envelope import Envelope
 from loom.core.history import DEFAULT_SELECT
-from loom.storage import SkipRecord, SqliteStorageBackend, sqlite_backend
+from loom.storage import SkipRecord, SqliteStorageBackend, TokenCounts, sqlite_backend
 
 from .support import make_bundle, signed_app, SignedInClient, signin
 from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
@@ -253,6 +253,17 @@ def test_pending_writer_cross_thread(tmp_path):
     worker.start()
     worker.join()
     assert errors == []
+
+
+def test_token_counts_delegate(tmp_path, monkeypatch):
+    db_path = tmp_path / "tokens.sqlite3"
+    SqliteStorageBackend(_bundle(db_path)).close()
+    counted = TokenCounts(input_tokens=7)
+    monkeypatch.setattr(SqliteStorageBackend, "turn_tokens", lambda self, turn_id: counted)
+    monkeypatch.setattr(SqliteStorageBackend, "conversation_tokens", lambda self, conv: counted)
+    storage = PendingStorage(_bundle(db_path))
+    assert storage.turn_tokens("t1") == counted
+    assert storage.conversation_tokens("c1") == counted
 
 
 # --- a store behind `_STORE_VERSION` is not ready, never a crash (ADR 0005 §10) ----------

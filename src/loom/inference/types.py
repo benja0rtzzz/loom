@@ -32,11 +32,17 @@ class Message(BaseModel):
 
 class TokenUsage(BaseModel):
     """Token accounting when the transport surfaces it (the codex-cli transport
-    does not — that gap is a verified, accepted constraint, not a TODO)."""
+    does not — that gap is a verified, accepted constraint, not a TODO). Every
+    count is what the provider reported, never estimated; ``None`` when it did not
+    report one. ``prompt_tokens`` is the whole prompt, cached parts included, on
+    every provider; the cache and reasoning counts are parts reported beside it."""
 
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     total_tokens: int | None = None
+    cache_read_tokens: int | None = None
+    cache_write_tokens: int | None = None
+    reasoning_tokens: int | None = None
 
 
 class SessionRef(BaseModel):

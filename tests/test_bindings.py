@@ -30,6 +30,7 @@ from loom.contracts.bindings import (
 from loom.contracts.cel import measure_refs
 from loom.core import loop
 from loom.errors import BundleInvalid
+from loom.inference.anthropic import AnthropicChatTransport
 from loom.inference.http import HttpChatTransport
 from loom.inference.transport import _DEFAULT_ENDPOINTS, build_transport
 from loom.safety import NO_DATA, notify, release
@@ -427,18 +428,42 @@ def _inference(**kw) -> dict:
     return {"inference": {"model": "m", **kw}}
 
 
-@pytest.mark.parametrize("provider", ["local", "anthropic", "together"])
+@pytest.mark.parametrize("provider", ["local", "together"])
 def test_an_http_provider_needs_an_endpoint(provider):
     location = "local" if provider == "local" else "remote"
     _refused(_raw(**_inference(provider=provider, location=location)), f"provider '{provider}' has no default endpoint")
 
 
-def test_anthropic_with_and_without_endpoint():
-    _refused(_raw(**_inference(provider="anthropic", location="remote")), "has no default endpoint")
+def test_anthropic_default_endpoint(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    bundle = Bundle.model_validate(_raw(**_inference(provider="anthropic", location="remote")))
+    transport = build_transport(bundle.inference)
+    assert isinstance(transport, AnthropicChatTransport)
+    assert transport.endpoint == "https://api.anthropic.com/v1"
+
+
+def test_anthropic_endpoint_override_kept(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
     with_endpoint = Bundle.model_validate(
-        _raw(**_inference(provider="anthropic", location="remote", endpoint="https://api.anthropic.com/v1/"))
+        _raw(**_inference(provider="anthropic", location="remote", endpoint="https://proxy.example.com/v1/"))
     )
-    assert isinstance(build_transport(with_endpoint.inference), HttpChatTransport)
+    assert build_transport(with_endpoint.inference).endpoint == "https://proxy.example.com/v1"
+
+
+def test_anthropic_key_required(monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    bundle = Bundle.model_validate(_raw(**_inference(provider="anthropic", location="remote")))
+    with pytest.raises(ValueError, match="needs a key"):
+        build_transport(bundle.inference)
+    assert isinstance(build_transport(bundle.inference, api_key="sk-ant-explicit"), AnthropicChatTransport)
+
+
+def test_prompt_cache_anthropic_only(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    cached = Bundle.model_validate(_raw(**_inference(provider="anthropic", location="remote", prompt_cache=True)))
+    assert build_transport(cached.inference).prompt_cache is True
+    _refused(_raw(**_inference(provider="openai", location="remote", prompt_cache=True)), "prompt_cache")
+    _refused(_raw(**_inference(provider="openrouter", location="remote", prompt_cache=True)), "prompt_cache")
 
 
 def test_transport_guards_unloaded_config():

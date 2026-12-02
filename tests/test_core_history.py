@@ -111,6 +111,26 @@ def test_audit_model_call_transcript(backend):
     assert data["answer"] == "hello back"
 
 
+def test_audit_model_call_token_counts(backend):
+    # The three counts sit beside input and output tokens in a model_call event.
+    backend.write_audit(
+        AuditEntry(
+            proposal_id="call-t2", checkpoint_stage=CheckpointStage.inferred, outcome=LedgerOutcome.success,
+            gen_ai_usage_input_tokens=10, gen_ai_usage_output_tokens=5,
+            gen_ai_usage_cache_read_input_tokens=4, gen_ai_usage_cache_creation_input_tokens=2,
+            gen_ai_usage_reasoning_output_tokens=3,
+        )
+    )
+    _, data = history.audit_event(backend.query_audit()[0], backend)
+
+    assert (data["gen_ai.usage.input_tokens"], data["gen_ai.usage.output_tokens"]) == (10, 5)
+    assert (
+        data["gen_ai.usage.cache_read.input_tokens"],
+        data["gen_ai.usage.cache_creation.input_tokens"],
+        data["gen_ai.usage.reasoning.output_tokens"],
+    ) == (4, 2, 3)
+
+
 def test_audit_proposal_fields(backend):
     backend.write_audit(
         AuditEntry(

@@ -16,6 +16,7 @@ PROOFS: dict[str, str] = {
     "Conversations.delete_after": "tests/test_chat_kind.py::test_conversations_off_then_set",
     "Conversations.idle_close": "tests/test_chat_kind.py::test_conversations_off_then_set",
     "Handoff.operators": "tests/test_chat_kind.py::test_handoff_operators",
+    "InferenceConfig.prompt_cache": "tests/test_bindings.py::test_prompt_cache_anthropic_only",
     "InferenceConfig.secret_ref": "tests/test_secret_refs.py::test_model_key_sent_as_bearer",
     "Limits.per_customer": "tests/test_chat_kind.py::test_per_customer_limit",
     "PerCustomerLimit.max_turns": "tests/test_chat_kind.py::test_per_customer_malformed_refused",

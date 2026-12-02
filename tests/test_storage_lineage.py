@@ -148,8 +148,10 @@ def test_a_v8_store_gains_the_tables(tmp_path, monkeypatch):
         if column in (
             "gen_ai.conversation.id", "changed_at", "changed_cycle",
             "unextracted_reason", "error_kind", "error_type", "summary",
+            "gen_ai.usage.cache_read.input_tokens", "gen_ai.usage.cache_creation.input_tokens",
+            "gen_ai.usage.reasoning.output_tokens",
         ) or table == "conversations":
-            return  # v10's, v11's, v12's and v16's own steps: a store made from today's schema already has the column
+            return  # v10's, v11's, v12's, v16's and v17's own steps: a store made from today's schema already has the column
         raise AssertionError(f"ALTER TABLE {table}.{column}: the new tables need none")
 
     monkeypatch.setattr(SqliteStorageBackend, "_add_column_if_absent", _boom)
