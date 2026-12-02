@@ -15,7 +15,6 @@ from dataclasses import asdict
 import httpx
 import pytest
 
-from loom.api import create_app
 from loom.api.__main__ import main as api_main
 from loom.api.lazy_storage import PendingStorage
 from loom.audit import CheckpointStage
@@ -25,7 +24,7 @@ from loom.core.__main__ import _build_adapters as real_build_adapters
 from loom.inference import ChatTransport, TransportError
 from loom.storage import SqliteStorageBackend
 
-from .support import make_bundle, wire
+from .support import make_bundle, wire, signed_app, issue_on_disk, SIGNIN_CALLER
 from .test_core_commands import (
     ACTOR, PROPOSES, _Down, _Gated, _Revoked, _rig, commands_over, finance_bundle,
 )
@@ -42,13 +41,13 @@ _WIRE_KEYS = {
 
 
 def _client(app) -> httpx.AsyncClient:
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1")
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1", headers=app.state.test_headers)
 
 
 async def test_post_cycles_runs_one_cycle(tmp_path):
     transport = _Down()
     commands, storage, bundle = _rig(tmp_path, transport)
-    async with _client(create_app(bundle, storage, commands=commands)) as client:
+    async with _client(signed_app(bundle, storage, commands=commands)) as client:
         resp = await client.post("/cycles", json={"key": "k1"})
         body = resp.json()
         assert resp.status_code == 200
@@ -65,7 +64,7 @@ async def test_post_cycles_runs_one_cycle(tmp_path):
 async def test_http_and_host_agree(tmp_path):
     over_http, http_store, bundle = _rig(tmp_path / "http", _Down())
     in_process, host_store = commands_over(bundle, tmp_path / "host", _Down())  # the same bundle and inbox
-    async with _client(create_app(bundle, http_store, commands=over_http)) as client:
+    async with _client(signed_app(bundle, http_store, commands=over_http)) as client:
         body = (await client.post("/cycles", json={"key": "k1"})).json()
     result = asdict(await in_process.run_now("k1", actor=ACTOR))
 
@@ -82,7 +81,7 @@ async def test_http_and_host_agree(tmp_path):
 async def test_post_during_cycle_is_409(tmp_path):
     transport = _Gated()
     commands, storage, bundle = _rig(tmp_path, transport)
-    async with _client(create_app(bundle, storage, commands=commands)) as client:
+    async with _client(signed_app(bundle, storage, commands=commands)) as client:
         first = asyncio.create_task(client.post("/cycles", json={"key": "k1"}))
         await transport.entered.wait()
 
@@ -100,7 +99,7 @@ async def test_post_during_cycle_is_409(tmp_path):
 async def test_post_resend_returns_first_result(tmp_path):
     transport = _Down()
     commands, storage, bundle = _rig(tmp_path, transport)
-    async with _client(create_app(bundle, storage, commands=commands)) as client:
+    async with _client(signed_app(bundle, storage, commands=commands)) as client:
         first = await client.post("/cycles", json={"key": "k1"})
         resent = await client.post("/cycles", json={"key": "k1"})
         cycles = (await client.get("/cycles")).json()["cycles"]
@@ -111,7 +110,7 @@ async def test_post_resend_returns_first_result(tmp_path):
 
 async def test_post_failed_cycle_is_reported(tmp_path):
     commands, storage, bundle = _rig(tmp_path, _Down(), adapter_type=_Revoked)
-    async with _client(create_app(bundle, storage, commands=commands)) as client:
+    async with _client(signed_app(bundle, storage, commands=commands)) as client:
         failed = await client.post("/cycles", json={"key": "k1"})
         next_one = await client.post("/cycles", json={"key": "k2"})
 
@@ -127,7 +126,7 @@ async def test_post_failed_cycle_is_reported(tmp_path):
 async def test_post_rejects_bad_bodies(tmp_path, body):
     transport = _Down()
     commands, storage, bundle = _rig(tmp_path, transport)
-    async with _client(create_app(bundle, storage, commands=commands)) as client:
+    async with _client(signed_app(bundle, storage, commands=commands)) as client:
         resp = await client.post("/cycles", json=body)
 
     assert resp.status_code == 422 and transport.calls == 0
@@ -136,7 +135,7 @@ async def test_post_rejects_bad_bodies(tmp_path, body):
 
 async def test_post_cycles_needs_commands(tmp_path):
     _, storage, bundle = _rig(tmp_path, _Down())
-    app = create_app(bundle, storage)
+    app = signed_app(bundle, storage)
     async with _client(app) as client:
         resp = await client.post("/cycles", json={"key": "k1"})
 
@@ -145,7 +144,7 @@ async def test_post_cycles_needs_commands(tmp_path):
 
 async def test_post_cycles_refuses_foreign_host(tmp_path):
     commands, storage, bundle = _rig(tmp_path, _Down())
-    app = create_app(bundle, storage, commands=commands)
+    app = signed_app(bundle, storage, commands=commands)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://evil.example:8000") as client:
         resp = await client.post("/cycles", json={"key": "k1"})
@@ -158,7 +157,7 @@ async def test_post_cycles_refuses_host_zone(tmp_path):
     bundle = make_bundle("host-zone-command-test", timezone="host")
     storage, registry, executor = wire(tmp_path, bundle)
     commands = Commands(bundle, storage, registry, executor)
-    async with _client(create_app(bundle, storage, commands=commands)) as client:
+    async with _client(signed_app(bundle, storage, commands=commands)) as client:
         resp = await client.post("/cycles", json={"key": "k1"})
 
     assert resp.status_code == 501
@@ -178,9 +177,11 @@ def _served(monkeypatch, tmp_path, transport):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("loom.api.__main__.load_bundle", lambda path: bundle)
     monkeypatch.setattr("loom.api.__main__.PendingStorage", lambda b: PendingStorage(b, folder))
-    monkeypatch.setattr("loom.core.__main__.build_transport", lambda cfg: transport)
+    monkeypatch.setattr("loom.core.__main__.build_transport", lambda cfg, **_: transport)
     monkeypatch.setattr("loom.api.__main__.uvicorn.run", lambda app, host, port: served.update(app=app))
+    headers = issue_on_disk(bundle, tmp_path)
     assert api_main(["bundle.yaml"]) == 0
+    served["app"].state.test_headers = headers
     return bundle, folder, served["app"]
 
 
@@ -244,15 +245,15 @@ async def test_post_cycles_gates_as_the_api_actor(tmp_path, monkeypatch):
     monkeypatch.setattr("loom.core.loop.evaluate_gate", spy)
     bundle = finance_bundle(tmp_path / "inbox")
     alert = bundle.capabilities[0].model_copy(update={
-        "condition": "actor.id == 'api' && actor.kind == 'service' && !actor.authenticated && size(actor.roles) == 0"
+        "condition": f"actor.id == '{SIGNIN_CALLER}' && actor.kind == 'service' && actor.authenticated && size(actor.roles) == 0"
     })
     bundle = bundle.model_copy(update={"capabilities": [alert]})
     commands, storage = commands_over(bundle, tmp_path / "store", _Down(reply=PROPOSES))
-    async with _client(create_app(bundle, storage, commands=commands)) as client:
+    async with _client(signed_app(bundle, storage, commands=commands)) as client:
         resp = await client.post("/cycles", json={"key": "k1"})
 
     assert resp.status_code == 200 and resp.json()["error"] is None
-    assert seen == [Principal(id="api", kind=PrincipalKind.service)]
+    assert seen == [Principal(id=SIGNIN_CALLER, kind=PrincipalKind.service, authenticated=True)]
     # The ledger: the condition on the actor held, so the proposal parked at the human gate
     # instead of being denied by it.
     trail = [
@@ -266,7 +267,7 @@ async def test_post_cycles_gates_as_the_api_actor(tmp_path, monkeypatch):
 async def test_post_without_the_lock_is_503(tmp_path, monkeypatch):
     commands, storage, bundle = _rig(tmp_path, _Down())
     monkeypatch.setitem(sys.modules, "fcntl", None)  # a platform without it
-    async with _client(create_app(bundle, storage, commands=commands)) as client:
+    async with _client(signed_app(bundle, storage, commands=commands)) as client:
         resp = await client.post("/cycles", json={"key": "k1"})
 
     assert resp.status_code == 503 and sys.platform in resp.json()["detail"]
@@ -307,7 +308,7 @@ async def test_server_builds_wiring_on_demand(tmp_path, monkeypatch):
 async def test_http_result_is_the_host_result(tmp_path):
     over_http, http_store, bundle = _rig(tmp_path / "http", _Down(reply=PROPOSES))
     in_process, _ = commands_over(bundle, tmp_path / "host", _Down(reply=PROPOSES))
-    async with _client(create_app(bundle, http_store, commands=over_http)) as client:
+    async with _client(signed_app(bundle, http_store, commands=over_http)) as client:
         body = (await client.post("/cycles", json={"key": "k1"})).json()
     result = (await in_process.run_now("k1", actor=ACTOR)).to_wire()
 
@@ -334,7 +335,7 @@ class _TimesOut(ChatTransport):
 
 async def test_http_failure_carries_kind_and_type(tmp_path):
     commands, storage, bundle = _rig(tmp_path, _TimesOut())
-    async with _client(create_app(bundle, storage, commands=commands)) as client:
+    async with _client(signed_app(bundle, storage, commands=commands)) as client:
         body = (await client.post("/cycles", json={"key": "k1"})).json()
         resent = (await client.post("/cycles", json={"key": "k1"})).json()
 
@@ -352,7 +353,7 @@ async def test_http_set_aside_is_the_hosts(tmp_path):
     reply = _ScriptedTransport(['{"amount": 45.0, "merchant": "Globex Corp"}'])
     storage, registry, executor = wire(tmp_path / "store", bundle, shared=True)
     commands = Commands(bundle, storage, registry, executor, transport=reply, adapters=[adapter])
-    async with _client(create_app(bundle, storage, commands=commands)) as client:
+    async with _client(signed_app(bundle, storage, commands=commands)) as client:
         body = (await client.post("/cycles", json={"key": "k1"})).json()
 
     assert body["set_aside"] == {"not_in_text": 1} and body["observations"] == {"bank": 1}

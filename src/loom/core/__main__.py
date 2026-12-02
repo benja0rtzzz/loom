@@ -33,7 +33,7 @@ from ..inference.transport import ChatTransport, build_transport
 from ..inference.types import TransportError
 from ..safety.executor import Executor
 from ..safety.registry import Registry
-from ..secrets import FileSecretBackend, SecretBackend
+from ..secrets import FileSecretBackend, SecretBackend, SecretResolutionError
 from ..storage import CycleRunning, SqliteStorageBackend, StorageBackend, workspace_dir
 from ..tools.children import Parent
 from .children import ParentedRegistry, SupervisedRegistry, Supervision, Supervisor
@@ -91,13 +91,14 @@ def build_wiring(
         registry: Registry = SupervisedRegistry(bundle, supervisor, parent)
     else:
         registry = Registry(bundle) if parent is None else ParentedRegistry(bundle, parent)
+    secrets = FileSecretBackend()  # the one store adapter auth, model and handler keys resolve through (ADR 0008 §2)
     return Wiring(
         registry=registry,
         executor=Executor(
-            registry, storage, audit=bundle.audit, workspace_for=partial(workspace_dir, bundle)
+            registry, storage, audit=bundle.audit, workspace_for=partial(workspace_dir, bundle), secrets=secrets
         ),
         adapters=_build_adapters(bundle),
-        secrets=FileSecretBackend(),  # the default adapter auth resolves through (ADR 0008 §2)
+        secrets=secrets,
         supervisor=supervisor,
     )
 
@@ -106,8 +107,8 @@ def _model_transport(bundle, who: str) -> ChatTransport | None:
     """The bundle's model transport, or `None` with a warning when it names none this
     process can build: a cycle then fails only if it must reason."""
     try:
-        return build_transport(bundle.inference)
-    except ValueError as exc:
+        return build_transport(bundle.inference, secrets=FileSecretBackend())
+    except (ValueError, SecretResolutionError) as exc:
         print(f"{who}: no transport available ({exc}); reasoning will fail if needed", file=sys.stderr)
         return None
 
@@ -138,6 +139,8 @@ def _report(bundle_path: str, result: CycleResult) -> None:
         print(f"  skipped: {skip.count} record(s) of {which} (first record id {skip.first_record_id})")
     for label, status in result.objective_status.items():
         print(f"  objective {label}: {status.value}")
+    if not result.objective_status:  # a goal has at least one objective, so none means no goal
+        print("  no objectives: this agent has no goal, so the model is never asked")
     if result.served:
         print("  served: nothing is active, so this agent reasons no more")
     for instance in result.reaped:
@@ -161,7 +164,10 @@ def _report(bundle_path: str, result: CycleResult) -> None:
 async def _run(bundle_path: str, *, now: datetime | None = None) -> int:
     bundle = load_bundle(bundle_path)
     # `load_bundle` has already proved any children spawnable, before the store is touched.
-    supervision = Supervision(base_dir=Path(bundle_path).resolve().parent) if bundle.agents.children else None
+    # The API keeps its callers' tokens in `FileSecretBackend()` (relative to the working directory), so the children's tokens go there too.
+    supervision = (
+        Supervision(base_dir=Path(bundle_path).resolve().parent, secrets=FileSecretBackend()) if bundle.agents.children else None
+    )
     storage = SqliteStorageBackend(bundle)
     wiring = build_wiring(bundle, storage, supervision=supervision)
 

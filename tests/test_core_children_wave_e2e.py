@@ -12,7 +12,7 @@ import pytest
 
 from loom.core.children import ChildCapReached
 
-from .children_support import QUIET, children_settled  # noqa: F401  (a fixture)
+from .children_support import QUIET, child_client, children_settled  # noqa: F401  (a fixture)
 from .test_core_children_e2e import DETACHED, host, rig_factory  # noqa: F401  (a fixture is used by import)
 from .parse_cache import parsed_once  # noqa: F401  (a fixture)
 from .one_certificate import one_certificate  # noqa: F401  (a fixture)
@@ -22,7 +22,7 @@ pytestmark = pytest.mark.usefixtures("children_settled")  # every child these te
 
 async def _tasks(rig, row) -> list[dict]:
     """The records in the child's own store, read back over its own Agent API."""
-    async with rig.supervisor._runner.client(row.handle, row.api) as child:
+    async with child_client(rig.supervisor, row) as child:
         return (await child.get("/observations", params={"select": ["type", "fields"]})).json()["rows"]
 
 

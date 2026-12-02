@@ -35,6 +35,11 @@ _BUILTIN_DESCRIPTIONS = {
 }
 
 
+# A chat turn's own output field; a cycle's are `_BUILTIN_OUTPUT_FIELDS` (govlog 710: chosen by what started it).
+REPLY_FIELD = "reply"
+_REPLY_DESCRIPTION = "Your answer to the person you are talking with, in plain words."
+
+
 def _field_schema(field: OutputField) -> dict[str, Any]:
     if field.type is OutputFieldType.enum:
         schema: dict[str, Any] = {"type": "string", "enum": list(field.values or [])}
@@ -65,6 +70,18 @@ def output_json_schema(output_schema: OutputSchema) -> dict[str, Any]:
         "type": "object",
         "properties": properties,
         "required": required,
+        "additionalProperties": False,
+    }
+
+
+def turn_output_json_schema() -> dict[str, Any]:
+    """JSON Schema for the ``output`` half of a chat turn's emission: ``reply`` alone, required, closed
+    world. A bundle's typed fields and ``rationale`` belong to cycles (notification templates read them
+    off a cycle's output), so a turn carries none."""
+    return {
+        "type": "object",
+        "properties": {REPLY_FIELD: {"type": "string", "description": _REPLY_DESCRIPTION}},
+        "required": [REPLY_FIELD],
         "additionalProperties": False,
     }
 
@@ -125,7 +142,7 @@ def _proposal_items(
 
 
 def emission_json_schema(
-    output_schema: OutputSchema, capabilities: Sequence[Capability] = ()
+    output_schema: OutputSchema, capabilities: Sequence[Capability] = (), *, turn: bool = False
 ) -> dict[str, Any]:
     """JSON Schema for the whole per-cycle emission ``{proposals, output}``.
 
@@ -144,6 +161,8 @@ def emission_json_schema(
     and the same ``params_schema`` in its own error list; this projection is the
     format-instruction half only. Empty (the default) leaves the schema
     byte-identical to a bundle declaring no capabilities.
+
+    ``turn`` swaps the ``output`` half for a chat turn's (:func:`turn_output_json_schema`).
     """
     proposal_schema = ActionProposal.model_json_schema()
     proposal_schema.pop("title", None)
@@ -156,7 +175,7 @@ def emission_json_schema(
                 "description": "Capability invocations you propose (may be empty). "
                 "Each travels a separate validate/approve/execute pipeline.",
             },
-            "output": output_json_schema(output_schema),
+            "output": turn_output_json_schema() if turn else output_json_schema(output_schema),
         },
         "required": ["proposals", "output"],
         "additionalProperties": False,

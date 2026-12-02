@@ -12,7 +12,6 @@ from functools import partial
 import httpx
 import pytest
 
-from loom.api import create_app
 from loom.api.__main__ import main as api_main
 from loom.api.lazy_storage import PendingStorage
 from loom.contracts import ActionProposal, ApprovalMode, Bundle
@@ -29,11 +28,13 @@ from .test_core_children import RecordingRunner, spawn_reply
 from .test_core_loop import _ScriptedTransport
 from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
+from .support import signed_app, issue_on_disk
+
 ACTOR = {"actor": {"id": "operator-1", "kind": "human", "authenticated": True}}
 
 
 def _client(app) -> httpx.AsyncClient:
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1")
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1", headers=app.state.test_headers)
 
 
 class Served:
@@ -57,7 +58,7 @@ class Served:
         )
         supervision = Supervision(base_dir=self.conf, runner=self.runner)
         self.lazy = LazyCommands(lambda: build_commands(self.bundle, self.pending, supervision=supervision))
-        self.app = create_app(self.bundle, self.pending, commands=self.lazy)
+        self.app = signed_app(self.bundle, self.pending, commands=self.lazy)
 
     def lineage(self):
         store = SqliteStorageBackend(self.bundle, read_only=True)
@@ -75,7 +76,7 @@ async def test_a_held_spawn_approved_spawns(tmp_path, monkeypatch):
         [held] = (await client.get("/proposals")).json()
         assert held["method"] == "spawn_worker" and served.lineage() == []  # held at the gate: nothing spawned
 
-        approved = await client.post(f"/proposals/{held['proposal_id']}/approve", json=ACTOR)
+        approved = await client.post(f"/proposals/{held['proposal_id']}/approve")
 
     body = approved.json()
     assert approved.status_code == 200 and body["outcome"] == "success", body
@@ -96,9 +97,9 @@ async def test_no_engine_no_release(tmp_path, monkeypatch):
     def broken():
         raise RuntimeError("no wiring for this parent")
 
-    app = create_app(served.bundle, served.pending, commands=LazyCommands(broken))
+    app = signed_app(served.bundle, served.pending, commands=LazyCommands(broken))
     async with _client(app) as client:
-        resp = await client.post("/proposals/p-held/approve", json=ACTOR)
+        resp = await client.post("/proposals/p-held/approve")
         still_held = (await client.get("/proposals")).json()
 
     assert resp.status_code == 503 and "no wiring for this parent" in resp.json()["detail"]
@@ -108,7 +109,7 @@ async def test_no_engine_no_release(tmp_path, monkeypatch):
 
 async def test_a_read_only_parent_app_still_serves(tmp_path, monkeypatch):
     served = Served(tmp_path, monkeypatch)
-    async with _client(create_app(served.bundle, served.pending)) as client:  # no commands handed in
+    async with _client(signed_app(served.bundle, served.pending)) as client:  # no commands handed in
         assert (await client.get("/health")).status_code == 200
         assert (await client.get("/proposals")).json() == []
     served.pending.close()
@@ -119,7 +120,7 @@ async def test_a_rejection_needs_no_spawn(tmp_path, monkeypatch):
     async with _client(served.app) as client:
         await client.post("/cycles", json={"key": "k1"})
         [held] = (await client.get("/proposals")).json()
-        rejected = await client.post(f"/proposals/{held['proposal_id']}/reject", json=ACTOR)
+        rejected = await client.post(f"/proposals/{held['proposal_id']}/reject")
     assert rejected.status_code == 200 and rejected.json()["outcome"] == "rejected"
     assert served.lineage() == [] and served.runner.launches == []
     served.pending.close()
@@ -139,7 +140,10 @@ def _main(monkeypatch, served: Served, argv: list[str], *, record: bool = True) 
 
     if record:
         monkeypatch.setattr("loom.api.__main__.build_commands", spy)
+    monkeypatch.chdir(served.conf)  # the store `main()` reads its callers from is cwd-relative
+    headers = issue_on_disk(served.bundle, served.conf)
     assert api_main([str(served.conf / "boss.json"), *argv]) == 0
+    got["app"].state.test_headers = headers
     return got
 
 

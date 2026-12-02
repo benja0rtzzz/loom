@@ -23,7 +23,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
@@ -54,6 +54,9 @@ from .children import Supervisor
 from .history import ProposalSummary, proposal_summaries
 from .intake import ObservationsResult, add_observations
 from .loop import CycleResult, new_cycle_id, run_cycle
+
+if TYPE_CHECKING:  # `core.chat` imports this module (`ErrorKind`), so its names load at call time
+    from .chat import TurnLocks, TurnResult
 
 __all__ = [
     "KEY_KEPT", "MAX_KEY_LENGTH", "Commands", "CommandsUnavailable", "CycleCommandResult", "CycleOutcome",
@@ -86,6 +89,7 @@ class ErrorKind(str, Enum):
     configuration = "configuration"  # the bundle or the wiring handed to `run_now` is wrong
     interrupted = "interrupted"  # the process running the cycle ended before the cycle did
     cancelled = "cancelled"  # the caller cancelled the command mid-cycle
+    taken_over = "taken_over"  # a chat turn ended because a person took the conversation over; no exception names it
     other = "other"  # anything else, an adapter's own failure included
 
 
@@ -269,6 +273,27 @@ class Commands:
         assert ended is not None  # claimed above, one row for good
         return self._result(ended, failure)
 
+    async def take_turn(
+        self, conversation_id: str, text: str, *, actor: Principal, locks: TurnLocks, refresh: bool = False,
+        channel: str | None = None, customer: str | None = None,
+    ) -> TurnResult:
+        """Answer one customer message in `conversation_id` (`core.chat.take_turn`) with this host's own
+        model transport, registry and executor: the turn's actions run through the same gate a cycle's do.
+        `locks` is the caller's own (one per host), so two turns on one conversation are refused there.
+        A `kind: chat` bundle's turn names its `channel` and `customer`."""
+        from .chat import take_turn  # deferred: `core.chat` imports `ErrorKind` from this module
+
+        transport = self._wiring["transport"]
+        if transport is None:
+            raise CommandsUnavailable("no model transport is wired: a conversation turn needs one")
+        return await take_turn(
+            self._bundle, self._storage, self._registry, self._executor,
+            conversation_id=conversation_id, text=text, actor=actor, transport=transport, locks=locks,
+            refresh=refresh, channel=channel, customer=customer, supervisor=self._wiring["supervisor"],
+            adapters=self._wiring["adapters"], secrets=self._wiring["secrets"],
+            embedder=self._wiring["embedder"], http_client=self._wiring["http_client"],
+        )
+
     async def add_observations(self, adapter: str, records: Sequence[Any]) -> ObservationsResult:
         """Store `records`, the source's raw records, for the `trigger: push` adapter
         `adapter`, and name each one's outcome (`core.intake`). Not a cycle: it takes no
@@ -384,3 +409,11 @@ class LazyCommands:
 
     async def add_observations(self, adapter: str, records: Sequence[Any]) -> ObservationsResult:
         return await self._built().add_observations(adapter, records)
+
+    async def take_turn(
+        self, conversation_id: str, text: str, *, actor: Principal, locks: TurnLocks, refresh: bool = False,
+        channel: str | None = None, customer: str | None = None,
+    ) -> TurnResult:
+        return await self._built().take_turn(
+            conversation_id, text, actor=actor, locks=locks, refresh=refresh, channel=channel, customer=customer,
+        )

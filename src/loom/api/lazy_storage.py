@@ -34,6 +34,7 @@ from ..safety.measures import NO_DATA, MeasureValue
 from ..storage import (
     AuditWindowUsage,
     ChildExit,
+    ConversationState,
     CycleCommandRecord,
     CycleCursor,
     CyclePage,
@@ -50,11 +51,13 @@ from ..storage import (
     RevisionRecord,
     RollupPlan,
     RollupState,
+    SessionOwner,
     SkipRecord,
     SqliteStorageBackend,
     StatsFidelity,
     StatsRow,
     StatusRecord,
+    TurnRecord,
     StorageBackend,
 )
 from ..storage import describe_rollup as _describe_rollup
@@ -90,6 +93,10 @@ class PendingStorage(StorageBackend):
         self._reader: SqliteStorageBackend | None = None
         self._writer: SqliteStorageBackend | None = None
         self._lock = threading.Lock()
+        # CPython's sqlite3 shares one cached statement per SQL text across a connection's
+        # cursors: two threads on the one reader reset it under each other and `fetchone()`
+        # returns None. Reentrant: `_read` holds it across `_ready` and the call.
+        self._reader_lock = threading.RLock()
 
     def _ready(self) -> SqliteStorageBackend | None:
         """The read-only connection once the store is readable, else `None`:
@@ -102,9 +109,10 @@ class PendingStorage(StorageBackend):
         commits, and the migration and the version bump are one transaction
         (`_migrate`), so a reader never sees the new version with old columns."""
         reader = self._open_reader()
-        if reader is None or reader.pending_migration() is not None:
+        if reader is None:
             return None
-        return reader
+        with self._reader_lock:
+            return None if reader.pending_migration() is not None else reader
 
     def not_ready_reason(self) -> str | None:
         """Why reads answer empty although the file exists (a store behind
@@ -114,7 +122,11 @@ class PendingStorage(StorageBackend):
         surfaces loudly on the data reads themselves."""
         try:
             reader = self._open_reader()
-            behind = None if reader is None else reader.pending_migration()
+            if reader is None:
+                behind = None
+            else:
+                with self._reader_lock:
+                    behind = reader.pending_migration()
         except (ValueError, sqlite3.Error):
             return None
         if behind is None:
@@ -177,15 +189,16 @@ class PendingStorage(StorageBackend):
         read-only connection never runs one itself, so this is the only
         window left). Any other database error is unexpected and re-raised
         (CLAUDE.md: tolerate at the boundary, fail loudly inside)."""
-        real = self._ready()
-        if real is None:
-            return default
-        try:
-            return call(real)
-        except sqlite3.OperationalError as exc:
-            if "no such table" in str(exc):
+        with self._reader_lock:
+            real = self._ready()
+            if real is None:
                 return default
-            raise
+            try:
+                return call(real)
+            except sqlite3.OperationalError as exc:
+                if "no such table" in str(exc):
+                    return default
+                raise
 
     def _open_writer(self) -> SqliteStorageBackend:
         if self._writer is not None:
@@ -336,6 +349,9 @@ class PendingStorage(StorageBackend):
     def kept_session(self) -> KeptSession | None:
         return self._read(None, lambda real: real.kept_session())
 
+    def conversation_session(self, conversation_id: str) -> KeptSession | None:
+        return self._read(None, lambda real: real.conversation_session(conversation_id))
+
     def recoverable_proposals(self) -> dict[str, CheckpointStage]:
         return self._read({}, lambda real: real.recoverable_proposals())
 
@@ -374,8 +390,9 @@ class PendingStorage(StorageBackend):
         *,
         prompt: list[dict[str, Any]] | None = None,
         answer: str | None = None,
+        conversation: SessionOwner | None = None,
     ) -> int:
-        return self._require().write_model_call(entry, prompt=prompt, answer=answer)
+        return self._require().write_model_call(entry, prompt=prompt, answer=answer, conversation=conversation)
 
     # --- stats (append-only, forward-only) ---------------------------------------
 
@@ -463,6 +480,82 @@ class PendingStorage(StorageBackend):
     def query_cycle_records(self, limit: int | None = None, cycle_id: str | None = None) -> list[CycleRecord]:
         return self._read([], lambda real: real.query_cycle_records(limit, cycle_id))
 
+    # --- conversations (`core.chat`) ----------------------------------------------------
+
+    def open_conversation(
+        self,
+        conversation_id: str,
+        *,
+        opened_at: datetime,
+        opened_by: str,
+        channel: str | None = None,
+        customer: str | None = None,
+    ) -> None:
+        self._require().open_conversation(
+            conversation_id, opened_at=opened_at, opened_by=opened_by, channel=channel, customer=customer,
+        )
+
+    def find_open_conversation(self, channel: str, customer: str) -> str | None:
+        return self._read(None, lambda real: real.find_open_conversation(channel, customer))
+
+    def close_conversation(self, conversation_id: str, at: datetime) -> None:
+        self._require().close_conversation(conversation_id, at)
+
+    def conversation_state(self, conversation_id: str) -> ConversationState | None:
+        return self._read(None, lambda real: real.conversation_state(conversation_id))
+
+    def set_conversation_state(
+        self, conversation_id: str, *, expect: str, state: str, operator: str | None,
+        expect_operator: str | None = None,
+    ) -> bool:
+        return self._require().set_conversation_state(
+            conversation_id, expect=expect, state=state, operator=operator, expect_operator=expect_operator,
+        )
+
+    def count_customer_turns(self, channel: str, customer: str, since: datetime) -> int:
+        return self._read(0, lambda real: real.count_customer_turns(channel, customer, since))
+
+    def idle_conversations(self, before: datetime, *, limit: int = 500) -> list[str]:
+        return self._read([], lambda real: real.idle_conversations(before, limit=limit))
+
+    def closed_conversations(self, before: datetime, *, limit: int = 500) -> list[str]:
+        return self._read([], lambda real: real.closed_conversations(before, limit=limit))
+
+    def delete_conversation_text(self, conversation_id: str, at: datetime) -> None:
+        self._require().delete_conversation_text(conversation_id, at)
+
+    def conversation_exists(self, conversation_id: str) -> bool:
+        return self._read(False, lambda real: real.conversation_exists(conversation_id))
+
+    def append_turn(
+        self,
+        conversation_id: str,
+        *,
+        turn_id: str,
+        role: str,
+        text: str,
+        ts: datetime,
+        output: dict[str, Any] | None = None,
+        actions: list[dict[str, Any]] | None = None,
+        error: str | None = None,
+    ) -> int:
+        return self._require().append_turn(
+            conversation_id, turn_id=turn_id, role=role, text=text, ts=ts,
+            output=output, actions=actions, error=error,
+        )
+
+    def read_turns(self, conversation_id: str, *, after_seq: int = 0, limit: int | None = None) -> list[TurnRecord]:
+        return self._read([], lambda real: real.read_turns(conversation_id, after_seq=after_seq, limit=limit))
+
+    def latest_turn_cursor(self) -> int | None:
+        return self._read(None, lambda real: real.latest_turn_cursor())
+
+    def turns_after(self, cursor: int, *, limit: int) -> list[tuple[int, TurnRecord]]:
+        return self._read([], lambda real: real.turns_after(cursor, limit=limit))
+
+    def conversation_of_turn(self, turn_id: str) -> str | None:
+        return self._read(None, lambda real: real.conversation_of_turn(turn_id))
+
     # --- the cycle lock, then cycle commands (a keyed run-now, `core.commands`) -------
 
     def hold_cycle(self, cycle_id: str) -> AbstractContextManager[None]:
@@ -523,7 +616,8 @@ class PendingStorage(StorageBackend):
         return self._read(None, lambda real: real.get_revision(revision))
 
     def close(self) -> None:
-        if self._reader is not None:
-            self._reader.close()
+        with self._reader_lock:
+            if self._reader is not None:
+                self._reader.close()
         if self._writer is not None:
             self._writer.close()

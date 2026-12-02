@@ -47,7 +47,6 @@ reserved value of a live field, is refused when it loads, naming it; what is not
 | `memory.policy` | `tiered`, `rolling_window` | `entity`, `summary_buffer`, `retrieval` |
 | `audit.erasure` | `none` | `surface` |
 | `capabilities[].reference` | none | the field itself |
-| `capabilities[].secret_ref` | none | the field itself |
 | `storage.options` | `path` | any other key |
 | `inference.structured_output` | `prompt_fallback` | `grammar`, `native` |
 | `adapters[].transport` | `native`, `singer`, `host` | `mcp` |
@@ -245,9 +244,13 @@ small on-device model's context budget. See DESIGN.md §11.
 | `audit` | `AuditConfig` | all defaults | What the audit ledger keeps of each proposal's model text. |
 | `behavior` | `BehaviorSpec` | required | The system message's soft steering: a directive, optional principles and a personality, each length-capped. |
 | `capabilities` | `list[Capability]` | `[]` | The actions the model may propose, each gated and executed through validate -> approve -> execute; methods are unique. |
+| `channels` | `list[ChatChannel]` | `[]` | The ways customers reach a 'chat' bundle; names are unique and there is at least one. Refused at load on a bundle whose `kind` is 'goal'. |
+| `conversations` | `Conversations` | all defaults | How long a chat conversation lives: `idle_close` and `delete_after`, both off by default. |
 | `export` | `dict[str, ExportProjection]` | `{}` | name -> ExportProjection over the audit ledger (ADR 0009); dict-keyed so a duplicate projection name is unspellable (same idiom as child aliases). Declaring one here runs nothing -- the exporter engine (`src/loom/export/engine.py`) reads it by name. |
-| `goal` | `ObjectiveSpec` | required | The named conditions the agent reasons toward, and how often they are re-evaluated. |
+| `goal` | `ObjectiveSpec \| None` | `null` | The named conditions the agent reasons toward, and how often they are re-evaluated. Required when `kind` is 'goal'; refused when it is 'chat', whose agent has no heartbeat unless it declares `schedule`, whose timer runs a cycle that pulls and notifies and never asks the model. Otherwise it runs only when a consumer drives it, by a chat turn or on demand. |
+| `handoff` | `Handoff` | all defaults | Who may take a chat conversation over from the model. |
 | `inference` | `InferenceConfig` | required | Which model answers each cycle and how it is reached. |
+| `kind` | `BundleKind` | `"goal"` | 'goal' reasons toward `goal` and needs one; 'chat' serves customers turn by turn on its `channels`, needs at least one, and refuses `goal` and every field only a goal reads. The chat-only fields (`channels`, `conversations`, `limits.per_customer`, `handoff`, a capability's `customer`) are refused on 'goal'. |
 | `limits` | `Limits` | all defaults | The safety circuit breaker on model calls and tokens per rolling window. |
 | `measures` | `dict[str, MeasureSpec]` | `{}` | name -> aggregate over Loom's own logs; the name keys m.<name> and is a bare identifier. Every m.* referenced by an objective, capability condition or notification trigger must resolve here; a measure nothing reads is computed anyway and warned about. |
 | `memory` | `TieredMemory \| RollingWindowMemory \| SummaryBufferMemory \| RetrievalMemory \| EntityMemory` | all defaults | How recent observations are assembled into the model's context each cycle, chosen by `policy` (default 'tiered'). |
@@ -257,9 +260,18 @@ small on-device model's context budget. See DESIGN.md §11.
 | `observability` | `ObservabilityConfig` | all defaults | Opt-in representation statistics recorded per cycle. |
 | `output_schema` | `OutputSchema` | all defaults | Shape the model must emit each cycle (validated; 'code disposes'). Built-in recommendation/rationale plus optional typed domain fields. |
 | `revision` | `str` | `""` | System-derived content hash; never set by the user. A value other than the derived hash is refused at load. |
+| `schedule` | `Schedule \| None` | `null` | A timer for a 'chat' bundle: a cycle runs every `every`, pulling the adapters and evaluating notifications with their cooldown; it never asks the model. `python -m loom.config --launchd` renders its launchd plist from it. Refused on a bundle with a goal, whose timer is `goal.evaluate_every`. |
 | `schema_version` | `str` | required | Which Bundle contract this file targets (ADR 0002). Required on every bundle (apiVersion-style) and exactly one of the versions this runtime reads (today 'v1'). `Bundle` itself refuses any other spelling as not a version this runtime reads, an older-looking 'v0' included. The loader (`load_bundle`) first says which kind of wrong it is: a newer major is refused with 'upgrade Loom', rather than misread, and the rest as unrecognized. |
+| `secrets` | `Secrets` | all defaults | The vault namespaces the bundle may read; a `secret_ref` into any other is refused at load. |
 | `storage` | `StorageConfig` | all defaults | Where this agent's observation log and audit ledger live and how its footprint stays bounded (a local SQLite file). |
 | `timezone` | `str \| None` | `null` | The IANA zone name ('America/Mexico_City', spelled as the tz database spells it, so the same bundle loads on every OS) a measure's calendar `period` is read in, or 'host': the host embedding Loom passes the zone to `run_cycle` every cycle, and a cycle with none (or one for a bundle that does not declare 'host') is refused before it runs (ADR 0012); `python -m loom.core` and `python -m loom.api` have no host and refuse 'host' at load. Required when any measure uses `period`; there is no silent UTC default, since a UTC day is not the person's day. |
+
+## BundleKind
+
+**Values:**
+
+- `chat` = `chat` — serves customers turn by turn on its `channels`; has no `goal`
+- `goal` = `goal` — reasons toward its `goal`, re-evaluated on a timer; the default
 
 ## Capability
 
@@ -274,15 +286,29 @@ through validate -> approve -> execute (see DESIGN.md §6). Capabilities are
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `approval` | `ApprovalMode` | required | The floor the gate starts from: only `auto` runs without a person, `parent` and `human` park the proposal until someone releases it, `deny` refuses it. A false `condition` denies, and a measure with no data raises the mode to at least `human`, never below the floor. `human` and `parent` are refused at load where `audit.payloads` keeps no `model_output` (nothing could release it). |
+| `approvers` | `list[str]` | `[]` | The roles that may approve a proposal of this method that is held. Empty keeps the rule without it. Refused at load unless `approval` is 'human', since no other mode holds a proposal for a person. |
 | `condition` | `str \| None` | `null` | Optional CEL over {m, actor, action}: the measures, the engine-supplied `Principal` (`actor.id`, `.kind`, `.roles`, `.authenticated`) and the proposal being gated (`action.method`, `.params`, `.rationale`). True leaves the `approval` floor, false denies, a measure with no data raises the mode to at least `human`. Refused at load: any other name (`now`, `state`), an undeclared measure, an `actor` field `Principal` lacks, and an `action.params.<x>` the `params_schema` does not list under `required` (the proposal may omit it, and the condition would halt the cycle). `action.params.*` is the model's own report, not authenticated. See docs/decisions/0003-cel-policy-conditions.md. |
+| `customer` | `str \| None` | `null` | The name of the one property of `params_schema` that holds the customer the action is for; Loom, not the model, supplies it from the turn. Refused at load when it names no property, and on a bundle whose `kind` is 'goal'. |
 | `handler` | `str \| None` | `null` | 'pkg.module:func' (a dotted attribute path may follow the colon) binding the method to its coded implementation, imported when the registry is built: a spec that does not resolve to a callable fails there. Absent, every proposal for the method is refused ("no handler bound"): v1 has no built-in registry. |
 | `method` | `str` | required | The capability's name: what the model proposes and the registry's key. Unique in the bundle; with `workspace: true` it also names the folder. |
 | `params_schema` | `dict[str, Any]` | `{}` | JSON Schema (Draft 2020-12; an invalid one is refused at load) for the proposal's `params`. The model is shown it, a proposal that breaks it is re-asked then refused, and its top-level `description` is the capability's description in the prompt. `workspace` (with `workspace: true`) and `parent` (unless declared) are Loom's own keywords and may not be proposed. |
 | `reference` | `str \| None` | `null` | Pointer to deep usage docs for this method (a path/URL, not the docs themselves) — loaded into context only when the capability is actively being considered. Progressive disclosure, the same move BehaviorSpec's length caps make for prose: keep the always-loaded bundle lean by keeping the bulk out of it. Refused at load until the core loop reads it. |
 | `returns` | `dict[str, Any] \| None` | `null` | Optional JSON Schema (Draft 2020-12; an invalid one is refused at load) for the handler's result. The executor checks the result against it after the handler has run, so its effect has happened: a result that fails is recorded as `invalid_result`, not `success`. Shown in the definition view. |
 | `risk` | `RiskTier` | required | A load-time classification (ADR 0003 §1): `dangerous` may only be `human`- or `deny`-approved. No gate or executor reads it, and `read_only` and `mutating` differ in nothing but the label the definition view shows. |
-| `secret_ref` | `str \| None` | `null` | Vault pointer for the handler's OWN outbound credential; never inline. Refused at load until handlers receive it. |
+| `secret_ref` | `str \| None` | `null` | Vault pointer for the handler's OWN outbound credential; never inline. Resolved on every call and given to the handler as the keyword `secret`; the handler must accept it, and `secret` is not a param. |
 | `workspace` | `bool` | `false` | True: Loom calls the handler with `workspace=<Path>`, a folder it creates for this method inside the store's own data folder (`<store folder>/workspaces/<bundle name>/<method>/`). The bundle names no path and the model never sees it, so it is not a param: a `workspace` key in `params_schema` is refused, and so is a method name that is not a plain name (the bundle's own name must always be one). The handler must accept `workspace=`, checked when the registry is built (ADR 0008 §1). In a run a harness drives over a folder it was given (the native harness over a worker's worktree), every workspace method gets that one folder instead, and the model, which works in it, may see its path. |
+
+## ChatChannel
+
+One way a customer reaches a bundle of `kind: chat`: a name and the identity the
+customer is known by on it.
+
+**Fields:** (named as a bundle spells them)
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `identity` | `str` | required | How a customer is named on this channel (a phone number, a handle): a short string, up to 120 characters. |
+| `name` | `str` | required | The channel's label, unique in `channels`: letters, digits, '_' and '-'. |
 
 ## CheckpointStage
 
@@ -365,6 +391,17 @@ condition (AND can only tighten), all by construction, not by a runtime check.
 | `persistence` | `ChildPersistence` | `"ephemeral"` | Whether the child's own working state survives a reap: `ephemeral` deletes it after the audit record is archived, `persistent` keeps it, and a spawn that names the same `tag` reopens it. The audit record is archived on reap either way, never deleted. |
 | `revision` | `str \| None` | `null` | Optional pin: must equal the child bundle's derived `revision`, checked when the parent loads and at each spawn. A child whose file changed since is refused. |
 | `ttl` | `Duration \| None` | `null` | How long after its spawn the child may live. A child past it is stopped at the next cycle boundary or spawn attempt, not by a timer. None sets no limit. |
+
+## Conversations
+
+How long a chat conversation lives; both timers are off unless set.
+
+**Fields:** (named as a bundle spells them)
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `delete_after` | `Duration \| None` | `null` | After this long a closed conversation's text is deleted; its audit rows stay. Unset never deletes. Refused at load on a bundle whose `kind` is 'goal'. |
+| `idle_close` | `Duration \| None` | `null` | After this long without a turn a conversation closes, and the customer's next turn opens a new one. Unset never closes one. Refused at load on a bundle whose `kind` is 'goal'. |
 
 ## Duration
 
@@ -522,6 +559,16 @@ not a fourth primary provenance, so it is only valid alongside `path`.
 | `literal` | `Any \| None` | `null` | A constant stored as the field's value in every record. Any JSON value except null: null is how a field says it is unset, so `literal: null` sets no source and is refused like an empty field. Exactly one of `literal`, `path`, `extract`. |
 | `path` | `str \| None` | `null` | A JSONPath, compiled at load, resolved against each raw record; a record it resolves nothing in simply lacks the field (unless `fallback_extract` is set). Exactly one of `literal`, `path`, `extract`. |
 
+## Handoff
+
+Who may take a chat conversation over from the model.
+
+**Fields:** (named as a bundle spells them)
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `operators` | `list[str]` | `[]` | The roles that may take a conversation over and hand it back. Empty means nobody may. Refused at load on a bundle whose `kind` is 'goal'. |
+
 ## IdentitySpec
 
 Deterministic identity derivation (ADR 0001).
@@ -562,6 +609,7 @@ embedding host's own transport, or an OpenAI-compatible HTTP server.
 | `location` | `Locality` | `"remote"` | Declared and checked at load against `provider`, not a runtime filter: 'local' admits only the known-local providers ('local', 'mlx'), which cannot be 'remote'. Under 'host' the host's own transport states this instead (`HostTransport.locality`) -- a disagreement is refused before any cycle, never trusted blind (ADR 0012). |
 | `model` | `str \| None` | `null` | Required for every provider except 'host', where the host supplies the model; when given there anyway, it is only a ledger label (the request-model name `run_cycle` records), never resolved locally. |
 | `provider` | `str` | required | Which transport Loom builds: 'claude-cli' and 'codex-cli' run the coding-agent CLI as a subprocess, 'mlx' runs mlx-lm in process (Apple silicon), 'host' means the host embedding Loom supplies the model and transport (ADR 0012), and any other name is an OpenAI-compatible HTTP server at `endpoint`: 'openai' and 'openrouter' have a default endpoint, every other name ('local' too) is refused at load without one. |
+| `secret_ref` | `str \| None` | `null` | Vault pointer, `vault://<namespace>/<name>`, for the model's own credential; never inline. Resolved when the transport is built and on every call; an HTTP provider only (the CLI and in-process providers take no key). |
 | `session` | `SessionMode` | `"fresh"` | 'fresh' makes every cycle a stateless call. 'keep' resumes the agent's own last session each cycle and sends it only what arrived since; only the coding-agent providers ('claude-cli', 'codex-cli') keep one, any other is refused at load, and so is one whose `audit.payloads` keeps no model text. |
 | `structured_output` | `StructuredOutputMode` | `"prompt_fallback"` | Generation method; mapped per provider. Only `prompt_fallback` has a runtime reader; the others are refused at load. |
 
@@ -630,6 +678,7 @@ per-method Limits this would need.
 |-------|------|---------|-------------|
 | `max_calls` | `int \| None` | `null` | Cap on the model calls of the trailing `window`. Every attempt counts, a retry or a failed one included; a capability the model proposes does not. Reaching it stops model calls until the window rolls on. Unset sets no call cap. |
 | `max_tokens` | `int \| None` | `null` | Cap on the tokens the model calls of the trailing `window` may use, prompt and answer together, as the provider reports them (a call that reports none adds nothing). Reaching it stops model calls until the window rolls on. Unset sets no token cap. |
+| `per_customer` | `PerCustomerLimit \| None` | `null` | A turn cap per customer, beside the bundle-wide caps above. Unset sets none. Refused at load on a bundle whose `kind` is 'goal', which has no customers. |
 | `window` | `str` | `"1d"` | The trailing span `max_calls` and `max_tokens` count over; it rolls with the clock, so a tripped breaker resumes once old calls leave it. It also sets how recent a settled audit row must be to stay out of the cold archive. |
 
 ## Locality
@@ -947,6 +996,17 @@ Declared fields are also the domain surface the observability stats sample over.
 | `fields` | `dict[str, OutputField]` | `{}` | Typed fields the model fills beside the built-in `recommendation` and `rationale`. The key is the field name, a bare identifier other than those two; a notification rule reads the value as `out.<name>`. |
 | `max_retries` | `int` | `2` | Re-asks of the model after an invalid emission, each carrying the validation errors; once they are spent the cycle ends errored and none of its proposals run. Every attempt counts toward `limits.max_calls`. |
 
+## PerCustomerLimit
+
+A cap on how many turns one customer may take in a rolling span, in a bundle of `kind: chat`.
+
+**Fields:** (named as a bundle spells them)
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `max_turns` | `int` | required | Cap on the turns one customer takes in the trailing `window`. Reaching it refuses that customer's next turn until the window rolls on; every other customer is unaffected. |
+| `window` | `str` | `"1h"` | The trailing span `max_turns` counts over; it rolls with the clock, so a tripped customer resumes once old turns leave it. |
+
 ## Period
 
 **Enum:** A calendar-aligned measure window (ADR 0004): the *current* day, ISO week or
@@ -973,26 +1033,26 @@ an anti-pattern: that field is model-self-reported, not authenticated. See ADR 0
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `authenticated` | `bool` | `false` | Whether the actor proved who it is, read as `actor.authenticated`. Loom performs no authentication: false on every cycle it starts, and a release request sets it by its own say-so. |
-| `id` | `str` | required | Stable identifier of the actor: `cli-<8 hex>` for a CLI or launchd cycle, `api` for a cycle the Agent API starts; a release request carries whatever id its caller gives. |
+| `authenticated` | `bool` | `false` | Whether the actor proved who it is, read as `actor.authenticated`. False on every cycle the CLI starts; true for an Agent API caller, whose bearer token was checked against the secret store. |
+| `id` | `str` | required | Stable identifier of the actor: `cli-<8 hex>` for a CLI or launchd cycle; an Agent API request carries the caller id its bearer token names. |
 | `kind` | `PrincipalKind` | required | Who or what is acting; Loom's own entry points supply `system` (the CLI heartbeat) and `service` (the Agent API). |
-| `roles` | `list[str]` | `[]` | Role names the actor claims, read as `actor.roles`. Loom assigns none: a cycle it starts carries none, and a release request's roles are its caller's own claim, since Loom authenticates no one. |
+| `roles` | `list[str]` | `[]` | Role names the actor holds, read as `actor.roles`. A cycle the CLI starts carries none; an Agent API caller's roles are those its bearer token was issued with. |
 
 ## PrincipalKind
 
 **Enum:** Who/what is acting, as a condition reads `actor.kind`. A human is one kind — richer
 human identity (name/prefs/workspace) is out of Loom's scope and lives in a consumer
-app above it. Loom's own entry points build two kinds, `system` and `service`; the
-rest are values a host application or a release request may carry
+app above it. Loom's own entry points build three kinds, `system`, `service` and `agent`, and a
+token issued as `human` carries `human`; the rest are values a host application may carry
 (`_ACTOR_FIELDS` in `contracts/bundle.py` is read off `Principal` itself).
 
 **Values:**
 
 - `adapter` = `adapter` — no Loom entry point builds it: no adapter-triggered cycle exists yet (ADR 0003 §3)
-- `agent` = `agent` — no Loom entry point builds it: a child answers through the child API as `service`
-- `human` = `human` — a person; no Loom entry point builds it, a release request may name it
+- `agent` = `agent` — a child acts as this, under the token its parent issued it (core.children, api/tokens.py), never as `service`
+- `human` = `human` — a person: a token issued with `--kind human`
 - `schedule` = `schedule` — no Loom entry point builds it: the CLI heartbeat is `system`
-- `service` = `service` — a cycle the Agent API starts (id `api`)
+- `service` = `service` — a calling app signed in by its token (the token's caller id)
 - `system` = `system` — the heartbeat: the CLI cycle launchd runs (id `cli-<8 hex>`)
 
 ## RetentionSpec
@@ -1053,6 +1113,26 @@ Last N observations verbatim, time-ordered. No summarization, no search.
 | `policy` | `Literal` | required | Selects this policy: the last `window` observations verbatim, with no compacted tier. |
 | `token_budget` | `int` | `8000` | Cap, in estimated tokens (characters / 4), on the memory block of a cycle's prompt: the recent observations first, then for `tiered` the compacted aggregates in what is left. The system prompt, goal and measures are outside it. With `inference.session: keep` the same cap bounds the observations that arrived since the session's last reply. Zero leaves the block empty; a negative value is refused at load. |
 | `window` | `int` | `50` | How many of the most recent observations the memory block shows verbatim, newest first, within `token_budget`: a count, not a duration. Zero shows none; a negative value is refused at load. |
+
+## Schedule
+
+The timer of a bundle that has no goal (a goal's timer is `goal.evaluate_every`).
+
+**Fields:** (named as a bundle spells them)
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `every` | `str` | required | How often the timer runs a cycle: the same Duration grammar as `goal.evaluate_every`. |
+
+## Secrets
+
+The vault namespaces a bundle may read.
+
+**Fields:** (named as a bundle spells them)
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `namespaces` | `list[str]` | `[]` | The `<namespace>` part of every `vault://<namespace>/<name>` the bundle names (inference, capabilities, notification channels, storage, adapter auth). A reference to any other namespace is refused at load; none declared means none read. |
 
 ## SessionMode
 

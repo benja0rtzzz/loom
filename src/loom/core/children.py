@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
+import json
 import logging
 import re
 import shutil
@@ -35,10 +36,12 @@ from typing import Any
 import httpx
 
 from ..contracts.adapter import TriggerMode
+from ..contracts.action import PrincipalKind
 from ..contracts.bundle import Bundle, ChildPersistence, ChildRef, OnParentExit
 from ..contracts.duration import parse_duration
 from ..inference.params import declares_param
 from ..safety.registry import Registry
+from ..secrets import DEFAULT_SECRETS_DIR, FileSecretBackend
 from ..storage.archive import archive_audit
 from ..storage.backend import StorageBackend
 from ..storage.records import ChildExit, LineageRecord
@@ -61,7 +64,43 @@ _log = logging.getLogger(__name__)
 
 # Beside the children's folders, named so that no alias (a bare identifier) can be it.
 _ARCHIVE_DIR = ".archive"
+#: The caller id a child accepts from its parent, in the child's own store. The caller id a parent accepts from a child
+#: is `reply_caller(instance)`, in the parent's store. A child acts as `agent` (ADR 0003 §3).
+PARENT_CALLER = "parent"
 _TAG = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}")
+
+
+def reply_caller(instance: str) -> str:
+    """The caller id a parent accepts from its child `instance` (`child-<instance>`, kind `agent`)."""
+    return f"child-{instance}"
+
+
+def child_secrets(folder: Path) -> FileSecretBackend:
+    """The secret store of the child whose folder is `folder`: the one its own app checks its callers in."""
+    return FileSecretBackend(folder / DEFAULT_SECRETS_DIR)
+
+
+def _tokens():
+    """`api/tokens.py`, imported where a token is issued, revoked or checked: that module needs the server libraries,
+    which an iOS host lacks (ADR 0012 §1), so a module that only names children never imports it."""
+    from ..api import tokens
+
+    return tokens
+
+
+def children_namespace(parent_name: str) -> str:
+    """Where the agent `parent_name` keeps the token it sends each child, beside its callers' records and not in them:
+    `TokenCheck.callers` lists the latter, so a token kept there would be taken for a caller."""
+    return f"{_tokens().namespace_for(parent_name)}-children"
+
+
+def held_child_token(secrets: FileSecretBackend, parent_name: str, instance: str) -> str:
+    """The token the agent `parent_name`, whose own store is `secrets`, sends its child `instance`: what it keeps for
+    that child. Read on every request, so a restarted parent signs in to the children it finds."""
+    kept = _tokens().held(secrets, children_namespace(parent_name), instance)
+    if kept is None:
+        raise ChildNotLive(f"no token is kept for child {instance!r}: {parent_name!r} did not spawn it")
+    return json.loads(kept)["token"]
 
 
 class ChildNotDeclared(ChildError):
@@ -118,6 +157,9 @@ class Supervision:
     runner: Runner | None = None
     data_dir: Path | None = None
     cycle_wait: float = 10.0
+    #: The secret store this agent's own Agent API checks callers in (`api/tokens.py`): where it keeps the token each
+    #: child reports with. Defaults to a store under `base_dir`, which is only right where the API uses that same store.
+    secrets: FileSecretBackend | None = None
 
 
 @dataclass(frozen=True)
@@ -217,6 +259,9 @@ class Supervisor:
         self._self_api = supervision.self_api
         self._cycle_wait = supervision.cycle_wait
         self._children_dir = children_dir(bundle, supervision.data_dir)
+        self._secrets = supervision.secrets if supervision.secrets is not None else FileSecretBackend(
+            supervision.base_dir / DEFAULT_SECRETS_DIR
+        )
         self._clock = clock
         handed = supervision.handed_depth
         # ADR 0007 §2: depth min-composes down the lineage, so a child never out-permissions its parent.
@@ -256,45 +301,56 @@ class Supervisor:
             if tag is not None and any(r.store == str(folder) for r in live):
                 raise ChildTagBusy(f"the persistent child {alias!r} tagged {tag!r} is already live")
             placed = place_store(composed, folder / f"{composed.bundle.name}.sqlite3")
-            launch = Launch(
-                alias=alias, instance=instance, bundle=placed.model_dump(mode="json"),
-                source_dir=str(composed.path.parent), depth_remaining=self.remaining - 1,
-                parent=self._reply_link(report_adapter),
-            )
-            # The row first, naming the child by what the runner knows before it exists: a parent
-            # killed from here on leaves a row that finds the child, never a child with no row.
-            self._store.record_spawn(
-                LineageRecord(
-                    alias=alias, instance=instance, bundle=ref.bundle, revision=composed.own.revision,
-                    composed_revision=placed.revision, handle=self._runner.locate(folder), api=None,
-                    store=str(folder), depth_remaining=self.remaining - 1, spawned_at=self._clock(),
+            link = self._reply_link(report_adapter, instance)  # (issues the token the child reports with, when it reports)
+            try:
+                self._issue_parent_token(instance, placed.name, folder)
+                launch = Launch(
+                    alias=alias, instance=instance, bundle=placed.model_dump(mode="json"),
+                    source_dir=str(composed.path.parent), depth_remaining=self.remaining - 1, parent=link,
                 )
-            )
+                # The row first, naming the child by what the runner knows before it exists: a parent
+                # killed from here on leaves a row that finds the child, never a child with no row.
+                self._store.record_spawn(
+                    LineageRecord(
+                        alias=alias, instance=instance, bundle=ref.bundle, revision=composed.own.revision,
+                        composed_revision=placed.revision, handle=self._runner.locate(folder), api=None,
+                        store=str(folder), depth_remaining=self.remaining - 1, spawned_at=self._clock(),
+                    )
+                )
+            except BaseException:
+                self._release(instance, folder)
+                raise
             try:
                 started = await self._runner.start(launch, workdir=folder)
             except BaseException:
-                self._close_unstarted(instance)
+                self._close_unstarted(instance, folder)
                 raise
             try:
                 self._store.update_lineage_endpoint(instance, handle=started.handle, api=started.api)
             except BaseException:
                 await self._runner.stop(started.handle)
-                self._close_unstarted(instance)
+                self._close_unstarted(instance, folder)
                 raise
             return Spawned(
                 alias=alias, instance=instance, api=started.api, handle=started.handle, store=folder,
                 push=tuple(a.name for a in placed.adapters if a.trigger.mode is TriggerMode.push),
             )
 
-    def _close_unstarted(self, instance: str) -> None:
+    def _close_unstarted(self, instance: str, folder: Path) -> None:
         """Close the row of a child that did not come up (or whose endpoint could not be recorded):
-        it is gone, and a failure here must not hide the one being raised."""
+        it is gone, its tokens are revoked, and a failure here must not hide the one being raised."""
         try:
             self._store.close_lineage(instance, reaped_at=self._clock(), exit_state=ChildExit.exited)
         except Exception:
             _log.exception("child %s did not start and its lineage row could not be closed", instance)
+        try:
+            self._release(instance, folder)
+        except Exception:
+            _log.exception("child %s did not start and its tokens could not be revoked", instance)
 
-    def _reply_link(self, adapter: str | None) -> ParentLink | None:
+    def _reply_link(self, adapter: str | None, instance: str) -> ParentLink | None:
+        """Where child `instance` reports: this agent's API and push adapter, and the token it reports with, issued
+        here in this agent's own store. A token issued again replaces the one a restarted child held."""
         push = [a.name for a in self._bundle.adapters if a.trigger.mode is TriggerMode.push]
         if self._self_api is None or (adapter is None and not push):
             return None
@@ -303,7 +359,40 @@ class Supervisor:
         chosen = adapter if adapter is not None else push[0]
         if chosen not in push:
             raise ValueError(f"{chosen!r} is not a push adapter of this agent (it has {push})")
-        return ParentLink(api=self._self_api, adapter=chosen)
+        token = _tokens().issue(
+            self._secrets, self._parent_namespace(), reply_caller(instance), kind=PrincipalKind.agent, replace=True,
+        )
+        return ParentLink(api=self._self_api, adapter=chosen, token=token)
+
+    # --- the tokens between a parent and its children (api/tokens.py) ----------------------
+
+    def _parent_namespace(self) -> str:
+        """The namespace of this agent's own callers; its children's `reply_caller` ids are among them."""
+        return _tokens().namespace_for(self._bundle.name)
+
+    def _issue_parent_token(self, instance: str, child_name: str, folder: Path) -> None:
+        """Issue the token this agent sends child `instance` (caller `parent`, kind `agent`) into the child's own store,
+        and keep its text here, with the child's namespace, so a restarted parent can still reach the child."""
+        tokens = _tokens()
+        child_ns = tokens.namespace_for(child_name)
+        token = tokens.issue(child_secrets(folder), child_ns, PARENT_CALLER, kind=PrincipalKind.agent, replace=True)
+        tokens.hold(self._secrets, children_namespace(self._bundle.name), instance, json.dumps({"namespace": child_ns, "token": token}))
+
+    def _child_token(self, instance: str) -> str:
+        """The token this agent sends child `instance`, read from its own store on every request."""
+        return held_child_token(self._secrets, self._bundle.name, instance)
+
+    def _release(self, instance: str, folder: Path | None) -> None:
+        """Revoke what child `instance` signs in with: the token this agent accepts from it, the token it accepts from this
+        agent (in the child's own store, under the namespace kept with the copy), and that copy."""
+        tokens = _tokens()
+        tokens.revoke(self._secrets, self._parent_namespace(), reply_caller(instance))
+        kept = tokens.held(self._secrets, children_namespace(self._bundle.name), instance)
+        if kept is None:
+            return
+        if folder is not None:
+            tokens.revoke(child_secrets(folder), json.loads(kept)["namespace"], PARENT_CALLER)
+        tokens.unhold(self._secrets, children_namespace(self._bundle.name), instance)
 
     async def request_spawn(
         self,
@@ -387,7 +476,7 @@ class Supervisor:
         """`start_cycle`'s answer, and whether a cycle was started (a 409 started none)."""
         row = self._open_row(instance)
         try:
-            async with self._runner.client(row.handle, row.api or "") as client:
+            async with self._runner.client(row.handle, row.api or "", self._child_token(row.instance)) as client:
                 response = await client.post(
                     "/cycles", json={"key": key}, timeout=httpx.Timeout(max(wait, 0.05), connect=5.0)
                 )
@@ -403,7 +492,7 @@ class Supervisor:
 
     async def _call(self, row: LineageRecord, method: str, path: str, body: dict[str, Any]) -> dict[str, Any]:
         try:
-            async with self._runner.client(row.handle, row.api or "") as client:
+            async with self._runner.client(row.handle, row.api or "", self._child_token(row.instance)) as client:
                 response = await client.request(method, path, json=body, timeout=30.0)
         except httpx.TransportError as exc:
             raise ChildUnreachable(f"child {row.instance} did not answer {method} {path}: {exc}") from exc
@@ -477,7 +566,8 @@ class Supervisor:
             placed = place_store(composed, folder / f"{composed.bundle.name}.sqlite3")
             launch = Launch(
                 alias=row.alias, instance=row.instance, bundle=placed.model_dump(mode="json"),
-                source_dir=str(composed.path.parent), depth_remaining=row.depth_remaining, parent=self._reply_link(None),
+                source_dir=str(composed.path.parent), depth_remaining=row.depth_remaining,
+                parent=self._reply_link(None, row.instance),
             )
             started = await self._runner.start(launch, workdir=folder)
             self._store.update_lineage_endpoint(row.instance, handle=started.handle, api=started.api)
@@ -494,6 +584,7 @@ class Supervisor:
     async def _reap(self, row: LineageRecord, exit_state: ChildExit, now: datetime) -> None:
         await self._runner.stop(row.handle)
         await self._reap_descendants(row)
+        self._release(row.instance, Path(row.store) if row.store is not None else None)
         archive = self._archive(row)
         self._store.close_lineage(row.instance, reaped_at=now, exit_state=exit_state, archive=archive)
 

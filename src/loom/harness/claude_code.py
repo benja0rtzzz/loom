@@ -60,11 +60,15 @@ SANDBOX_CHECKS: Mapping[str, Sequence[str]] = {
 }
 
 
-#: What the plugin's hooks read (``clients/claude-code/README.md``): Loom's address and the adapter that takes events.
-EVENT_ENV = ("LOOM_URL", "LOOM_ADAPTER")
+#: What the plugin reads (``clients/claude-code/README.md``): Loom's address, the adapter that takes events, and the bearer
+#: token the session signs in with (``api/tokens.py``).
+EVENT_ENV = ("LOOM_URL", "LOOM_ADAPTER", "LOOM_TOKEN")
 
 #: The plugin's tools that write to Loom (``mcp__plugin_<plugin>_<server>__<tool>``): a session has none of them.
-PLUGIN_WRITE_TOOLS = ("mcp__plugin_loom_loom__loom_run_cycle", "mcp__plugin_loom_loom__loom_add_observations")
+PLUGIN_WRITE_TOOLS = (
+    "mcp__plugin_loom_loom__loom_run_cycle", "mcp__plugin_loom_loom__loom_add_observations",
+    "mcp__plugin_loom_loom__loom_open_conversation", "mcp__plugin_loom_loom__loom_take_turn",
+)
 
 
 def bound_settings(workspace: Path) -> dict:
@@ -118,10 +122,13 @@ class ClaudeCodeHarness(Harness):
         timeout: float | None = 1800.0,
         sandbox_check: Sequence[str] | None = SANDBOX_CHECKS.get(sys.platform),
         plugin_dir: Path | None = None,
-        events: tuple[str, str] | None = None,
+        events: tuple[str, str, str] | None = None,
     ) -> None:
         if events is not None and plugin_dir is None:
             raise ValueError("`events` is read by the plugin's hooks: name the `plugin_dir` that carries them")
+        if events is not None and (len(events) != len(EVENT_ENV) or not all(events)):
+            # A session without its token is refused at once, not at its first hook: its calls would all be 401s.
+            raise ValueError("`events` names Loom's address, its adapter and the token the session signs in with")
         self.model = model
         self.binary = binary
         self.env = env
@@ -138,8 +145,8 @@ class ClaudeCodeHarness(Harness):
     def _run_env(self, scratch: Path) -> dict[str, str]:
         """The run's env, its temp dir pointed at a folder made for this run alone: Claude
         Code's sandbox always lets Bash write to ``$TMPDIR``, so that must never be a shared one.
-        Loom's address and adapter reach it only as ``events`` says: any in this process's own env
-        is dropped, so no run posts session events by accident."""
+        Loom's address, adapter and token reach it only as ``events`` says: any in this process's own env
+        is dropped, so no run posts session events, or signs in, by accident."""
         env = {k: v for k, v in self._env().items() if k not in EVENT_ENV}
         if self.events is not None:
             env.update(zip(EVENT_ENV, self.events))

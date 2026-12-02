@@ -12,7 +12,7 @@ credential via a 0600 temp ``--config`` file, never argv or an env var
 DESIGN.md §3.
 """
 
-from .backend import SecretBackend, SecretResolutionError
+from .backend import SecretBackend, SecretResolutionError, namespace_for
 from .file_backend import DEFAULT_SECRETS_DIR, FileSecretBackend
 from .resolver import write_ephemeral_auth_config
 
@@ -21,5 +21,6 @@ __all__ = [
     "FileSecretBackend",
     "SecretBackend",
     "SecretResolutionError",
+    "namespace_for",
     "write_ephemeral_auth_config",
 ]

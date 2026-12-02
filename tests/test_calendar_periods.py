@@ -43,7 +43,7 @@ from loom.safety.zone import validate_host_timezone
 from loom.storage import ObjectiveStatus, SqliteStorageBackend
 from loom.storage.rollup import describe_rollup
 
-from .support import make_bundle
+from .support import make_bundle, signed_app, SignedInClient
 from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 UTC = timezone.utc
@@ -480,7 +480,7 @@ def test_api_reports_bundle_zone(tmp_path, monkeypatch):
     backend.write_envelope(_row("yesterday", _utc(2026, 7, 15, 5, 59, 59), 1), OnConflict.update)
     backend.write_envelope(_row("today", _utc(2026, 7, 15, 6, 0, 0), 10), OnConflict.update)
     try:
-        report = TestClient(create_app(bundle, backend), base_url="http://127.0.0.1").get("/reports")
+        report = SignedInClient(signed_app(bundle, backend), base_url="http://127.0.0.1").get("/reports")
         assert report.status_code == 200
         assert report.json()["spent"]["value"] == 10
     finally:

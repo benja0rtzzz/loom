@@ -24,6 +24,7 @@ from ..core.run import MAX_CYCLES, STALL, Driven, Stop, drive
 from ..errors import LoomError
 from ..inference.transport import ChatTransport, build_transport
 from ..inference.types import TokenUsage, TransportError
+from ..secrets import FileSecretBackend, SecretResolutionError
 from ..tools.git import GitError, require_worktree, staged_change
 from ..util.time import now_utc
 from .types import Harness, HarnessResult, HarnessRun, HarnessRunFailed, HarnessUnavailable, HarnessUsage
@@ -74,8 +75,8 @@ class NativeHarness(Harness):
         if shutil.which("git") is None:
             raise HarnessUnavailable("git not found on PATH: the change is read from the workspace's git")
         try:
-            model = self.transport if self.transport is not None else build_transport(self.bundle.inference)
-        except ValueError as exc:
+            model = self.transport if self.transport is not None else build_transport(self.bundle.inference, secrets=FileSecretBackend())
+        except (ValueError, SecretResolutionError) as exc:
             raise HarnessUnavailable(f"the bundle's model cannot be reached: {exc}") from exc
         try:
             await model.probe()

@@ -412,8 +412,6 @@ def actions(rows: list, now: datetime) -> list:
     governor's to review, close or, once bounced, respawn (ADR 0015). Nor is a review whose reviewer runs: the governor records the
     judge it spawns as a unit of its own, naming the commit it reads (`unit set <name> --status running --head-sha <sha> ...`), and drops it at its report."""
     out = []
-    reading = [r["head_sha"] for r in rows
-               if r["status"] == "running" and r["head_sha"] and now - parse(r["updated_at"]) <= FRESH]
     for r in rows:
         said = f" (its next action: {r['next_action']})" if r["next_action"] else ""
         silent = int((now - parse(r["updated_at"])).total_seconds() // 60)
@@ -429,9 +427,7 @@ def actions(rows: list, now: datetime) -> list:
                        f"--status running`); the fix goes up with `scripts/unit.sh {issue_number(r['master_issue'])} --amend`, then "
                        f"`unit set {r['unit']} --status published --head-sha <the fix>`{said}")
         elif r["status"] == "published" and r["review"] == "needed":
-            if not any(r["head_sha"].startswith(seen) or seen.startswith(r["head_sha"]) for seen in reading):  # 7 to 40 digits each
-                out.append(f"unit {r['unit']}: its commit {sha} is on the goal branch and needs a blind review: run the judge, then "
-                           f"record the outcome with `unit set {r['unit']} --review clean`, or `--review bounced --status bounced`{said}")
+            continue  # waits, published, for the goal's one review at its end (ADR 0015): handoff names the units then
         elif r["status"] == "published":
             out.append(f"unit {r['unit']}: its commit {sha} is on the goal branch and no review is owed: close it with "
                        f"`scripts/govlog.py unit close {r['unit']}`{said}")
@@ -458,6 +454,11 @@ def goal_branch(repo: Path, goal: str):
     return found[0].removeprefix("refs/heads/") if len(found) == 1 else None
 
 
+def awaits_review(r) -> bool:
+    """A published unit whose blind review is owed: it waits, published, for the goal's one review at its end (ADR 0015)."""
+    return r["status"] == "published" and r["review"] == "needed"
+
+
 def handoff(conn, goal: str, repo: Path) -> tuple:
     """What a goal with no unit open leaves, as (phase, actions), read from git (`repo` is the main checkout; nothing is fetched):
     `pushed` when origin/main (the local remote-tracking ref) holds the goal's commit, and nothing is owed; `demo` when local main's
@@ -473,12 +474,21 @@ def handoff(conn, goal: str, repo: Path) -> tuple:
     branch = goal_branch(repo, goal)
     if not goal_units(conn, goal) or branch is None:
         return "", []
+    still = open_units(conn, goal)
+    if any(not awaits_review(r) for r in still):  # a worker or the maintainer is still on the goal: no review yet, and no gh read
+        return "", []
     try:
         read = gh_json(["issue", "view", goal, "--json", "state,body"], repo)
     except Unavailable:
         return "", []
     if read.get("state") == "CLOSED" or unticked(read.get("body") or ""):
         return "", []
+    if still:  # the goal's one review reads the critical parts: the published units its review left open (ADR 0015)
+        parts = ", ".join(f"unit {r['unit']} (its commit {(r['head_sha'] or '')[:7]})" for r in still)
+        return "review", [f"every checklist line of #{goal} is ticked and every other unit is closed, and goal #{goal} is not landed: "
+                          f"one blind review reads the critical parts, {parts}; record each outcome with `unit set <unit> --review clean`, "
+                          f"or `--review bounced --status bounced`; publish each confirmed fix as a unit, then land with "
+                          f"`scripts/land.sh {goal} --outcome \"<line>\"`"]
     return "review", [f"every checklist line of #{goal} is ticked and every unit is closed, and goal #{goal} is not landed: pick the "
                       f"critical parts with `scripts/danger.py outcome --base main --head {branch}`, run one review, publish each "
                       f"confirmed fix as a unit, then land with `scripts/land.sh {goal} --outcome \"<line>\"`"]
@@ -506,7 +516,7 @@ def stop_reason(conn, session: str, active: bool, now: datetime, memory, repo: P
         tripped = efficiency(conn, goal)
         todo = ([f"the efficiency check tripped ({'; '.join(tripped)}): record it with `scripts/govlog.py run stop "
                  "--reason tripped` (it logs the urgent escalation), then stop"] if tripped else []) + actions(rows, now)
-        phase, todo = handoff(conn, goal, repo) if not (rows or todo) else ("", todo)  # nothing open: its review, landing or demo may be due
+        phase, todo = handoff(conn, goal, repo) if not todo and all(awaits_review(r) for r in rows) else ("", todo)  # nothing owed but the review: its review, landing or demo may be due
         counts = conn.execute("SELECT (SELECT count(*) FROM worker_runs WHERE master_issue = ?),"
                               f" (SELECT count(*) FROM units WHERE status IN ({quoted(CLOSED)}))", (goal,)).fetchone()
         material = [[r["unit"], r["status"], r["step_n"], r["next_action"], r["pr"], r["head_sha"], r["blocked_on"], r["review"]]

@@ -55,7 +55,10 @@ from loom.util.time import now_utc
 from loom_devloop import proc, records, sandbox
 
 from .children_support import Host, left_running, open_store, serving
-from .support import copy_tree
+from loom.api.tokens import issue, namespace_for
+from loom.secrets import FileSecretBackend
+
+from .support import copy_tree, signed_app
 from .doors import BUDGET_FILE, CHECKLIST, GOOD_VIEW, MAIN_PYPROJECT, Lane, Memory, clean_env, issue_body, land_door, unit_door, run_door
 from .test_core_loop import _ScriptedTransport as Scripted
 
@@ -307,6 +310,11 @@ def lines_body(ticked: int, lines: list[str] = CHECKLIST) -> str:
     return issue_body(tuple(i < ticked for i in range(len(lines))), lines)
 
 
+def _signed_client(url: str, headers: dict[str, str]) -> httpx.AsyncClient:
+    """A client of the Loom at `url` that sends `headers` (its caller's bearer token) on every request."""
+    return httpx.AsyncClient(base_url=url, trust_env=False, headers=headers)
+
+
 class World:
     """The real parent for tests/bundles/bundle.devloop.yaml, built by the API server's own `main()` and served on the test file's host,
     with the worker and the reviewer children it starts running inside it, in a clone of a bare origin with the stand-ins ahead on PATH.
@@ -371,7 +379,10 @@ class World:
         # What the loop's handlers read of the process they run in: the checkout it was started in, its PATH (the taps, the stubs of the
         # doors), the sandbox stand-in the worker's tests run under, and its own address.
         patch.chdir(self.work_dir)
-        for name, value in {**self.stub.env(), "STANDIN_DIR": str(self.standin), "LOOM_URL": self.url, "TMPDIR": str(self.lane.tmpdir),
+        # The Loom the loop records into signs its handlers in with a token it issued, as `python -m loom.api` checks its callers in its store.
+        token = issue(FileSecretBackend(self.work_dir / ".loom" / "secrets"), namespace_for(load_bundle(PARENT).name), "devloop")
+        self.token, self.headers = token, {"Authorization": f"Bearer {token}"}
+        for name, value in {**self.stub.env(), "STANDIN_DIR": str(self.standin), "LOOM_URL": self.url, "LOOM_TOKEN": token, "TMPDIR": str(self.lane.tmpdir),
                             "PATH": f"{self.lane.root / 'bin'}{os.pathsep}{os.environ['PATH']}", "GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@example.com",
                             "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@example.com"}.items():
             patch.setenv(name, value)
@@ -475,7 +486,7 @@ class World:
     @property
     def client(self) -> httpx.Client:
         if not hasattr(self, "_client"):
-            self._client = httpx.Client(base_url=self.url, trust_env=False)
+            self._client = httpx.Client(base_url=self.url, trust_env=False, headers=self.headers)
         return self._client
 
     def rows(self, where: str, select: tuple[str, ...] = ("type", "fields")) -> list[dict[str, Any]]:
@@ -663,8 +674,11 @@ class Log:
         registry = Registry(bundle)
         commands = Commands(bundle, self.storage, registry, Executor(registry, self.storage))
         self.host, self.path = host, tmp_path / "log" / "log.sqlite3"
-        self.url = host.use(create_app(bundle, self.storage, commands=commands))
-        self.parent = Parent(self.url, records.EVENTS)
+        app = signed_app(bundle, self.storage, commands=commands)
+        self.url = host.use(app)
+        self.headers = app.state.test_headers  # the token a handler signs in with (`LOOM_TOKEN`), as the loop's own client sends it
+        self.token = self.headers["Authorization"].removeprefix("Bearer ")
+        self.parent = Parent(self.url, records.EVENTS, client=partial(_signed_client, self.url, self.headers))
 
     def reset(self) -> Log:
         """Empty the log, for the next test of a file that serves one log from its one server (building a Loom is most of a handler test)."""
@@ -681,7 +695,7 @@ class Log:
     @property
     def parent_client(self) -> httpx.Client:
         if not hasattr(self, "_client"):
-            self._client = httpx.Client(base_url=self.url, trust_env=False)
+            self._client = httpx.Client(base_url=self.url, trust_env=False, headers=self.headers)
         return self._client
 
     def close(self) -> None:

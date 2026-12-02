@@ -1,6 +1,7 @@
-"""``WS /stream`` — a live tail over stored-state changes: five event kinds
-— new observation rows, objective-status changes, and three more read off
-the audit ledger (model-call, proposal, gate) — all read
+"""``WS /stream`` — a live tail over stored-state changes: six event kinds
+— new observation rows, objective-status changes, three more read off
+the audit ledger (model-call, proposal, gate), and each conversation turn off
+the turn journal — all read
 verbatim off the same read-only ``StorageBackend`` this process polls.
 Never recompute, never a model, never a delivery channel.
 
@@ -32,7 +33,9 @@ from ..core.history import PROPOSAL_KIND as _PROPOSAL_KIND
 from ..core.history import audit_event as _assemble_audit_event
 from ..core.history import observation_event as _assemble_observation_event
 from ..core.history import status_event as _assemble_status_event
+from ..core.history import turn_event as _assemble_turn_event
 from ..storage.backend import GENESIS_CURSOR, ObservationCursor, ObservationQueryError, StorageBackend
+from .tokens import SUBPROTOCOL, TokenCheck, websocket_token
 
 __all__ = ["build_router", "DEFAULT_POLL_INTERVAL"]
 
@@ -56,6 +59,9 @@ _AUDIT_GENESIS = 0
 # then surfaced under the uniform `"cycle"` key every event kind uses by
 # `_assemble_observation_event` (`loom.core.history`).
 _CYCLE_COLUMN = "cycle_id"
+
+# A turn is tailed by its turn-journal id (`StorageBackend.turns_after`), genesis before any turn exists.
+_TURN_GENESIS = 0
 
 
 class _ActiveStreams:
@@ -115,6 +121,20 @@ class _Tick:
     cursor: ObservationCursor | None
     status_seen: dict[str, tuple[str, str]]
     audit_cursor: int
+    turn_cursor: int
+
+
+def _read_turns(storage: StorageBackend, cursor: int) -> tuple[list[_Event], int]:
+    """Repeatedly pages `turns_after` (the turn journal, append order across every conversation) until a
+    short page comes back, the same drain-to-exhaustion as `_read_audit`."""
+    events: list[_Event] = []
+    while True:
+        page = storage.turns_after(cursor, limit=_DRAIN_BATCH)
+        events.extend(("turn", _assemble_turn_event(turn)) for _, turn in page)
+        if page:
+            cursor = page[-1][0]
+        if len(page) < _DRAIN_BATCH:
+            return events, cursor
 
 
 def _read_observations(
@@ -182,10 +202,12 @@ def _read_tick(
     cursor: ObservationCursor | None,
     status_seen: dict[str, tuple[str, str]],
     audit_cursor: int,
+    turn_cursor: int = _TURN_GENESIS,
 ) -> _Tick:
     """One poll tick's reads -- sync, so the route runs them in ONE worker-
-    thread call -- ledger first, then statuses, then observations, with the
-    events returned in the opposite order: observations, statuses, ledger.
+    thread call -- turns first, then ledger, then statuses, then observations,
+    with the events returned in the opposite order: observations, statuses,
+    ledger, turns.
 
     A cycle commits its observations (`_consume`), then each objective's
     status, then its ledger rows (`inferred` retry attempts, then each
@@ -216,14 +238,16 @@ def _read_tick(
     guaranteed that before this change either. A human release
     (`safety/release.py`) writes only ledger rows, tagged with the proposing
     cycle: one table, ``id`` order, never interleaved with an observation."""
+    turn_events, turn_cursor = _read_turns(storage, turn_cursor)
     audit_events, audit_cursor = _read_audit(storage, audit_cursor)
     status_events, status_seen = _read_status(storage, status_seen)
     observation_events, cursor = _read_observations(storage, select, filter_, cursor)
     return _Tick(
-        events=[*observation_events, *status_events, *audit_events],
+        events=[*observation_events, *status_events, *audit_events, *turn_events],
         cursor=cursor,
         status_seen=status_seen,
         audit_cursor=audit_cursor,
+        turn_cursor=turn_cursor,
     )
 
 
@@ -235,7 +259,10 @@ async def _poll_loop(
     cursor: ObservationCursor | None,
     status_seen: dict[str, tuple[str, str]],
     audit_cursor: int,
+    turn_cursor: int,
     poll_interval: float,
+    signin: TokenCheck,
+    token: str | None,
 ) -> None:
     # Boundary tolerance (CLAUDE.md): a send can fail mid-poll for reasons
     # entirely outside this code's control (the client went away between
@@ -245,24 +272,37 @@ async def _poll_loop(
     with contextlib.suppress(WebSocketDisconnect, RuntimeError):
         while True:
             tick = await asyncio.to_thread(
-                _read_tick, storage, select, filter_, cursor, status_seen, audit_cursor
+                _read_tick, storage, select, filter_, cursor, status_seen, audit_cursor, turn_cursor
             )
-            cursor, status_seen, audit_cursor = tick.cursor, tick.status_seen, tick.audit_cursor
+            cursor, status_seen = tick.cursor, tick.status_seen
+            audit_cursor, turn_cursor = tick.audit_cursor, tick.turn_cursor
             for kind, data in tick.events:
+                # The token is checked against the store before each event (never cached), so a revoke
+                # closes an open stream at its next event rather than living on until the client leaves.
+                if signin.authenticate(token) is None:
+                    await websocket.close(code=1008, reason="the bearer token is no longer valid")
+                    return
                 await _emit(websocket, kind, data)
             await asyncio.sleep(poll_interval)
 
 
-def build_router(storage: StorageBackend, *, poll_interval: float = DEFAULT_POLL_INTERVAL) -> APIRouter:
+def build_router(
+    storage: StorageBackend, signin: TokenCheck, *, poll_interval: float = DEFAULT_POLL_INTERVAL
+) -> APIRouter:
     """One route, closed over ``storage`` -- the same caller-owned instance
     ``create_app`` already holds (mirrors `observations.build_router`/
-    `reports.create_reports_router`'s own convention)."""
+    `reports.create_reports_router`'s own convention). ``signin`` refuses a stream whose
+    offered subprotocols carry no valid token (close 1008 before accepting; `tokens.py`)."""
     router = APIRouter()
     active = _ActiveStreams()
     router.active_streams = active  # test hook (no leaked poll task)
 
     @router.websocket("/stream")
     async def stream(websocket: WebSocket) -> None:
+        token = websocket_token(websocket.scope.get("subprotocols", []))
+        if signin.authenticate(token) is None:
+            await websocket.close(code=1008, reason="a valid bearer token is required")
+            return
         select = websocket.query_params.getlist("select") or _DEFAULT_SELECT
         filter_ = websocket.query_params.get("filter")
 
@@ -276,6 +316,9 @@ def build_router(storage: StorageBackend, *, poll_interval: float = DEFAULT_POLL
         # `_bootstrap_cursor`), never history -- `GET /reports`/an export query
         # already serve that. `latest_audit_id()` is `None` for an empty ledger,
         # which `_AUDIT_GENESIS` stands in for.
+        turn_cursor = await asyncio.to_thread(storage.latest_turn_cursor)
+        if turn_cursor is None:
+            turn_cursor = _TURN_GENESIS
         audit_cursor = await asyncio.to_thread(storage.latest_audit_id)
         if audit_cursor is None:
             audit_cursor = _AUDIT_GENESIS
@@ -290,11 +333,12 @@ def build_router(storage: StorageBackend, *, poll_interval: float = DEFAULT_POLL
             await websocket.close(code=1008, reason=str(exc)[:123])
             return
 
-        await websocket.accept()
+        await websocket.accept(subprotocol=SUBPROTOCOL)
         active.count += 1
         poll_task = asyncio.create_task(
             _poll_loop(
-                websocket, storage, select, filter_, cursor, status_seen, audit_cursor, poll_interval
+                websocket, storage, select, filter_, cursor, status_seen, audit_cursor, turn_cursor, poll_interval,
+                signin, token,
             )
         )
         try:

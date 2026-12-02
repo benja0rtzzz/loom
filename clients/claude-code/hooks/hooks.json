@@ -1,5 +1,5 @@
 {
-  "description": "Send session events to Loom as observations; does nothing without LOOM_URL and LOOM_ADAPTER.",
+  "description": "Send session events to Loom as observations; does nothing without LOOM_URL, LOOM_ADAPTER and LOOM_TOKEN.",
   "hooks": {
     "SessionStart": [{"hooks": [{"type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/loom_hook.py\"", "timeout": 5}]}],
     "SessionEnd": [{"hooks": [{"type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/loom_hook.py\"", "timeout": 5}]}],

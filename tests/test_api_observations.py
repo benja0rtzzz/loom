@@ -14,7 +14,6 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from fastapi.testclient import TestClient
 
 from loom.api.__main__ import main as api_main
 from loom.api.observations import DEFAULT_LIMIT, MAX_LIMIT, _decode_cursor, _encode_cursor
@@ -25,7 +24,7 @@ from loom.contracts import (
 )
 from loom.storage import ObservationCursor, SqliteStorageBackend
 
-from .support import envelope as _envelope, make_bundle, read_only_storage, reader_client
+from .support import envelope as _envelope, make_bundle, read_only_storage, reader_client, SignedInClient, issue_on_disk
 from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 _T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -202,13 +201,16 @@ def test_main_opens_read_only(tmp_path, monkeypatch):
     monkeypatch.setattr("loom.api.lazy_storage.SqliteStorageBackend", _SpyBackend)
     served = {}
     monkeypatch.setattr("loom.api.__main__.uvicorn.run", lambda app, host, port: served.update(app=app))
+    monkeypatch.chdir(tmp_path)
+    headers = issue_on_disk(bundle, tmp_path)
 
     code = api_main(["ignored-bundle-path"])
+    served["app"].state.test_headers = headers
 
     assert code == 0
     assert calls == []  # nothing touches storage before `uvicorn.run` any more
 
-    with TestClient(served["app"], base_url="http://127.0.0.1:8000") as client:
+    with SignedInClient(served["app"], base_url="http://127.0.0.1:8000") as client:
         resp = client.get("/status")
     assert resp.status_code == 200
     assert calls == [True]  # read-only only -- a plain read never opens writable
@@ -227,11 +229,14 @@ def test_main_missing_db_reads_empty(tmp_path, monkeypatch):
     monkeypatch.setattr("loom.api.__main__.load_bundle", lambda path: bundle)
     served = {}
     monkeypatch.setattr("loom.api.__main__.uvicorn.run", lambda app, host, port: served.update(app=app))
+    monkeypatch.chdir(tmp_path)
+    headers = issue_on_disk(bundle, tmp_path)
 
     assert api_main(["ignored-bundle-path"]) == 0
+    served["app"].state.test_headers = headers
     assert not never_ran.exists()  # starting up never created it
 
-    with TestClient(served["app"], base_url="http://127.0.0.1:8000") as client:
+    with SignedInClient(served["app"], base_url="http://127.0.0.1:8000") as client:
         resp = client.get("/status")
     assert resp.status_code == 200
     assert resp.json()["objectives"] == []

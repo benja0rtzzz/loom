@@ -35,7 +35,9 @@ import yaml
 
 from loom.api import __main__ as api_main_module
 from loom.api.__main__ import main as api_main
+from loom.api.tokens import issue, namespace_for
 from loom.contracts import Bundle
+from loom.secrets import FileSecretBackend
 from loom.storage import SqliteStorageBackend
 
 from .children_support import free_port, inference, serving, write_json
@@ -53,6 +55,8 @@ def documented_adapter() -> dict[str, Any]:
 
 
 ADAPTER = documented_adapter()["name"]
+#: The token a test gives a plugin script whose Loom is a stand-in that checks none (a sink), or is not reached at all.
+ANY_TOKEN = "any.stand-in-token"
 
 
 def bundle_dict(store: Path) -> dict[str, Any]:
@@ -78,6 +82,14 @@ class Loom:
         data = bundle_dict(tmp)
         if store:
             SqliteStorageBackend(Bundle.model_validate(data)).close()
+        # The API reads its callers' tokens from the working folder while it serves (`python -m loom.api`). Both Looms of this
+        # module (`loom`, `bare`) live at once, so they share the folder above their stores, each under its own caller id:
+        # a token issued here is the one the plugin's scripts send.
+        self._cwd = pytest.MonkeyPatch()
+        self._cwd.chdir(tmp.parent)
+        self.token = issue(
+            FileSecretBackend(), namespace_for(Bundle.model_validate(data).name), f"claude-code-{tmp.name}",
+        )
         served = {}
         patch = pytest.MonkeyPatch()
         patch.setattr(api_main_module.uvicorn, "run", lambda app, host, port: served.update(app=app))
@@ -87,7 +99,7 @@ class Loom:
             patch.undo()
         self.context = serving(served["app"])
         self.base = self.context.__enter__()
-        self.client = httpx.Client(base_url=self.base, trust_env=False)
+        self.client = httpx.Client(base_url=self.base, trust_env=False, headers={"Authorization": f"Bearer {self.token}"})
 
     def rows(self, where: str | None = None) -> list[dict[str, Any]]:
         """The observation log as Loom serves it to any client, every column, oldest first."""
@@ -99,6 +111,7 @@ class Loom:
     def stop(self) -> None:
         self.client.close()
         self.context.__exit__(None, None, None)
+        self._cwd.undo()
 
 
 @pytest.fixture(scope="module")
@@ -285,7 +298,7 @@ def _script(*path: str) -> dict[str, Any]:
 def _session_env(env: dict[str, str]) -> Iterator[None]:
     """This process's environment as a Claude Code session has it for a plugin script: the two names it reads are those given or
     absent (the rest, the suite's own LOOM_ names included, are left where they are), then `env`."""
-    held = {name: os.environ.pop(name) for name in ("LOOM_URL", "LOOM_ADAPTER") if name in os.environ}
+    held = {name: os.environ.pop(name) for name in ("LOOM_URL", "LOOM_ADAPTER", "LOOM_TOKEN") if name in os.environ}
     kept = {name: os.environ.get(name) for name in env}
     os.environ.update(env)
     try:

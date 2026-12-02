@@ -8,9 +8,9 @@ you have before you serve the API.
 - The model cannot approve. Its output is only ever a proposal; a capability
   whose gate resolves to `approval: human` is parked, and nothing in the
   cycle releases it; only `POST /proposals/{id}/approve` does.
-- Approval releases exactly what was parked. The request body carries only
-  the approving `actor`; the method and params come from the proposal the
-  ledger recorded. Approval re-runs validation and the gate before executing,
+- Approval releases exactly what was parked. The request body carries nothing:
+  the approving actor is its token's caller (below), and the method and params
+  come from the proposal the ledger recorded. Approval re-runs validation and the gate before executing,
   so a condition that now denies still stops it. A second approve, or an
   approve after a reject, is refused (`409`).
 - Every release (approve or reject) is written to the audit ledger with
@@ -24,19 +24,9 @@ you have before you serve the API.
 
 **What it does not guarantee.**
 
-- The agent API has no authentication. Anything that can send an HTTP request
-  to its port can list proposals, read status, approve or reject, start a cycle
-  (`POST /cycles`) or add observations (`POST /observations`); `curl` is enough.
-  A cycle spends model calls, and an added record extraction calls,
-  within the bundle's `limits`; the gate still governs what a cycle may do.
-- The approving actor is client-asserted. The body's `actor` (e.g.
-  `{"id": "me", "kind": "human", "authenticated": true}`) is accepted as
-  sent: nothing checks that a human made the call, the ledger records
-  whatever the caller claimed, and a capability `condition` on `actor.*` is
-  re-evaluated at approval against that same claim.
-- So the gate is no boundary between processes on your machine: any local
-  process (including a handler you bind that can make HTTP requests) can
-  release a parked `dangerous` proposal while the API is running.
+- Every caller holds a bearer token, issued by `python -m loom.api.tokens issue`. Every route but `GET /health` and `/viewer` refuses one without it (`401`). A caller can list proposals, read status, approve or reject, start a cycle (`POST /cycles`) or add observations (`POST /observations`); a cycle spends model calls and an added record extraction calls within the bundle's `limits`; the gate still governs it.
+- The approving actor is the caller its token names: the body carries no `actor`, and a capability `condition` on `actor.*` reads that caller. Nothing checks that a human made the call; the ledger records the token's caller.
+- So the gate is no boundary between processes that hold a token: one holding a token Loom issued can release a parked `dangerous` proposal while the API runs, and the ledger names that token's caller as approver.
 - The workspace is where Loom tells a handler to write, not a sandbox. A
   handler is code you bind: it can open any path its process can, Loom's own
   store included. The import-boundary test

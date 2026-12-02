@@ -284,7 +284,7 @@ async def test_scheduled_cycle_is_refused_too(tmp_path, monkeypatch, capsys, oth
     )
     transport = _Down()
     monkeypatch.setattr("loom.core.__main__.load_bundle", lambda path: bundle)
-    monkeypatch.setattr("loom.core.__main__.build_transport", lambda cfg: transport)
+    monkeypatch.setattr("loom.core.__main__.build_transport", lambda cfg, **_: transport)
     with other_process.holding(store, "cycle-elsewhere"):
         assert await _run("bundle.yaml") == 1
 

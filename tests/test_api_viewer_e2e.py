@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -37,12 +38,12 @@ from loom.safety.registry import Registry
 from loom.storage import SqliteStorageBackend
 
 from .one_certificate import one_certificate  # noqa: F401  (a fixture)
+from .support import issue_on_disk
 from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
 _ACTOR = Principal(id="scheduler", kind=PrincipalKind.schedule, roles=[], authenticated=True)
-_VIEWER_ACTOR = {"actor": {"id": "viewer", "kind": "human", "authenticated": True}}
 
 # `transfer`'s handler: an echo, like `tests/test_api_lifecycle.py`'s own
 # `_echo_handler` -- the DoD is "its execution appears" (a ledger/stream
@@ -140,6 +141,8 @@ def bundle_path(tmp_path_factory) -> Path:
 @pytest.fixture(scope="module")
 def server(bundle_path):
     port = _free_port()
+    # The caller's token, in the store the server reads from its working folder (the bundle's folder).
+    headers = issue_on_disk(load_bundle(bundle_path), bundle_path.parent)
     proc = subprocess.Popen(
         [
             sys.executable, "-m", "loom.api", str(bundle_path),
@@ -148,12 +151,13 @@ def server(bundle_path):
             # `/viewer` unless named explicitly, so the real process under
             # test must be the one that names it, same as any real deployment
             # would via this exact flag.
-            "--viewer", "clients/viewer",
+            "--viewer", str(_REPO_ROOT / "clients" / "viewer"),
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
-        cwd=_REPO_ROOT,  # so "clients/viewer" resolves AND `Registry` can import `tests.test_api_viewer_e2e`
+        cwd=bundle_path.parent,  # the token store is cwd-relative; the viewer and `tests` resolve by absolute path
+        env={**os.environ, "PYTHONPATH": os.pathsep.join([str(_REPO_ROOT), os.environ.get("PYTHONPATH", "")])},
     )
     try:
         deadline = time.monotonic() + 10.0
@@ -170,7 +174,7 @@ def server(bundle_path):
                 time.sleep(0.1)
         else:
             pytest.fail(f"server never came up: {last_error}")
-        yield port
+        yield port, headers
     finally:
         proc.terminate()
         try:
@@ -221,20 +225,21 @@ def _drain_until(ws, predicate, *, timeout: float = 10.0) -> list[dict]:
 
 
 def test_live_cycle_approve_reject(bundle_path, server):
-    port = server
+    port, headers = server
+    token = headers["Authorization"].removeprefix("Bearer ")
     bundle = load_bundle(bundle_path)
     writer = SqliteStorageBackend(bundle)
     base_url = f"http://127.0.0.1:{port}"
 
     try:
-        with httpx.Client(base_url=base_url, timeout=5.0) as http:
+        with httpx.Client(base_url=base_url, timeout=5.0, headers=headers) as http:
             # The page's own first call: identify the agent before showing
             # anything it does (`GET /definition`).
             definition = http.get("/definition")
             assert definition.status_code == 200
             assert definition.json()["name"] == bundle.name
 
-            with ws_connect(f"ws://127.0.0.1:{port}/stream", open_timeout=5) as ws:
+            with ws_connect(f"ws://127.0.0.1:{port}/stream", subprotocols=["loom.bearer", token], open_timeout=5) as ws:
                 # --- scenario 1: approve releases the parked proposal -------
                 proposal_id = _run_a_cycle(bundle_path, writer, amount=100)
 
@@ -258,7 +263,7 @@ def test_live_cycle_approve_reject(bundle_path, server):
                 assert pending[0]["method"] == "transfer"
                 assert pending[0]["params"] == {"amount": 100}
 
-                approved = http.post(f"/proposals/{proposal_id}/approve", json=_VIEWER_ACTOR)
+                approved = http.post(f"/proposals/{proposal_id}/approve")
                 assert approved.status_code == 200, approved.text
                 body = approved.json()
                 assert body["checkpoint_stage"] == "executed"
@@ -291,7 +296,7 @@ def test_live_cycle_approve_reject(bundle_path, server):
 
                 _drain_until(ws, _has_parked_gate_2)
 
-                rejected = http.post(f"/proposals/{rejected_id}/reject", json=_VIEWER_ACTOR)
+                rejected = http.post(f"/proposals/{rejected_id}/reject")
                 assert rejected.status_code == 200, rejected.text
                 rejected_body = rejected.json()
                 assert rejected_body["checkpoint_stage"] == "failed"
@@ -323,10 +328,11 @@ def test_live_cycle_approve_reject(bundle_path, server):
 
 
 def test_viewer_same_real_process(server):
+    port, _ = server
     # Served beside the API: the live
     # process that already answers `/health`/`/stream` also answers
     # `/viewer/`, same host, same port, no second server.
-    resp = httpx.get(f"http://127.0.0.1:{server}/viewer/", timeout=5.0)
+    resp = httpx.get(f"http://127.0.0.1:{port}/viewer/", timeout=5.0)
     assert resp.status_code == 200
     assert "text/html" in resp.headers["content-type"]
 

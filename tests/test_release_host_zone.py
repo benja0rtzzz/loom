@@ -21,7 +21,6 @@ from datetime import datetime, timezone
 import pytest
 from fastapi.testclient import TestClient
 
-from loom.api import create_app
 from loom.audit.ledger import CheckpointStage, LedgerOutcome
 from loom.contracts import (
     Aggregation,
@@ -35,7 +34,7 @@ from loom.contracts import (
 )
 from loom.safety import release
 
-from .support import make_bundle, park, transfer_cap, wire
+from .support import make_bundle, park, transfer_cap, wire, signed_app, SignedInClient
 from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 UTC = timezone.utc
@@ -231,7 +230,7 @@ async def test_named_zone_bundle_approves(tmp_path):
 
 
 def _client(bundle: Bundle, storage) -> TestClient:
-    return TestClient(create_app(bundle, storage), base_url="http://127.0.0.1")
+    return SignedInClient(signed_app(bundle, storage), base_url="http://127.0.0.1")
 
 
 def test_reports_refuse_host_zone(tmp_path):
@@ -259,7 +258,7 @@ def test_approve_route_refuses_host_zone(tmp_path, monkeypatch):
     _forbid_measures(monkeypatch, storage)
     client = _client(bundle, storage)
     try:
-        resp = client.post("/proposals/p-1/approve", json=ACTOR_BODY)
+        resp = client.post("/proposals/p-1/approve")
         assert resp.status_code == 501
         detail = resp.json()["detail"]
         assert "POST /proposals/{id}/approve" in detail and "timezone 'host'" in detail, detail
@@ -267,7 +266,7 @@ def test_approve_route_refuses_host_zone(tmp_path, monkeypatch):
         assert _trail(storage, "p-1") == before  # nothing written
         assert [p["proposal_id"] for p in client.get("/proposals").json()] == ["p-1"]  # still parked
         # Rejecting reads no measure and needs no zone: it is not refused.
-        assert client.post("/proposals/p-1/reject", json=ACTOR_BODY).status_code == 200
+        assert client.post("/proposals/p-1/reject").status_code == 200
     finally:
         storage.close()
 
@@ -284,7 +283,7 @@ def test_routes_serve_named_zone_bundle(tmp_path, monkeypatch):
         report = client.get("/reports")
         assert report.status_code == 200 and report.json()["spent_today"]["value"] == 11
         assert client.get("/reports/spent_today").json()["value"] == 11
-        resp = client.post("/proposals/p-1/approve", json=ACTOR_BODY)
+        resp = client.post("/proposals/p-1/approve")
         assert resp.status_code == 200  # computed, not refused
         assert resp.json()["outcome"] == "rejected"  # 11 > 10: the gate denies, with a reason
     finally:

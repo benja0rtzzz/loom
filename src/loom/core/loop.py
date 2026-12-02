@@ -6,7 +6,7 @@ an `inferred` ledger row (ADR 0013 §5) -> (`observability.stats` only) a proxy 
 sample of the emission's output text (ADR 0006) -> dispose proposals through the
 safety pipeline -> notify (every cycle) -> deliver -> write status.
 `run_cycle` turns exactly once; the scheduler calling it every `goal.evaluate_every`
-is external — launchd, its plist via `python -m loom.config --launchd`.
+(or `schedule.every`, goal-less) is external — launchd, via `python -m loom.config --launchd`.
 
 Notification cooldown is caller-threaded, in-memory state (`last_notified` in/out);
 when omitted, `run_cycle` seeds it from the persisted `notifications` table instead of
@@ -76,7 +76,7 @@ from ..safety.notify import FiredNotification, evaluate_notifications
 from ..safety.registry import Registry
 from ..safety.zone import validate_host_timezone
 from ..secrets import SecretBackend
-from ..storage.backend import KeptSession, StorageBackend
+from ..storage.backend import KeptSession, SessionOwner, StorageBackend
 from ..storage.records import (
     DeliveryRecord,
     LimitTripRecord,
@@ -582,7 +582,10 @@ def _status_records(
     storage: StorageBackend, bundle: Bundle, objective_status: Mapping[str, ObjectiveStatus], now: datetime
 ) -> list[StatusRecord]:
     """Per-objective status rows for this cycle: each objective's lifecycle is resolved from
-    its stored row and this cycle's evaluation (`core.lifecycle`, DESIGN.md §5)."""
+    its stored row and this cycle's evaluation (`core.lifecycle`, DESIGN.md §5). A goal-less bundle
+    has none: no rows."""
+    if bundle.goal is None:
+        return []
     objectives = bundle.goal.resolved()
     window = parse_duration(bundle.goal.evaluate_every)
     return [
@@ -642,7 +645,7 @@ def _build_messages(
         lines.extend(_capability_catalog_lines(bundle))
     system = "\n".join(lines)
 
-    resolved = bundle.goal.resolved()
+    resolved = bundle.goal.resolved() if bundle.goal is not None else {}
     goal_lines = ["Objective status this cycle:"]
     for label, status in objective_status.items():
         goal_lines.append(f"- {label} ({resolved[label].condition}): {status.value}")
@@ -674,6 +677,9 @@ async def _dispatch_proposal(
     measures: Mapping[str, MeasureValue],
     proposal: ActionProposal,
     context_ref: str,
+    *,
+    handler_timeout: float | None = None,
+    customer: str | None = None,
 ) -> ExecutionResult:
     """One proposal through the gate + executor (DESIGN.md §6 stages 3-4).
     An unregistered `method` has no `Capability` to gate against — `Executor.run()`
@@ -681,16 +687,28 @@ async def _dispatch_proposal(
     consulted (mirrors `tests/test_action_pipeline.py`'s unregistered-method case).
     `context_ref` is also this cycle's `cycle_id` — the one id
     `run_cycle` mints, threaded to `Executor.run` under both names: one gated,
-    one not (ADR 0013 §6)."""
+    one not (ADR 0013 §6). `handler_timeout` is this call's bound (a turn's own); a cycle passes none.
+    `customer` is the speaking customer of a turn: a capability that names a `customer` parameter gets it
+    from here just before the gate, and a proposal that set it is refused by the gate with its own reason."""
     capability = registry.capability(proposal.method)
+    refusal: GateDecision | None = None
+    if capability is not None and capability.customer is not None and customer is not None:
+        if capability.customer in proposal.params:
+            refusal = GateDecision(
+                mode=ApprovalMode.deny,
+                reason=f"params.{capability.customer}: the customer is supplied by Loom from the turn, never proposed",
+            )
+        else:
+            proposal = proposal.model_copy(update={"params": {**proposal.params, capability.customer: customer}})
     decision = (
-        evaluate_gate(capability, actor, measures, proposal)
-        if capability is not None
+        refusal if refusal is not None
+        else evaluate_gate(capability, actor, measures, proposal) if capability is not None
         else GateDecision(mode=ApprovalMode.deny)
     )
     proposal_id = f"prop-{uuid.uuid4().hex}"
     return await executor.run(
-        proposal, proposal_id, decision, context_ref=context_ref, cycle_id=context_ref
+        proposal, proposal_id, decision, context_ref=context_ref, cycle_id=context_ref,
+        handler_timeout=handler_timeout,
     )
 
 
@@ -772,27 +790,67 @@ async def _request(
             _LedgeredTransport(transport, storage, bundle, now, cycle_id), messages, bundle.output_schema,
             capabilities=bundle.capabilities, mode=bundle.inference.structured_output,
         )
-    kept = storage.kept_session()
+    return await request_kept(
+        bundle, storage, transport, now, cycle_id, kept=storage.kept_session(), messages=messages,
+        resume=lambda since: _build_messages(bundle, measures, status, storage, since=since),
+    )
+
+
+def _check_turn_emission(text: str, bundle: Bundle) -> None:
+    parse_emission(text, bundle.output_schema, bundle.capabilities, turn=True)
+
+
+async def request_kept(
+    bundle: Bundle,
+    storage: StorageBackend,
+    transport: ChatTransport,
+    now: datetime,
+    cycle_id: str,
+    *,
+    kept: KeptSession | None,
+    messages: Sequence[Message],
+    resume: Callable[[KeptSession], Sequence[Message]],
+    owner: SessionOwner | None = None,
+    turn: bool = False,
+    checked: Bundle | None = None,
+) -> EmissionResult:
+    """A validated model call in a kept session, begun or resumed (`inference.session: keep`), for a
+    cycle (`_request`) or a conversation's turn (`core.chat`); `kept` is the session the caller read
+    from the store, `None` when there is none. A resumed session that has replied is sent `resume(kept)`,
+    what it has not seen; a session that has not replied, or none, is sent `messages`, the whole
+    context. A session the agent found gone, or that `core.session.outlived`, is replaced by a new
+    one given the whole context, and the replacement notes the session it replaced on its rows.
+    `owner` folds the calls' rows into that conversation's session instead of the bundle's; `turn` is a
+    conversation's turn asking in its own output contract (`structured.format_instruction`); `checked` is the
+    bundle a turn's proposals are validated against when the model is shown another (`core.chat`)."""
+    against = checked if checked is not None else bundle
+    check = (lambda text: _check_turn_emission(text, against)) if turn else None
     replaces = None
     if kept is not None and outlived(bundle, storage, kept):
         replaces, kept = kept.id, None
     resumed = SessionRef(id=kept.id if kept is not None else None)
     first = messages
     if kept is not None and kept.replied_at is not None:
-        first = _build_messages(bundle, measures, status, storage, since=kept)
+        first = resume(kept)
     try:
         return await request_emission(
-            _LedgeredTransport(transport, storage, bundle, now, cycle_id, replaces=replaces), first,
+            _LedgeredTransport(
+                transport, storage, bundle, now, cycle_id, replaces=replaces, owner=owner, validate=check,
+            ), first,
             bundle.output_schema, capabilities=bundle.capabilities,
-            mode=bundle.inference.structured_output, session=resumed,
+            mode=bundle.inference.structured_output, session=resumed, turn=turn,
+            checked=against.capabilities,
         )
     except SessionLost:
         if resumed.id is None:  # a session begun just now cannot be gone: a refusal to start one is not retried
             raise
         return await request_emission(
-            _LedgeredTransport(transport, storage, bundle, now, cycle_id, replaces=resumed.id), messages,
+            _LedgeredTransport(
+                transport, storage, bundle, now, cycle_id, replaces=resumed.id, owner=owner, validate=check,
+            ), messages,
             bundle.output_schema, capabilities=bundle.capabilities,
-            mode=bundle.inference.structured_output, session=SessionRef(),
+            mode=bundle.inference.structured_output, session=SessionRef(), turn=turn,
+            checked=against.capabilities,
         )
 
 
@@ -825,6 +883,24 @@ def _validate_stats_embedder(bundle: Bundle, embedder: Embedder | None) -> None:
             "`embedder=` to run_cycle (ADR 0012) -- refused before the "
             "cycle, not after a model call is spent"
         )
+
+
+_FAILURE_LINKS = 3  # a failure and two of its `__cause__` chain: the cause a record must name, not a dump
+_FAILURE_CHARS = 300  # one link's message, cut
+
+
+def failure_text(exc: BaseException) -> str:
+    """A failure as one line a record holds: its type and message, then each `__cause__` down its chain
+    (`_FAILURE_LINKS` links at most, each message cut to `_FAILURE_CHARS`). A bare failure reads as it
+    always did, `TransportError: boom`; a chained one adds `; caused by OSError: no such model`, so a
+    broken model and a bad reply tell apart."""
+    parts: list[str] = []
+    link: BaseException | None = exc
+    while link is not None and len(parts) < _FAILURE_LINKS:
+        message = str(link)[:_FAILURE_CHARS]
+        parts.append(f"{type(link).__name__}: {message}" if message else type(link).__name__)
+        link = link.__cause__
+    return "; caused by ".join(parts)
 
 
 class _LimitsTripped(LoomError):
@@ -882,6 +958,7 @@ class _LedgeredTransport(ChatTransport):
         *,
         validate: Callable[[str], None] | None = None,
         replaces: str | None = None,
+        owner: SessionOwner | None = None,
     ) -> None:
         self._inner = inner
         self._storage = storage
@@ -890,6 +967,7 @@ class _LedgeredTransport(ChatTransport):
         self._cycle_id = cycle_id
         self._validate = validate
         self._replaces = replaces
+        self._owner = owner
 
     async def complete(
         self,
@@ -918,7 +996,7 @@ class _LedgeredTransport(ChatTransport):
             # A failing endpoint polled every cycle is a runaway loop too: it counts.
             self._write(
                 messages, LedgerOutcome.transport_error, None,
-                {"error": f"{type(exc).__name__}: {exc}", **({SESSION_LOST: True} if isinstance(exc, SessionLost) else {})},
+                {"error": failure_text(exc), **({SESSION_LOST: True} if isinstance(exc, SessionLost) else {})},
                 duration, exc.session or asked,
             )
             raise
@@ -1004,9 +1082,10 @@ class _LedgeredTransport(ChatTransport):
                 entry,
                 prompt=[m.model_dump(mode="json") for m in messages],
                 answer=completion.text if completion is not None else None,
+                conversation=self._owner,
             )
         else:
-            self._storage.write_model_call(entry)
+            self._storage.write_model_call(entry, conversation=self._owner)
 
 
 def _reads_output(rule: NotificationRule) -> bool:
@@ -1212,7 +1291,7 @@ async def run_cycle(
         # by the store, for every caller, not just this one.
         measures_now = measures_now.astimezone(host_zone)
     measures = storage.compute_measures(bundle.measures, now=measures_now)
-    objective_status = evaluate_objectives(bundle.goal, measures)
+    objective_status = evaluate_objectives(bundle.goal, measures) if bundle.goal is not None else {}
     records = _status_records(storage, bundle, objective_status, now)
     for record in records:
         storage.write_status(record, cycle_id=context_ref)
@@ -1293,13 +1372,9 @@ async def run_cycle(
                     # proposals are parked -- the model call is already spent.
                     if bundle.observability.stats:
                         # `goal_present` is the ADR 0006 experimental manipulation — "a
-                        # knob turned before the cycle runs" — but `Bundle.goal` is a
-                        # required, non-empty field today (`ObjectiveSpec.objectives`,
-                        # `min_length=1`); no schema knob exists yet for a goal-absent
-                        # bundle, and adding one is a contracts change out of this
-                        # unit's scope. Every cycle this loop can run has a goal, so
-                        # `True` is the accurate value until that knob exists, not a
-                        # placeholder.
+                        # knob turned before the cycle runs". A goal-less bundle never
+                        # reasons (no objective can be off-target), so this branch runs only
+                        # for a bundle with a goal, and `True` is the accurate value here.
                         proxy_embedder: Embedder = embedder if embedder is not None else LocalEmbedder()
                         vector = proxy_embedder.embed_one(_proxy_text(emission.output))
                         storage.write_stats(

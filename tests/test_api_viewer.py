@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient
 from loom.api import create_app
 from loom.contracts import Bundle
 
-from .support import client, make_bundle, storage
+from .support import client, make_bundle, storage, signed_app, SignedInClient
 
 _VIEWER_DIR = Path(__file__).resolve().parents[1] / "clients" / "viewer"
 
@@ -38,8 +38,8 @@ def bundle() -> Bundle:
 # with no `--viewer` flag.
 @pytest.fixture
 def viewer_client(bundle, storage):
-    app = create_app(bundle, storage, viewer_dir=_VIEWER_DIR)
-    with TestClient(app, base_url="http://127.0.0.1") as c:
+    app = signed_app(bundle, storage, viewer_dir=_VIEWER_DIR)
+    with SignedInClient(app, base_url="http://127.0.0.1") as c:
         yield c
 
 
@@ -158,8 +158,8 @@ def test_viewer_refuses_foreign_host(storage):
     # The loopback posture (docs/instructions/security-model.md) must not
     # weaken for the new mount: the same `TrustedHostMiddleware` instance
     # wraps the whole app, mounted routes included.
-    app = create_app(_bundle(), storage, viewer_dir=_VIEWER_DIR)
-    client = TestClient(app, base_url="http://evil.example")
+    app = signed_app(_bundle(), storage, viewer_dir=_VIEWER_DIR)
+    client = SignedInClient(app, base_url="http://evil.example")
     resp = client.get("/viewer/")
     assert resp.status_code == 400
     assert resp.text == "Invalid host header"

@@ -124,6 +124,7 @@ def _finance_bundle(**overrides) -> Bundle:
     kwargs = dict(
         name="finance",
         schema_version="v1",
+        secrets={"namespaces": ["gmail"]},
         goal=ObjectiveSpec(
             objectives={"spend_mxn": "m.spend_mxn <= 2000"},
         ),

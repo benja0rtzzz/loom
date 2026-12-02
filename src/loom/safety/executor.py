@@ -17,7 +17,9 @@ under every policy (ADR 0013 §7 non-knob rule).
 
 from __future__ import annotations
 
+import asyncio
 import inspect
+import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,6 +30,7 @@ import jsonschema
 from ..audit.ledger import AuditEntry, CheckpointStage, LedgerOutcome
 from ..contracts.action import ActionProposal, ApprovalMode
 from ..contracts.bundle import AuditColumn, AuditConfig, AuditPayloads
+from ..secrets import SecretBackend
 from ..storage.backend import StorageBackend
 from .gate import GateDecision
 from .registry import CapabilityRegistrationError, Registry
@@ -47,6 +50,12 @@ class ExecutionResult:
     errors: list[str] = field(default_factory=list)
 
 
+class HandlerTimeout(Exception):
+    """A handler did not return within its bound; the ledger records it as a `handler_error` whose error
+    names the bound. A `TimeoutError` a handler raises itself is not this: its scope has not expired, so it
+    is recorded as a handler's own error (`_invoke`)."""
+
+
 class Executor:
     """DESIGN.md §6 stage 4. Built once per `Registry` + `StorageBackend`
     (both already built once per bundle, upstream); `run()` is called per
@@ -60,14 +69,28 @@ class Executor:
         *,
         audit: AuditConfig | None = None,
         workspace_for: Callable[[str], Path] | None = None,
+        handler_timeout: float | None = None,
+        secrets: SecretBackend | None = None,
     ) -> None:
-        """`workspace_for` maps a method to its workspace folder: production passes
+        """`secrets` resolves a `secret_ref` capability's material on every call (ADR 0008);
+        a registry with one and no `secrets` is refused here, at build, as `workspace_for` is.
+
+        `workspace_for` maps a method to its workspace folder: production passes
         `partial(loom.storage.workspace_dir, bundle)`, the same resolver in every process
         (it only resolves; `_invoke` creates the folder). A registry with a
         `workspace: true` capability and no `workspace_for` is refused here, at
-        build, never at the first call (ADR 0008 §1)."""
+        build, never at the first call (ADR 0008 §1).
+
+        `handler_timeout` is the bound for a call that names none (`run`'s own `handler_timeout`): `None`,
+        the default, leaves a handler unbounded, as a dev-loop cycle's coding handler must run for minutes.
+        A bounded handler past its bound is recorded `handler_error` with the bound in its error, as a raised
+        handler is. A sync handler runs in a thread so the bound can fire; past the bound that thread is left to
+        finish on its own, its result discarded."""
+        if handler_timeout is not None and handler_timeout <= 0:
+            raise ValueError(f"handler_timeout must be positive, got {handler_timeout!r}")
         self._registry = registry
         self._storage = storage
+        self._handler_timeout = handler_timeout
         self._audit = audit if audit is not None else AuditConfig()
         if registry.workspace_methods and workspace_for is None:
             raise CapabilityRegistrationError(
@@ -76,6 +99,12 @@ class Executor:
                 "given to their handlers"
             )
         self._workspace_for = workspace_for
+        if registry.secret_methods and secrets is None:
+            raise CapabilityRegistrationError(
+                f"capabilities {sorted(registry.secret_methods)} declare `secret_ref` "
+                "but this Executor was built without `secrets`, so none could be resolved"
+            )
+        self._secrets = secrets
         # Computed once: which payload columns this policy keeps. `full` reads
         # off every current `AuditColumn` member rather than naming the pair,
         # so it floats with the vocabulary the way `AuditConfig.payloads`'
@@ -96,6 +125,7 @@ class Executor:
         *,
         context_ref: str | None = None,
         cycle_id: str | None = None,
+        handler_timeout: float | None = None,
     ) -> ExecutionResult:
         """Run one proposal through validate -> approve -> execute, given the
         `GateDecision` already computed for it (stage 3 — see module
@@ -103,7 +133,9 @@ class Executor:
         every stage transition to the ledger as it goes; returns once the
         proposal reaches a terminal state (`executed`/`failed`) or parks
         (`human`). `cycle_id` is the proposing cycle's own id,
-        passed straight through to every row this call writes, ungated."""
+        passed straight through to every row this call writes, ungated.
+        `handler_timeout` bounds this call's handler alone; a turn passes its own bound here
+        (`core.chat`), and `None` falls back to the executor's."""
         self._write(
             proposal_id,
             CheckpointStage.proposed,
@@ -168,7 +200,9 @@ class Executor:
             return ExecutionResult(proposal_id, CheckpointStage.validated, LedgerOutcome.pending)
 
         # ApprovalMode.auto from here — the only mode explicitly allowed through.
-        return await self._invoke(proposal, proposal_id, context_ref, cycle_id)
+        return await self._invoke(
+            proposal, proposal_id, context_ref, cycle_id, handler_timeout=handler_timeout
+        )
 
     async def _invoke(
         self,
@@ -178,6 +212,7 @@ class Executor:
         cycle_id: str | None = None,
         *,
         approved_validation_result: dict[str, Any] | None = None,
+        handler_timeout: float | None = None,
     ) -> ExecutionResult:
         """Write `approved`, run the bound handler, validate its result against
         `Capability.returns` when declared, write the terminal row. Split out of
@@ -207,6 +242,7 @@ class Executor:
             "missing — registry invariant violated"
         )
 
+        secret: str | None = None
         try:
             # Loom's own keyword, after the model's params (the registry refused any
             # `workspace` among them); creating the folder is inside the try so a
@@ -218,12 +254,30 @@ class Executor:
                 workspace = self._workspace_for(proposal.method)
                 workspace.mkdir(parents=True, exist_ok=True)
                 extra["workspace"] = workspace
+            if capability.secret_ref is not None:
+                assert self._secrets is not None  # `__init__` refused otherwise
+                # Per call: a revoked secret fails this call, the handler never reached.
+                secret = self._secrets.resolve(capability.secret_ref)
+                extra["secret"] = secret
             if inspect.iscoroutinefunction(handler):
-                result = await handler(**proposal.params, **extra)
+                call = handler(**proposal.params, **extra)
             else:
-                result = handler(**proposal.params, **extra)
+                call = asyncio.to_thread(handler, **proposal.params, **extra)
+            bound = handler_timeout if handler_timeout is not None else self._handler_timeout
+            scope = asyncio.timeout(bound)
+            try:
+                async with scope:
+                    result = await call
+            except TimeoutError as exc:
+                if not scope.expired():
+                    raise  # the handler's own TimeoutError: a handler error, not this bound
+                raise HandlerTimeout(
+                    f"handler {proposal.method!r} did not return within {bound:g} s"
+                ) from exc
         except Exception as e:  # noqa: BLE001 — handler code is a boundary; contain, don't trust.
             message = f"{type(e).__name__}: {e}"
+            if secret:  # a handler's own words may echo its credential; the ledger never keeps it
+                message = _scrub_text(message, secret)
             self._write(
                 proposal_id,
                 CheckpointStage.failed,
@@ -238,6 +292,8 @@ class Executor:
 
         if capability.returns is not None:
             errors = _validate_returns(capability.returns, result)
+            if secret:
+                errors = [_scrub_text(e, secret) for e in errors]
             if errors:
                 self._write(
                     proposal_id,
@@ -250,6 +306,9 @@ class Executor:
                 return ExecutionResult(
                     proposal_id, CheckpointStage.failed, LedgerOutcome.invalid_result, errors=errors
                 )
+
+        if secret:  # a result may carry the credential back; neither the ledger nor the caller keeps it
+            result = _scrubbed(result, secret)
 
         self._write(
             proposal_id,
@@ -296,6 +355,27 @@ class Executor:
                 outcome=outcome,
             )
         )
+
+
+def _scrub_text(text: str, secret: str) -> str:
+    """`text` without `secret` in its raw, repr-escaped or JSON-escaped spelling."""
+    spellings = {secret, repr(secret)[1:-1], json.dumps(secret)[1:-1]}
+    for spelling in sorted(spellings, key=len, reverse=True):
+        text = text.replace(spelling, "[secret]")
+    return text
+
+
+def _scrubbed(value: Any, secret: str) -> Any:
+    """`value` with `secret` replaced by `[secret]` in every string, key and nested container."""
+    if isinstance(value, str):
+        return _scrub_text(value, secret)
+    if isinstance(value, dict):
+        return {_scrubbed(k, secret): _scrubbed(v, secret) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_scrubbed(v, secret) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_scrubbed(v, secret) for v in value)
+    return value
 
 
 def _validate_returns(returns_schema: dict[str, Any], result: Any) -> list[str]:

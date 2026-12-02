@@ -20,6 +20,7 @@ from loom.core.compose import ChildBundleInvalid
 from loom.storage import SqliteStorageBackend
 
 from .children_support import REPORT, Host, child_bundle, left_running, model_app, parent_bundle, serving, until, write_json
+from .support import issue_on_disk
 from .one_certificate import one_certificate  # noqa: F401  (a fixture)
 from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
@@ -62,14 +63,17 @@ def test_a_served_parent_hears_its_child(tmp_path, monkeypatch, host):
         write_json(conf / "boss.json", data)
         bundle = Bundle.model_validate(data)
         SqliteStorageBackend(bundle).close()
+        monkeypatch.chdir(tmp_path)  # the served API reads its callers' store from the working folder, as `python -m loom.api` does
+        headers = issue_on_disk(bundle, tmp_path)
         app, built = serve(monkeypatch, conf / "boss.json", host.port)
         host.use(app)
         try:
-            cycle = httpx.post(f"{host.url}/cycles", json={"key": "k1"}, timeout=90)
+            cycle = httpx.post(f"{host.url}/cycles", json={"key": "k1"}, headers=headers, timeout=90)
 
             assert cycle.status_code == 200 and cycle.json()["error"] is None, cycle.text
             results = lambda: httpx.get(  # noqa: E731
-                f"{host.url}/observations", params={"select": ["source", "fields"], "filter": "type == 'result'"}, timeout=10
+                f"{host.url}/observations", params={"select": ["source", "fields"], "filter": "type == 'result'"},
+                headers=headers, timeout=10,
             ).json()["rows"]
             until(results, what="the child's report as an observation on the served parent")
             assert results()[0]["fields"] == {"task": "t1", "result": "done"}

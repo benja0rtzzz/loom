@@ -3,12 +3,13 @@
 A handler reaches Loom's data only as ADR 0008 §1 says; this is the loop's own client for the three things it needs: the
 newest lifecycle record of each unit (`records`), whether the goal has landed on local main (its `landing` records), and a record
 added to the parent's push adapter. A child reaches its parent as the `Parent` the engine passes it (`loom.tools.children`); the parent's
-own handlers reach the Loom they run in by `LOOM_URL` (the same variable the plugin reads), which the command that starts it names (`own`).
+own handlers reach the Loom they run in by `LOOM_URL` (the same variable the plugin reads) and sign in with `LOOM_TOKEN`, both named by the command that starts it (`own`).
 """
 
 from __future__ import annotations
 
 import os
+from functools import partial
 from typing import Any
 
 import httpx
@@ -18,17 +19,35 @@ from loom.tools.children import Parent
 from . import records
 from .proc import DevloopError
 
-__all__ = ["history", "landed", "newest", "own", "post", "states"]
+__all__ = ["history", "landed", "newest", "own", "post", "states", "token"]
 
 _PAGE = 1000
 
 
+def token() -> str:
+    """The bearer token the loop signs in to the Loom it runs in with (`LOOM_TOKEN`), issued for its handlers: the caller it names is
+    the actor of each record, and of each session the loop starts."""
+    found = os.environ.get("LOOM_TOKEN")
+    if not found:
+        raise DevloopError("LOOM_TOKEN is not set: the loop signs in to the Loom it runs in with the token that Loom issued for its handlers")
+    return found
+
+
 def own() -> Parent:
-    """The Agent API of the Loom this handler runs in, with the loop's own events adapter."""
+    """The Agent API of the Loom this handler runs in, with the loop's own events adapter, signed in with `token()` beside `LOOM_URL`."""
     found = os.environ.get("LOOM_URL")
     if not found:
         raise DevloopError("LOOM_URL is not set: the loop records into the Loom it runs in, which the command that starts it names")
-    return Parent(api=found.rstrip("/"), adapter=records.EVENTS)
+    api = found.rstrip("/")
+    return Parent(api=api, adapter=records.EVENTS, client=partial(_signed, api, token()))
+
+
+def _signed(api: str, token: str) -> httpx.AsyncClient:
+    """A client of the Agent API at `api` that sends `token` as its bearer on every request (the caller closes it)."""
+    return httpx.AsyncClient(
+        base_url=api, trust_env=False, timeout=5.0, verify=api.startswith("https://"),
+        headers={"Authorization": f"Bearer {token}"},
+    )
 
 
 async def history(parent: Parent, unit: str | None = None) -> list[dict[str, Any]]:

@@ -62,13 +62,15 @@ class ForeignChild(RunnerError):
 
 
 class ParentLink(BaseModel):
-    """Where a child reports back: its parent's Agent API address and the `trigger: push`
-    adapter there that takes its results as observations."""
+    """Where a child reports back: its parent's Agent API address, the `trigger: push`
+    adapter there that takes its results as observations, and the bearer token the parent
+    accepts from this child alone (`api/tokens.py`), which the child sends on every reply."""
 
     model_config = ConfigDict(extra="forbid")
 
     api: str
     adapter: str
+    token: str
 
 
 class Launch(BaseModel):
@@ -129,14 +131,23 @@ class Runner(ABC):
         running is not an error. Raises `RunnerError` when it is still running after being killed."""
 
     @abstractmethod
-    def client(self, handle: str, api: str) -> httpx.AsyncClient:
-        """A client of the child's Agent API, which the caller closes."""
+    def client(self, handle: str, api: str, token: str) -> httpx.AsyncClient:
+        """A client of the child's Agent API, which the caller closes. It signs in with `token`, the one
+        the parent issued to the child (`api/tokens.py`), on every request."""
 
-    def parent_client(self, api: str) -> httpx.AsyncClient:
+    def parent_client(self, api: str, token: str) -> httpx.AsyncClient:
         """A client of the Agent API at `api`, the address a child of this runner was told to report to,
-        which the caller closes. The parent is reached over the network unless it is itself one of this
-        runner's children."""
-        return httpx.AsyncClient(base_url=api, trust_env=False, timeout=5.0, verify=api.startswith("https://"))
+        which the caller closes. It signs in with `token`, the one the parent issued to this child. The
+        parent is reached over the network unless it is itself one of this runner's children."""
+        return httpx.AsyncClient(
+            base_url=api, trust_env=False, timeout=5.0, verify=api.startswith("https://"),
+            headers=_bearer(token),
+        )
+
+
+def _bearer(token: str) -> dict[str, str]:
+    """The header that signs a client in as the caller `token` names (ADR 0003 §3, `api/tokens.py`)."""
+    return {"Authorization": f"Bearer {token}"}
 
 
 def _lock_held(path: str) -> bool:
@@ -309,8 +320,8 @@ class ProcessRunner(Runner):
             _reap_zombie(pid)
             await asyncio.sleep(0.05)
 
-    def client(self, handle: str, api: str) -> httpx.AsyncClient:
-        return httpx.AsyncClient(base_url=api, trust_env=False)
+    def client(self, handle: str, api: str, token: str) -> httpx.AsyncClient:
+        return httpx.AsyncClient(base_url=api, trust_env=False, headers=_bearer(token))
 
 
 def _tail(path: Path, lines: int = 20) -> str:
@@ -413,14 +424,16 @@ class InProcessRunner(Runner):
         os.close(entry.lock_fd)  # drops the lock
         return 0
 
-    def client(self, handle: str, api: str) -> httpx.AsyncClient:
+    def client(self, handle: str, api: str, token: str) -> httpx.AsyncClient:
         entry = self._running.get(handle)
         if entry is None:
             raise RunnerError("that child is not running here")
-        return httpx.AsyncClient(transport=_PatientTransport(entry.app, entry.calls), base_url=api)
+        return httpx.AsyncClient(
+            transport=_PatientTransport(entry.app, entry.calls), base_url=api, headers=_bearer(token),
+        )
 
-    def parent_client(self, api: str) -> httpx.AsyncClient:
+    def parent_client(self, api: str, token: str) -> httpx.AsyncClient:
         entry = next((c for c in self._running.values() if c.origin == api), None)
         if entry is None:
-            return super().parent_client(api)
-        return httpx.AsyncClient(transport=httpx.ASGITransport(app=entry.app), base_url=api)
+            return super().parent_client(api, token)
+        return httpx.AsyncClient(transport=httpx.ASGITransport(app=entry.app), base_url=api, headers=_bearer(token))

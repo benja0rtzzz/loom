@@ -37,9 +37,6 @@ async def _park(bundle, storage, proposal_id: str, *, amount: float = 100) -> No
     await park(Executor(Registry(bundle), storage), proposal_id, amount=amount)
 
 
-ACTOR = {"actor": {"id": "operator-1", "kind": "human", "authenticated": True}}
-
-
 def test_list_proposals_shows_parked(client, bundle, storage):
     asyncio.run(_park(bundle, storage, "p-1", amount=42))
 
@@ -61,7 +58,7 @@ def test_list_proposals_empty(client):
 def test_approve_executes_and_returns_result(client, bundle, storage):
     asyncio.run(_park(bundle, storage, "p-2", amount=42))
 
-    resp = client.post("/proposals/p-2/approve", json=ACTOR)
+    resp = client.post("/proposals/p-2/approve")
     assert resp.status_code == 200
     body = resp.json()
     assert body["checkpoint_stage"] == "executed"
@@ -74,7 +71,7 @@ def test_approve_executes_and_returns_result(client, bundle, storage):
 def test_reject_never_executes(client, bundle, storage):
     asyncio.run(_park(bundle, storage, "p-3", amount=42))
 
-    resp = client.post("/proposals/p-3/reject", json=ACTOR)
+    resp = client.post("/proposals/p-3/reject")
     assert resp.status_code == 200
     body = resp.json()
     assert body["checkpoint_stage"] == "failed"
@@ -84,22 +81,22 @@ def test_reject_never_executes(client, bundle, storage):
 
 
 def test_approve_unknown_proposal_is_404(client):
-    resp = client.post("/proposals/nope/approve", json=ACTOR)
+    resp = client.post("/proposals/nope/approve")
     assert resp.status_code == 404
 
 
 def test_reject_unknown_proposal_is_404(client):
-    resp = client.post("/proposals/nope/reject", json=ACTOR)
+    resp = client.post("/proposals/nope/reject")
     assert resp.status_code == 404
 
 
 def test_double_approve_is_409(client, bundle, storage):
     asyncio.run(_park(bundle, storage, "p-4", amount=1))
 
-    first = client.post("/proposals/p-4/approve", json=ACTOR)
+    first = client.post("/proposals/p-4/approve")
     assert first.status_code == 200
 
-    second = client.post("/proposals/p-4/approve", json=ACTOR)
+    second = client.post("/proposals/p-4/approve")
     assert second.status_code == 409
 
 

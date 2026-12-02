@@ -154,7 +154,7 @@ async def _judge(parent: Parent, root: Path, critical: list[tuple[str, dict[str,
             role=role_of((root / ".claude" / "agents" / "loom-judge.md").read_text()), goal=goal, diffs="\n".join(diffs),
             reasons="\n".join(reasons) or "(none)", rulings="\n".join(rulings) or "(none)", body=await _issue_body(root, goal),
         )
-        harness = ClaudeCodeHarness(model=MODEL, plugin_dir=root / proc.PLUGIN, events=(parent.api, parent.adapter))
+        harness = ClaudeCodeHarness(model=MODEL, plugin_dir=root / proc.PLUGIN, events=(parent.api, parent.adapter, log.token()))
         try:
             await harness.probe()
             result = await harness.run(HarnessRun(task=task, workspace=scratch))

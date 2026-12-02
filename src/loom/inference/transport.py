@@ -15,7 +15,8 @@ from abc import ABC, abstractmethod
 from typing import ClassVar, Sequence
 
 from ..contracts.bundle import InferenceConfig, SessionMode
-from .types import Completion, Message, SessionRef
+from ..secrets import SecretBackend, SecretResolutionError
+from .types import Completion, Message, SessionRef, TransportError
 
 #: Providers with a well-known OpenAI-compatible base URL. Deliberately short —
 #: anything else (local mlx_lm.server, vLLM, a self-hosted proxy) states its
@@ -80,16 +81,37 @@ class ChatTransport(ABC):
         return None
 
 
-def build_transport(config: InferenceConfig, *, api_key: str | None = None) -> ChatTransport:
+def build_transport(
+    config: InferenceConfig, *, api_key: str | None = None, secrets: SecretBackend | None = None
+) -> ChatTransport:
     """Map an ``InferenceConfig`` to a concrete transport.
 
     ``provider: codex-cli`` and ``provider: claude-cli`` each select their own
     subprocess transport; ``provider: mlx`` selects the in-process mlx-lm
     transport (``endpoint`` is refused at load for all three — no server);
     everything else is OpenAI-compatible HTTP at ``endpoint`` (or a well-known
-    default). When no ``api_key`` is passed, ``<PROVIDER>_API_KEY`` in the
-    environment is used — key *material* never lives in a bundle.
+    default). With ``inference.secret_ref`` set, the key comes from ``secrets`` (the caller's
+    backend, required): resolved here so a missing secret fails the start, and again on every
+    call so a revoked one fails that call (:class:`TransportError` naming the ref, never the
+    value). Unset, ``api_key`` or ``<PROVIDER>_API_KEY`` in the environment is used — key
+    *material* never lives in a bundle.
     """
+    ref = config.secret_ref
+    key_source = None
+    if ref is not None:
+        if config.provider in (CODEX_PROVIDER, CLAUDE_PROVIDER, MLX_PROVIDER):
+            raise ValueError(
+                f"inference.secret_ref is a model key, and provider {config.provider!r} takes none"
+            )
+        if secrets is None:
+            raise ValueError(f"inference.secret_ref {ref!r} needs a secret backend to resolve it")
+        secrets.resolve(ref)  # raises SecretResolutionError: a missing secret stops the start
+
+        def key_source() -> str:
+            try:
+                return secrets.resolve(ref)
+            except SecretResolutionError as exc:
+                raise TransportError(f"the model key {ref!r} did not resolve: {exc}") from None
     # Local imports: the concrete modules import this ABC, so importing them at
     # module top would be circular.
     if config.provider == CODEX_PROVIDER:
@@ -119,4 +141,5 @@ def build_transport(config: InferenceConfig, *, api_key: str | None = None) -> C
         endpoint=endpoint,
         model=config.model,
         api_key=api_key or os.environ.get(f"{config.provider.upper()}_API_KEY"),
+        api_key_source=key_source,
     )

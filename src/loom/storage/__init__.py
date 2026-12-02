@@ -21,6 +21,7 @@ from .backend import (
     ObservationPage,
     ObservationQueryError,
     ObservationTally,
+    SessionOwner,
     StorageBackend,
     StorageFull,
 )
@@ -43,6 +44,9 @@ from .records import (
     StatsRow,
     StatusRecord,
     TerminalState,
+    TurnRecord,
+    CONVERSATION_STATES,
+    ConversationState,
 )
 from .rollup import (
     MeasureRollupPlan,
@@ -60,6 +64,7 @@ __all__ = [
     "AuditEntry",
     "AuditWindowUsage",
     "KeptSession",
+    "SessionOwner",
     "CheckpointStage",
     "ChildExit",
     "CycleCursor",
@@ -75,6 +80,9 @@ __all__ = [
     "StorageFull",
     "SqliteStorageBackend",
     "CycleCommandRecord",
+    "TurnRecord",
+    "CONVERSATION_STATES",
+    "ConversationState",
     "CycleRecord",
     "DeliveryRecord",
     "LimitsCap",

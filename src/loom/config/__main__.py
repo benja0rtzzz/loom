@@ -11,7 +11,7 @@ a valid bundle describes from the raw parsed dict (validation gates, not replace
 still validated first, then every environment probe runs and prints one
 consolidated report; a failing probe also exits non-zero.
 ``--launchd`` swaps it for :func:`~loom.config.launchd.render_core_plist`: the heartbeat
-plist with ``StartInterval`` taken from the bundle's ``goal.evaluate_every``.
+plist with ``StartInterval`` taken from the bundle's timer (``goal.evaluate_every``, or ``schedule.every`` without a goal).
 """
 
 from __future__ import annotations
@@ -53,7 +53,11 @@ def main(argv: list[str] | None = None) -> int:
                 exit_code = 1
             continue
         if launchd:
-            print(render_core_plist(bundle, arg), end="")
+            try:
+                print(render_core_plist(bundle, arg), end="")
+            except ValueError as exc:
+                print(f"{arg}: {exc}", file=sys.stderr)
+                exit_code = 1
             continue
         print(describe_agent(load_config(arg)))
         print()

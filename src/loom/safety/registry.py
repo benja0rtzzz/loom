@@ -139,6 +139,39 @@ def _check_workspace_signature(
     )
 
 
+def _check_secret_signature(
+    method: str, handler: str, fn: Callable[..., Any], *, params_schema: Mapping[str, Any]
+) -> None:
+    """A `secret_ref` capability's handler is called with `secret=<material>`
+    (`safety/executor.py`): refused here, at build, when its signature takes no keyword
+    `secret` (a parameter of that name that is not positional-only, or `**kwargs`) or
+    when the model could supply a `secret` param of its own."""
+    properties = params_schema.get("properties")
+    if "secret" in params_schema.get("required", ()) or (
+        isinstance(properties, Mapping) and "secret" in properties
+    ):
+        raise CapabilityRegistrationError(
+            f"capability {method!r}: `secret_ref` makes `secret` Loom's keyword, so "
+            "params_schema must not declare a `secret` param"
+        )
+    try:
+        parameters = inspect.signature(fn).parameters
+    except (TypeError, ValueError) as e:
+        raise CapabilityRegistrationError(
+            f"capability {method!r} handler {handler!r}: `secret_ref` needs the handler's "
+            f"signature to accept `secret=`, but it cannot be inspected: {e}"
+        ) from e
+    named = parameters.get("secret")
+    takes_it = named is not None and named.kind is not inspect.Parameter.POSITIONAL_ONLY
+    takes_any = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+    if not (takes_it or takes_any):
+        raise CapabilityRegistrationError(
+            f"capability {method!r} handler {handler!r}: `secret_ref` makes Loom call the "
+            "handler with `secret=<material>`, but its signature takes no keyword `secret` "
+            "(add `secret` or `**kwargs`)"
+        )
+
+
 class Registry:
     """The per-bundle capability surface. Build once (`Registry(bundle)`), then
     call `.validate(proposal)` per `ActionProposal`; `.capability(method)` and
@@ -157,12 +190,21 @@ class Registry:
                     declared=cap.workspace,
                     params_schema=cap.params_schema,
                 )
+                if cap.secret_ref is not None:
+                    _check_secret_signature(
+                        method, cap.handler, self._handlers[method], params_schema=cap.params_schema
+                    )
 
     @property
     def workspace_methods(self) -> frozenset[str]:
         """The methods declared `workspace: true`: what the executor must be able to
         resolve a folder for (it refuses to be built without a way to)."""
         return frozenset(m for m, c in self._capabilities.items() if c.workspace)
+
+    @property
+    def secret_methods(self) -> frozenset[str]:
+        """The methods with a `secret_ref`: what the executor must be able to resolve."""
+        return frozenset(m for m, c in self._capabilities.items() if c.secret_ref is not None)
 
     def capability(self, method: str) -> Capability | None:
         """The declared `Capability`, or `None` if `method` isn't registered."""

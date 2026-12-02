@@ -27,7 +27,10 @@ import httpx
 import pytest
 from websockets.sync.client import connect as ws_connect
 
+from loom.config import load_bundle
+
 from .one_certificate import one_certificate  # noqa: F401  (a fixture)
+from .support import issue_on_disk
 from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 _BUNDLE_YAML = """\
@@ -91,11 +94,13 @@ def test_server_no_store_cycle_one(tmp_path: Path):
     assert not db_path.exists()
 
     port = _free_port()
+    headers = issue_on_disk(load_bundle(bundle_path), tmp_path)  # the caller's token, in the folder the server runs from
     proc = subprocess.Popen(
         [sys.executable, "-m", "loom.api", str(bundle_path), "--port", str(port)],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        cwd=tmp_path,
     )
     try:
         resp = _wait_for_health(proc, port)
@@ -105,19 +110,20 @@ def test_server_no_store_cycle_one(tmp_path: Path):
         assert not db_path.exists()
 
         base_url = f"http://127.0.0.1:{port}"
-        definition = httpx.get(f"{base_url}/definition", timeout=2.0)
+        definition = httpx.get(f"{base_url}/definition", timeout=2.0, headers=headers)
         assert definition.status_code == 200
         assert definition.json()["name"] == "e2e-server-test-agent"
 
-        status = httpx.get(f"{base_url}/status", timeout=2.0)
+        status = httpx.get(f"{base_url}/status", timeout=2.0, headers=headers)
         assert status.status_code == 200
         assert status.json()["objectives"] == []
 
-        proposals = httpx.get(f"{base_url}/proposals", timeout=2.0)
+        proposals = httpx.get(f"{base_url}/proposals", timeout=2.0, headers=headers)
         assert proposals.status_code == 200
         assert proposals.json() == []
 
-        with ws_connect(f"ws://127.0.0.1:{port}/stream", open_timeout=5) as ws:
+        token = headers["Authorization"].removeprefix("Bearer ")
+        with ws_connect(f"ws://127.0.0.1:{port}/stream", subprotocols=["loom.bearer", token], open_timeout=5) as ws:
             # Connecting the stream itself must not create the file either.
             assert not db_path.exists()
 
@@ -146,7 +152,7 @@ def test_server_no_store_cycle_one(tmp_path: Path):
                     break
             assert saw_status, f"the already-connected stream never saw cycle 1's status update; saw {events!r}"
 
-        status_after = httpx.get(f"{base_url}/status", timeout=2.0)
+        status_after = httpx.get(f"{base_url}/status", timeout=2.0, headers=headers)
         assert [o["objective"] for o in status_after.json()["objectives"]] == ["noop"]
     finally:
         proc.terminate()

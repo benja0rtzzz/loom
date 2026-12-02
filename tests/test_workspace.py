@@ -17,7 +17,6 @@ import json
 from pathlib import Path
 
 import pytest
-from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from loom.api import create_app
@@ -45,7 +44,7 @@ from loom.safety.gate import GateDecision
 from loom.safety.registry import Registry
 from loom.storage import SqliteStorageBackend, workspace_dir
 
-from .support import make_bundle, wire
+from .support import make_bundle, wire, signed_app, SignedInClient
 from .test_core_loop import _ScriptedTransport
 from .parse_cache import parsed_once  # noqa: F401  (a fixture)
 from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
@@ -610,7 +609,7 @@ def test_definition_shows_has_workspace(tmp_path, monkeypatch):
 
     view = definition_view(bundle)
     storage = SqliteStorageBackend(bundle, shared_across_threads=True)
-    with TestClient(create_app(bundle, storage), base_url="http://127.0.0.1") as client:
+    with SignedInClient(signed_app(bundle, storage), base_url="http://127.0.0.1") as client:
         body = client.get("/definition").json()
     storage.close()
 
@@ -644,19 +643,19 @@ async def test_release_api_resolves_cycle_folder(
     monkeypatch.chdir(tmp_path)  # the store's default folder is cwd-relative
     automatic = _bundle(_cap(approval=ApprovalMode.auto))
     parked = _bundle(_cap(approval=ApprovalMode.human))
-    monkeypatch.setattr("loom.core.__main__.build_transport", lambda cfg: _ScriptedTransport([_EMISSION]))
+    monkeypatch.setattr("loom.core.__main__.build_transport", lambda cfg, **_: _ScriptedTransport([_EMISSION]))
 
     monkeypatch.setattr("loom.core.__main__.load_bundle", lambda path: automatic)
     assert await _run("bundle.yaml") == 0
     monkeypatch.setattr("loom.core.__main__.load_bundle", lambda path: parked)
-    monkeypatch.setattr("loom.core.__main__.build_transport", lambda cfg: _ScriptedTransport([_EMISSION]))
+    monkeypatch.setattr("loom.core.__main__.build_transport", lambda cfg, **_: _ScriptedTransport([_EMISSION]))
     assert await _run("bundle.yaml") == 0
     assert len(_CALLS) == 1  # the cycle ran the automatic one and parked the other
 
-    app = create_app(parked, PendingStorage(parked))
-    with TestClient(app, base_url="http://127.0.0.1") as client:
+    app = signed_app(parked, PendingStorage(parked))
+    with SignedInClient(app, base_url="http://127.0.0.1") as client:
         (waiting,) = client.get("/proposals").json()
-        resp = client.post(f"/proposals/{waiting['proposal_id']}/approve", json=_OPERATOR)
+        resp = client.post(f"/proposals/{waiting['proposal_id']}/approve")
     assert resp.status_code == 200 and resp.json()["outcome"] == "success", resp.text
 
     cycle_folder, api_folder = _CALLS

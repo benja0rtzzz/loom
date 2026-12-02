@@ -13,7 +13,6 @@ from dataclasses import asdict
 
 import pytest
 
-from loom.api import create_app
 from loom.api.__main__ import main as api_main
 from loom.api.lazy_storage import PendingStorage
 from loom.contracts import SetAsideReason
@@ -28,6 +27,8 @@ from .test_core_loop import _ScriptedTransport
 from .parse_cache import parsed_once  # noqa: F401  (a fixture)
 from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
+from .support import signed_app, issue_on_disk
+
 _COLUMNS = ["source", "id", "type", "timestamp", "fields", "tags", "extracted", "unextracted", "cycle_id"]
 
 
@@ -39,7 +40,7 @@ async def test_http_and_host_agree(tmp_path):
     over_http, http_store, bundle = _rig(tmp_path / "http")
     in_process, host_store = commands_over(bundle, tmp_path / "host", None)  # the same bundle, its own store
     records = [sale("s1"), "not an object", sale("s2", 40)]
-    async with _client(create_app(bundle, http_store, commands=over_http)) as client:
+    async with _client(signed_app(bundle, http_store, commands=over_http)) as client:
         resp = await client.post("/observations", json={"adapter": "hook", "records": records})
         assert resp.status_code == 200
         other = _second_connection(bundle, tmp_path / "http")  # the reply came after the rows were stored
@@ -60,7 +61,7 @@ async def test_http_and_host_agree(tmp_path):
 )
 async def test_post_refuses_a_non_push_adapter(tmp_path, adapter, reason):
     commands, storage, bundle = _rig(tmp_path)
-    async with _client(create_app(bundle, storage, commands=commands)) as client:
+    async with _client(signed_app(bundle, storage, commands=commands)) as client:
         resp = await client.post("/observations", json={"adapter": adapter, "records": [sale("s1")]})
 
     assert resp.status_code == 422
@@ -79,7 +80,7 @@ async def test_post_refuses_a_non_push_adapter(tmp_path, adapter, reason):
 )
 async def test_post_rejects_bad_bodies(tmp_path, body):
     commands, storage, bundle = _rig(tmp_path)
-    async with _client(create_app(bundle, storage, commands=commands)) as client:
+    async with _client(signed_app(bundle, storage, commands=commands)) as client:
         resp = await client.post("/observations", json=body)
 
     assert resp.status_code == 422 and storage.query_observations(select=["id"], limit=10).rows == []
@@ -89,7 +90,7 @@ async def test_post_bounds_the_call(tmp_path):
     # The most records a call may hold are taken whole; one more is refused by the request model itself,
     # before a handler runs. Fails without `max_length`: the handler's own refusal would answer a string.
     commands, storage, bundle = _rig(tmp_path)
-    async with _client(create_app(bundle, storage, commands=commands)) as client:
+    async with _client(signed_app(bundle, storage, commands=commands)) as client:
         whole = await client.post("/observations", json={"adapter": "hook", "records": ["x"] * MAX_RECORDS})
         over = await client.post("/observations", json={"adapter": "hook", "records": ["x"] * (MAX_RECORDS + 1)})
 
@@ -102,7 +103,7 @@ async def test_the_handler_bound_is_a_422(tmp_path, monkeypatch):
     # a plain `ValueError` there would be a 500.
     monkeypatch.setattr("loom.core.intake.MAX_RECORDS", 2)  # the request model's own bound is the real one
     commands, storage, bundle = _rig(tmp_path)
-    async with _client(create_app(bundle, storage, commands=commands)) as client:
+    async with _client(signed_app(bundle, storage, commands=commands)) as client:
         resp = await client.post("/observations", json={"adapter": "hook", "records": [sale("a"), sale("b"), sale("c")]})
 
     assert resp.status_code == 422 and resp.json()["detail"] == "an add takes 1 to 2 records, got 3"
@@ -115,7 +116,7 @@ async def test_post_503_when_wiring_cannot_build(tmp_path):
     def broken():
         raise RuntimeError("no wiring for this bundle")
 
-    async with _client(create_app(bundle, storage, commands=LazyCommands(broken))) as client:
+    async with _client(signed_app(bundle, storage, commands=LazyCommands(broken))) as client:
         resp = await client.post("/observations", json={"adapter": "hook", "records": [sale("s1")]})
 
     assert resp.status_code == 503
@@ -126,7 +127,7 @@ async def test_post_503_when_wiring_cannot_build(tmp_path):
 async def test_post_503_without_the_add_lock(tmp_path, monkeypatch):
     commands, storage, bundle = _rig(tmp_path)
     monkeypatch.setitem(sys.modules, "fcntl", None)  # a platform without it: no add runs unguarded
-    async with _client(create_app(bundle, storage, commands=commands)) as client:
+    async with _client(signed_app(bundle, storage, commands=commands)) as client:
         resp = await client.post("/observations", json={"adapter": "hook", "records": [sale("s1")]})
 
     assert resp.status_code == 503 and "the add lock needs fcntl" in resp.json()["detail"]
@@ -140,7 +141,7 @@ async def test_post_names_a_host_mismatch(tmp_path):
     bundle = bundle.model_copy(update={"inference": bundle.inference.model_copy(update={"provider": "host"})})
     transport = _ScriptedTransport([_AMOUNT_AND_MERCHANT])
     commands, storage = commands_over(bundle, tmp_path / "store", transport)
-    async with _client(create_app(bundle, storage, commands=commands)) as client:
+    async with _client(signed_app(bundle, storage, commands=commands)) as client:
         resp = await client.post("/observations", json={"adapter": "receipts", "records": [
             {"id": "r1", "at": sale("x")["at"], "body": "Paid $45.00 to Acme Corp on Monday."}]})
 
@@ -151,7 +152,7 @@ async def test_post_names_a_host_mismatch(tmp_path):
 
 async def test_post_needs_commands(tmp_path):
     _, storage, bundle = _rig(tmp_path)
-    app = create_app(bundle, storage)
+    app = signed_app(bundle, storage)
     async with _client(app) as client:
         resp = await client.post("/observations", json={"adapter": "hook", "records": [sale("s1")]})
 
@@ -161,7 +162,7 @@ async def test_post_needs_commands(tmp_path):
 async def test_post_during_a_cycle_lands(tmp_path):
     transport = _Gated()
     commands, storage, bundle = _rig(tmp_path, transport, amount=1500)
-    async with _client(create_app(bundle, storage, commands=commands)) as client:
+    async with _client(signed_app(bundle, storage, commands=commands)) as client:
         cycle = asyncio.create_task(client.post("/cycles", json={"key": "k1"}))
         await transport.entered.wait()
 
@@ -178,7 +179,7 @@ async def test_push_adapter_shows_no_transport(tmp_path):
     # A push adapter fetches nothing, so the `native` it carries by default is no answer:
     # `/info` and the definition's `sources` say none (null), a poll adapter keeps its own.
     commands, storage, bundle = _rig(tmp_path)
-    async with _client(create_app(bundle, storage, commands=commands)) as client:
+    async with _client(signed_app(bundle, storage, commands=commands)) as client:
         adapters = (await client.get("/info")).json()["adapters"]
         sources = (await client.get("/definition")).json()["sources"]
 
@@ -194,7 +195,7 @@ async def test_a_full_store_is_507(tmp_path, monkeypatch):
         raise StorageFull("storage is at its retention.max_bytes cap")
 
     monkeypatch.setattr(storage, "write_envelope", full)
-    async with _client(create_app(bundle, storage, commands=commands)) as client:
+    async with _client(signed_app(bundle, storage, commands=commands)) as client:
         resp = await client.post("/observations", json={"adapter": "hook", "records": [sale("s1")]})
 
     assert resp.status_code == 507 and "max_bytes" in resp.json()["detail"]
@@ -211,9 +212,11 @@ def _served(monkeypatch, tmp_path, transport=None):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("loom.api.__main__.load_bundle", lambda path: bundle)
     monkeypatch.setattr("loom.api.__main__.PendingStorage", lambda b: PendingStorage(b, folder))
-    monkeypatch.setattr("loom.core.__main__.build_transport", lambda cfg: transport)
+    monkeypatch.setattr("loom.core.__main__.build_transport", lambda cfg, **_: transport)
     monkeypatch.setattr("loom.api.__main__.uvicorn.run", lambda app, host, port: served.update(app=app))
+    headers = issue_on_disk(bundle, tmp_path)
     assert api_main(["bundle.yaml"]) == 0
+    served["app"].state.test_headers = headers
     return bundle, folder, served["app"]
 
 
@@ -274,7 +277,7 @@ async def test_http_carries_the_closed_reason(tmp_path):
     over_http, http_store, bundle = _rig(tmp_path / "http")  # no model: both fields are held
     in_process, _ = commands_over(bundle, tmp_path / "host", None)
     records = [{"id": "r1", "at": sale("x")["at"], "body": "Paid $45.00 to Acme Corp on Monday."}]
-    async with _client(create_app(bundle, http_store, commands=over_http)) as client:
+    async with _client(signed_app(bundle, http_store, commands=over_http)) as client:
         [over] = (await client.post("/observations", json={"adapter": "receipts", "records": records})).json()["records"]
     [here] = (await in_process.add_observations("receipts", records)).records
 
@@ -287,7 +290,7 @@ async def test_http_carries_the_refusal_kind(tmp_path):
     over_http, http_store, bundle = _rig(tmp_path / "http")
     in_process, _ = commands_over(bundle, tmp_path / "host", None)
     records = [sale("s1"), "not an object", {"amount": 3}]
-    async with _client(create_app(bundle, http_store, commands=over_http)) as client:
+    async with _client(signed_app(bundle, http_store, commands=over_http)) as client:
         over = (await client.post("/observations", json={"adapter": "hook", "records": records})).json()["records"]
     here = (await in_process.add_observations("hook", records)).records
 

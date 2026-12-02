@@ -25,7 +25,6 @@ from functools import partial
 
 import pytest
 from fastapi import FastAPI
-from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from loom.api.stream import (
@@ -68,7 +67,7 @@ from loom.storage import (
     workspace_dir,
 )
 
-from .support import envelope as _envelope, make_bundle, read_only_storage, status
+from .support import SignedInClient, envelope as _envelope, make_bundle, read_only_storage, signin, status
 from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 _T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -102,10 +101,11 @@ def client(bundle, read_only_storage):
         reader = SqliteStorageBackend(
             bundle, base_dir=tmp_path, read_only=True, shared_across_threads=True
         )
-        router = build_router(reader, poll_interval=poll_interval)
+        check, headers = signin(bundle)
+        router = build_router(reader, check, poll_interval=poll_interval)
         app = FastAPI()
         app.include_router(router)
-        test_client = TestClient(app)
+        test_client = SignedInClient(app, headers=headers)
         test_client.active_streams = router.active_streams  # test hook
         return test_client
 
@@ -501,8 +501,9 @@ def _stream_with_hook(bundle, tmp_path, hook_for):
     writer = SqliteStorageBackend(bundle, base_dir=tmp_path, shared_across_threads=True)
     reader = SqliteStorageBackend(bundle, base_dir=tmp_path, read_only=True, shared_across_threads=True)
     app = FastAPI()
-    app.include_router(build_router(_ReadHook(reader, hook_for(writer)), poll_interval=_POLL))
-    return writer, reader, TestClient(app)
+    check, headers = signin(bundle)
+    app.include_router(build_router(_ReadHook(reader, hook_for(writer)), check, poll_interval=_POLL))
+    return writer, reader, SignedInClient(app, headers=headers)
 
 
 def test_commit_between_reads_write_order(bundle, tmp_path):
@@ -758,12 +759,13 @@ def test_real_cycle_tags_same_cycle(tmp_path):
     reader = SqliteStorageBackend(
         bundle, base_dir=tmp_path, read_only=True, shared_across_threads=True
     )
-    router = build_router(reader, poll_interval=_POLL)
+    check, headers = signin(bundle)
+    router = build_router(reader, check, poll_interval=_POLL)
     app = FastAPI()
     app.include_router(router)
 
     try:
-        with TestClient(app).websocket_connect("/stream") as ws:
+        with SignedInClient(app, headers=headers).websocket_connect("/stream") as ws:
             asyncio.run(
                 run_cycle(
                     bundle, writer, registry, executor, actor=_ACTOR,
@@ -817,12 +819,13 @@ def test_real_cycle_transcript_exact(tmp_path):
     reader = SqliteStorageBackend(
         bundle, base_dir=tmp_path, read_only=True, shared_across_threads=True
     )
-    router = build_router(reader, poll_interval=_POLL)
+    check, headers = signin(bundle)
+    router = build_router(reader, check, poll_interval=_POLL)
     app = FastAPI()
     app.include_router(router)
 
     try:
-        with TestClient(app).websocket_connect("/stream") as ws:
+        with SignedInClient(app, headers=headers).websocket_connect("/stream") as ws:
             asyncio.run(
                 run_cycle(
                     bundle, writer, registry, executor, actor=_ACTOR,

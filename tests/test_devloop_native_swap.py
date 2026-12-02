@@ -194,6 +194,7 @@ def rig(tmp_path, monkeypatch, repo_template, served_log):
     executable(bin / "uv", GREEN_PYTEST)
     monkeypatch.setenv("PATH", f"{bin}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("STANDIN_LOG", str(tmp_path / "sandbox.log"))
+    monkeypatch.setenv("LOOM_TOKEN", served_log.token)  # the loop signs its Claude Code sessions in with the token its Loom issued (log.token())
     monkeypatch.setattr(sandbox, "PREFIX", (str(bin / "sandbox-standin"), "-p"))
     monkeypatch.setattr(sandbox, "CHECK", ("/usr/bin/true",))
     workspace = tmp_path / "workspace"

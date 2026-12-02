@@ -7,8 +7,9 @@ its own from the source, so a resend names the same record (a push adapter refus
 §4). Nothing the source gives tells two Stops, two compactions or two resumes of a session apart, and none
 may collapse into another, so those take the hook's clock into their id: each is a record, and a record sent
 again is the same record. The prompt, a tool's input or output, a message and the environment are never
-read. LOOM_URL names the Loom and LOOM_ADAPTER its `trigger: push` adapter; with either unset this does
-nothing. A hook never matters to the session: one wall-clock bound, then exit 0, whether Loom is down,
+read. LOOM_URL names the Loom, LOOM_ADAPTER its `trigger: push` adapter, and LOOM_TOKEN is the bearer token
+Loom issued this session's caller (`python -m loom.api.tokens`), sent with every record; with any of them unset
+this does nothing. A hook never matters to the session: one wall-clock bound, then exit 0, whether Loom is down,
 refuses or stalls.
 """
 import json
@@ -51,8 +52,8 @@ def record(event):
 
 
 def main():
-    base, adapter = os.environ.get("LOOM_URL"), os.environ.get("LOOM_ADAPTER")
-    if not base or not adapter:
+    base, adapter, token = os.environ.get("LOOM_URL"), os.environ.get("LOOM_ADAPTER"), os.environ.get("LOOM_TOKEN")
+    if not base or not adapter or not token:
         return
     wall = threading.Timer(SECONDS, os._exit, (0,))  # the socket timeout bounds one wait, not a slow drip
     wall.daemon = True
@@ -62,7 +63,8 @@ def main():
         if item is not None:
             body = json.dumps({"adapter": adapter, "records": [item]}).encode()
             request = urllib.request.Request(
-                base.rstrip("/") + "/observations", data=body, headers={"Content-Type": "application/json"})
+                base.rstrip("/") + "/observations", data=body,
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
             urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=SECONDS).close()
     except Exception:  # Loom down, refusing or slow, or an event this cannot read: none may reach the session
         pass

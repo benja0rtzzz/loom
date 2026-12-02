@@ -20,6 +20,7 @@ def _raw(**overrides: Any) -> dict[str, Any]:
     raw: dict[str, Any] = {
         "name": "refusal-test",
         "schema_version": "v1",
+        "secrets": {"namespaces": ["feed"]},
         "goal": {"objectives": {"quiet": "m.count_x == 0"}},
         "measures": {"count_x": {"aggregation": "count", "default": 0}},
         "behavior": {"directive": "a terse test agent"},
@@ -73,12 +74,6 @@ _REFUSED = [
     ("audit_archive_after", {"audit": {"archive_after": "90d"}}, "audit.archive_after", _UNREAD),
     ("audit_erasure", {"audit": {"erasure": "surface"}}, "audit.erasure 'surface'", _UNREAD),
     ("cap_reference", {"capabilities": [_cap(reference="x.md")]}, "'x' reference", _UNREAD),
-    (
-        "cap_secret_ref",
-        {"capabilities": [_cap(secret_ref="vault://x/t")]},
-        "'x' secret_ref",
-        _UNREAD,
-    ),
     (
         "storage_secret_ref",
         {"storage": {"secret_ref": "vault://db/c"}},

@@ -3,7 +3,7 @@
 `run_cycle` turns once, and what a cycle's actions did is only seen by the next. `drive` turns it again over a store in a folder of
 its own, handing every `workspace: true` capability one given folder, and after each cycle hands the bundle the outcome of every
 action it proposed as an observation through the bundle's own push adapter (`Commands.add_observations`), so the model reads what
-its last call did. It stops, with its reason, when the objectives stand met or the agent is served, when the bundle's limits trip,
+its last call did. It stops, with its reason, when the objectives stand met or the agent is served (a bundle with no goal stops as `no_goal`, never served), when the bundle's limits trip,
 when a cycle raises, when `stall` cycles in a row bring nothing new (a proposal of the same call with the same outcome is nothing
 new, so a model looping without progress stops), or after `max_cycles`. The audit ledger is untouched: outcomes reach the model
 through observations, the ledger stays the record. A model reasons only while an objective stands failed: `no_data` is not
@@ -29,6 +29,7 @@ from ..contracts.adapter import TriggerMode
 from ..contracts.bundle import Bundle
 from ..errors import LoomError
 from ..inference.transport import ChatTransport, build_transport
+from ..secrets import FileSecretBackend, SecretResolutionError
 from ..safety.executor import ExecutionResult, Executor
 from ..storage import AuditWindowUsage, ObjectiveLifecycle, ObjectiveStatus, SqliteStorageBackend, StorageBackend
 from ..util.time import now_utc
@@ -61,6 +62,7 @@ class DriveRefused(LoomError, ValueError):
 class Stop(str, Enum):
     met = "met"  # no active objective is failing and none lacks data: the model has nothing left to be asked
     served = "served"  # nothing is active: every objective is resolved
+    no_goal = "no_goal"  # the bundle has no goal, so no cycle reasons and nothing is served: not reached, whatever the cycle says
     limits = "limits"  # the bundle's `limits` breaker tripped
     errored = "errored"  # a cycle raised (`Driven.error` is what)
     stalled = "stalled"  # `stall` cycles in a row brought nothing new, or an objective lacks data and nothing can change it
@@ -122,7 +124,10 @@ async def drive(
     root = workspace.resolve()
     if store.resolve().is_relative_to(root):  # `git add --all` would stage the ledger with the change
         raise DriveRefused(f"the store ({store}) is inside the workspace ({workspace}), so the ledger would land in the change it stages")
-    model = transport if transport is not None else build_transport(bundle.inference)
+    try:
+        model = transport if transport is not None else build_transport(bundle.inference, secrets=FileSecretBackend())
+    except SecretResolutionError as exc:
+        raise DriveRefused(f"the model key does not resolve: {exc}") from exc
     try:
         storage = _open(bundle, store)
         try:
@@ -179,6 +184,9 @@ async def _drive(
         if result.emission is not None:
             output = result.emission.output
         if result.served:
+            # A goal-less bundle is trivially "nothing active": that means no goal, not a goal served.
+            if bundle.goal is None:
+                return ended(Stop.no_goal, "this bundle has no goal, so no cycle reasons and none is served")
             return ended(Stop.served, _served(result))
         if result.limits.tripped:
             return ended(Stop.limits, result.limits.reason or "the limits breaker tripped")

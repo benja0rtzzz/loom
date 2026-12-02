@@ -13,6 +13,7 @@
 
 name: legacy-data-migration
 schema_version: v1
+secrets: {namespaces: [migration]}
 
 # --- goal ----------------------------------------------------------------------
 # `legacy_rows_cleared` is terminal with a `deadline: 90d` — stably met retires it, an

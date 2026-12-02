@@ -21,6 +21,8 @@ from loom.core import LazyCommands
 from .claude_code_support import PLUGIN, bundle_dict
 from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
+from .support import signed_app
+
 TOOLS = runpy.run_path(str(PLUGIN / "mcp" / "loom_mcp.py"))["TOOLS"]
 RELEASE = "a headless worker session must never release its parent's human-gated proposals"
 EXCLUDED = {  # route: why it has no tool
@@ -33,7 +35,7 @@ DOCS = {"/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc"}
 
 def make_app(tmp_path):
     bundle = Bundle.model_validate(bundle_dict(tmp_path))
-    return create_app(bundle, PendingStorage(bundle, base_dir=tmp_path), commands=LazyCommands(lambda: None))
+    return signed_app(bundle, PendingStorage(bundle, base_dir=tmp_path), commands=LazyCommands(lambda: None))
 
 
 def walk(routes, prefix=""):
@@ -95,10 +97,11 @@ def test_tool_arguments_match_the_routes(tmp_path):
 
     for name, (method, path, _, properties, required) in TOOLS.items():
         operation = spec["paths"][path][method.lower()]
-        if method == "GET":
-            declared = {p["name"]: p["required"] for p in operation.get("parameters", [])}
-        else:
-            ref = operation["requestBody"]["content"]["application/json"]["schema"]["$ref"].rsplit("/", 1)[1]
+        declared = {p["name"]: p["required"] for p in operation.get("parameters", [])}  # query and path parameters
+        if "requestBody" in operation:  # a POST's JSON body
+            schema = operation["requestBody"]["content"]["application/json"]["schema"]
+            optional = "$ref" not in schema  # `POST /conversations`: a body only a chat agent needs
+            ref = (schema.get("$ref") or next(s["$ref"] for s in schema["anyOf"] if "$ref" in s)).rsplit("/", 1)[1]
             body = spec["components"]["schemas"][ref]
-            declared = {key: key in body.get("required", []) for key in body["properties"]}
+            declared.update({key: not optional and key in body.get("required", []) for key in body["properties"]})
         assert declared == {key: key in required for key in properties}, name

@@ -9,7 +9,7 @@ and the SDK's machinery buys nothing at this size.
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import httpx
 
@@ -22,6 +22,8 @@ class HttpChatTransport(ChatTransport):
 
     ``http_client`` is injectable (tests pass one built on ``httpx.MockTransport``);
     when omitted the transport owns its client and ``aclose()`` releases it.
+    ``api_key_source``, when given, is asked for the key on every call (it raises
+    :class:`TransportError` when the key is gone) and replaces ``api_key``.
     """
 
     def __init__(
@@ -30,6 +32,7 @@ class HttpChatTransport(ChatTransport):
         endpoint: str,
         model: str,
         api_key: str | None = None,
+        api_key_source: Callable[[], str] | None = None,
         timeout: float = 120.0,
         extra_headers: Mapping[str, str] | None = None,
         http_client: httpx.AsyncClient | None = None,
@@ -42,6 +45,7 @@ class HttpChatTransport(ChatTransport):
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(timeout=timeout)
         self._headers = headers
+        self._key_source = api_key_source
 
     async def complete(
         self,
@@ -59,9 +63,12 @@ class HttpChatTransport(ChatTransport):
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
 
+        headers = self._headers
+        if self._key_source is not None:
+            headers = {**headers, "Authorization": f"Bearer {self._key_source()}"}
         try:
             response = await self._client.post(
-                f"{self.endpoint}/chat/completions", json=payload, headers=self._headers
+                f"{self.endpoint}/chat/completions", json=payload, headers=headers
             )
         except httpx.HTTPError as exc:
             raise TransportError(f"chat request to {self.endpoint} failed: {exc}") from exc

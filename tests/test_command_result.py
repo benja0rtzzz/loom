@@ -253,7 +253,7 @@ def test_error_kind_follows_the_type(exc, kind):
 
 
 def test_every_error_kind_is_reachable():
-    reached = {kind for _, kind in _KINDS} | {ErrorKind.interrupted}  # a dead process raises nothing to classify
+    reached = {kind for _, kind in _KINDS} | {ErrorKind.interrupted, ErrorKind.taken_over}  # no exception: a dead process; a person's takeover of a turn
 
     assert reached == set(ErrorKind)
 

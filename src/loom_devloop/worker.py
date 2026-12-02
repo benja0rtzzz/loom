@@ -261,7 +261,7 @@ async def build_harness(choice: Choice, root: Path, parent: Parent, workspace: P
     the middle of the work: no OS sandbox for its test capability (`sandbox`), or a coder bundle that does not load. Its sessions' stores
     live in `workspace`, beside the kept session, under the unit's name."""
     if choice.coder is None:
-        return ClaudeCodeHarness(model=MODEL, plugin_dir=root / proc.PLUGIN, events=(parent.api, parent.adapter))
+        return ClaudeCodeHarness(model=MODEL, plugin_dir=root / proc.PLUGIN, events=(parent.api, parent.adapter, log.token()))
     await sandbox.confine([], writable=[])  # (the check `run_tests` makes at its first call: answered now, before the work)
     file = root / BUNDLES / f"bundle.{choice.coder}.yaml"
     try:

@@ -55,7 +55,7 @@ def bounce_reply(tag: str, task: list) -> str:
 
 async def child_tasks(r: Rig, instance: str) -> list[dict]:
     row = next(row for row in r.open_rows() if row.instance == instance)
-    async with r.runner.client(row.handle, "http://127.0.0.1") as child:
+    async with r.runner.client(row.handle, "http://127.0.0.1", r.supervisor._child_token(instance)) as child:
         return (await child.get("/observations", params={"select": ["type", "fields.job"], "limit": 50})).json()["rows"]
 
 

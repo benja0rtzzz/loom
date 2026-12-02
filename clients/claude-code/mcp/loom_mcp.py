@@ -5,7 +5,9 @@ A thin translation, one tool per call the API exposes (src/loom/api/): a call's 
 path, the query or the JSON body, and Loom's answer, or its refusal with the status it gave, comes back
 as text. It adds no logic. It has no approve or reject tool and never will: a headless worker session
 must not release the human-gated proposals of the parent that spawned it (ADR 0008 §4, human floors).
-Loom's address is the environment's LOOM_URL, never a file of this plugin.
+Loom's address is the environment's LOOM_URL, never a file of this plugin. Every call signs in with the
+environment's LOOM_TOKEN, a token Loom issued this session's caller (`python -m loom.api.tokens`): Loom acts on
+the caller it names, so a call with no token, or one Loom revoked, is refused.
 """
 import http.client
 import json
@@ -47,6 +49,19 @@ TOOLS = {
     "loom_add_observations": (
         "POST", "/observations", "Hand records to a `trigger: push` adapter; each is stored or refused with a reason.",
         {"adapter": TEXT, "records": {"type": "array", "items": {}}}, ("adapter", "records")),
+    "loom_open_conversation": (
+        "POST", "/conversations", "Open a conversation with the agent. It holds no turn until its first one.",
+        {"channel": {**TEXT, "description": "a chat agent's declared channel"},
+         "customer": {**TEXT, "description": "the customer on that channel (a chat agent needs both)"}}, ()),
+    "loom_take_turn": (
+        "POST", "/conversations/{conversation_id}/turns", "Say one thing to the agent in a conversation and get its reply.",
+        {"conversation_id": TEXT, "text": TEXT, "refresh": {"type": "boolean", "description": "start the turn's model thread afresh"},
+         "channel": TEXT, "customer": TEXT},
+        ("conversation_id", "text")),
+    "loom_read_turns": (
+        "GET", "/conversations/{conversation_id}/turns", "The turns of a conversation, oldest first, a page at a time.",
+        {"conversation_id": TEXT, "after": {"type": "integer", "description": "the next_after of the page before"}, **LIMIT},
+        ("conversation_id",)),
 }
 
 
@@ -61,8 +76,12 @@ def listing():
 def call(name, arguments):
     """(is_error, text) for one tool call: Loom's body on success, `HTTP <status>: <body>` on a refusal."""
     base = os.environ.get("LOOM_URL", "").rstrip("/")
-    if not base:
-        return True, "LOOM_URL is not set: set it to the address of a running `python -m loom.api`, then restart the session"
+    token = os.environ.get("LOOM_TOKEN", "")
+    if not base or not token:
+        return True, (
+            "LOOM_URL and LOOM_TOKEN must both be set: LOOM_URL to the address of a running `python -m loom.api`, and "
+            "LOOM_TOKEN to a token it issued (`python -m loom.api.tokens issue <bundle.yaml> <caller-id>`), then restart the session"
+        )
     method, path = TOOLS[name][:2]
     args = dict(arguments)
     for key in re.findall(r"\{(\w+)\}", path):
@@ -74,7 +93,8 @@ def call(name, arguments):
         url += ("?" + urllib.parse.urlencode(args, doseq=True)) if args else ""
     else:
         body = json.dumps(args).encode()
-    request = urllib.request.Request(url, data=body, method=method, headers={"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
+    request = urllib.request.Request(url, data=body, method=method, headers=headers)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # Loom's address is explicit, never a proxy's
     try:
         with opener.open(request, timeout=READ_SECONDS if method == "GET" else WRITE_SECONDS) as reply:

@@ -201,9 +201,16 @@ def describe_agent(data: dict[str, Any]) -> str:
     """
     lines = [f"{data.get('name', '?')}  (schema {data.get('schema_version', '?')})"]
 
-    goal = data.get("goal") or {}
-    lines.append(f"\ngoal — re-evaluated every {goal.get('evaluate_every', '?')}:")
-    objectives = goal.get("objectives") or {}
+    goal = data.get("goal")
+    if goal is None:
+        every = (data.get("schedule") or {}).get("every")
+        if every:
+            lines.append(f"\ngoal: none (no goal; a cycle runs every {every} by schedule, never asking the model)")
+        else:
+            lines.append("\ngoal: none (no heartbeat; runs only when driven by a chat turn or on demand)")
+    else:
+        lines.append(f"\ngoal — re-evaluated every {goal.get('evaluate_every', '?')}:")
+    objectives = (goal or {}).get("objectives") or {}
     for label, cel in objectives.items():
         lines.append(f"  • {label}: {_objective_condition(cel)}")
 

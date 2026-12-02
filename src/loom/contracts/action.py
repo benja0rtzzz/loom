@@ -65,17 +65,17 @@ class ActionProposal(BaseModel):
 class PrincipalKind(str, Enum):
     """Who/what is acting, as a condition reads `actor.kind`. A human is one kind — richer
     human identity (name/prefs/workspace) is out of Loom's scope and lives in a consumer
-    app above it. Loom's own entry points build two kinds, `system` and `service`; the
-    rest are values a host application or a release request may carry
+    app above it. Loom's own entry points build three kinds, `system`, `service` and `agent`, and a
+    token issued as `human` carries `human`; the rest are values a host application may carry
     (`_ACTOR_FIELDS` in `contracts/bundle.py` is read off `Principal` itself).
     """
 
-    human = "human"  # a person; no Loom entry point builds it, a release request may name it
-    service = "service"  # a cycle the Agent API starts (id `api`)
+    human = "human"  # a person: a token issued with `--kind human`
+    service = "service"  # a calling app signed in by its token (the token's caller id)
     adapter = "adapter"  # no Loom entry point builds it: no adapter-triggered cycle exists yet (ADR 0003 §3)
     schedule = "schedule"  # no Loom entry point builds it: the CLI heartbeat is `system`
     system = "system"  # the heartbeat: the CLI cycle launchd runs (id `cli-<8 hex>`)
-    agent = "agent"  # no Loom entry point builds it: a child answers through the child API as `service`
+    agent = "agent"  # a child acts as this, under the token its parent issued it (core.children, api/tokens.py), never as `service`
 
 
 class Principal(BaseModel):
@@ -88,8 +88,7 @@ class Principal(BaseModel):
 
     id: str = Field(
         description="Stable identifier of the actor: `cli-<8 hex>` for a CLI or launchd "
-        "cycle, `api` for a cycle the Agent API starts; a release request carries whatever "
-        "id its caller gives."
+        "cycle; an Agent API request carries the caller id its bearer token names."
     )
     kind: PrincipalKind = Field(
         description="Who or what is acting; Loom's own entry points supply `system` (the CLI "
@@ -97,15 +96,14 @@ class Principal(BaseModel):
     )
     roles: list[str] = Field(
         default_factory=list,
-        description="Role names the actor claims, read as `actor.roles`. Loom assigns none: a "
-        "cycle it starts carries none, and a release request's roles are its caller's own "
-        "claim, since Loom authenticates no one.",
+        description="Role names the actor holds, read as `actor.roles`. A cycle the CLI starts "
+        "carries none; an Agent API caller's roles are those its bearer token was issued with.",
     )
     authenticated: bool = Field(
         default=False,
         description="Whether the actor proved who it is, read as `actor.authenticated`. "
-        "Loom performs no authentication: false on every cycle it starts, and a release "
-        "request sets it by its own say-so.",
+        "False on every cycle the CLI starts; true for an Agent API caller, whose bearer "
+        "token was checked against the secret store.",
     )
 
 

@@ -23,11 +23,12 @@ DEFAULT_SECRETS_DIR = Path(".loom") / "secrets"
 # '.' in the charset means '..' has no spelling: a traversal segment is
 # unrepresentable rather than rejected by a runtime check (house style,
 # CLAUDE.md "illegal states unspellable").
-_REF_RE = re.compile(r"^vault://([A-Za-z0-9_-]+)/([A-Za-z0-9_-]+)$")
+_REF_RE = re.compile(r"vault://([A-Za-z0-9_-]+)/([A-Za-z0-9_-]+)")
+_NAMESPACE_RE = re.compile(r"[A-Za-z0-9_-]+")
 
 
 def _parse_ref(ref: str) -> tuple[str, str]:
-    match = _REF_RE.match(ref)
+    match = _REF_RE.fullmatch(ref)
     if not match:
         raise SecretResolutionError(
             f"malformed secret_ref {ref!r}: expected 'vault://<namespace>/<name>'"
@@ -70,3 +71,23 @@ class FileSecretBackend(SecretBackend):
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(value)
         path.chmod(0o600)  # belt-and-suspenders: a pre-existing file's mode may predate this write
+
+    def names(self, namespace: str) -> list[str]:
+        """The names stored under ``namespace``, sorted; empty when none is. The one listing the
+        bearer-token store needs to say whether an agent has any caller yet (`api/tokens.py`)."""
+        if not _NAMESPACE_RE.fullmatch(namespace):
+            raise SecretResolutionError(f"malformed secret namespace {namespace!r}")
+        directory = self._base_dir / namespace
+        if not directory.is_dir():
+            return []
+        return sorted(p.name for p in directory.iterdir() if p.is_file())
+
+    def remove(self, ref: str) -> bool:
+        """Delete the secret at ``ref``; False when none is stored there. Revoking a bearer token
+        is this call (`api/tokens.py`), so the file goes and nothing of the secret is kept."""
+        namespace, name = _parse_ref(ref)
+        try:
+            (self._base_dir / namespace / name).unlink()
+        except FileNotFoundError:
+            return False
+        return True

@@ -31,6 +31,7 @@ from loom.contracts import (
     RiskTier,
     Severity,
 )
+from loom.api.tokens import TokenCheck, issue, namespace_for
 from loom.core import loop, run_cycle
 from loom.inference import ClaudeCliTransport, CodexCliTransport, HttpChatTransport
 from loom.inference.transport import build_transport
@@ -39,7 +40,7 @@ from loom.safety.gate import evaluate_gate
 from loom.safety.notify import FiredNotification, evaluate_notifications
 from loom.storage import SqliteStorageBackend
 
-from .support import make_bundle, wire
+from .support import SIGNIN_CALLER, MemorySecrets, make_bundle, wire
 from .test_core_loop import _ACTOR, _NOW, _bundle, _ScriptedTransport
 
 _SRC = Path(__file__).resolve().parent.parent / "src"
@@ -91,21 +92,35 @@ def test_name_names_the_store_file(tmp_path):
         make_bundle("../alpha")
 
 
-def test_only_two_kinds_are_built():
-    # `system` is the CLI heartbeat (tests/test_core_main.py), `service` the Agent API's cycle; every other
-    # kind is a value a host or a release request may carry, and no module of Loom builds one.
+def test_only_three_kinds_are_built():
+    # `system` is the CLI heartbeat (tests/test_core_main.py), `service` the default kind of a token and
+    # of a drive, `agent` a child app's sign-in to its parent (core/children.py). `human` is not in this
+    # scan: the operator's `python -m loom.api.tokens issue --kind human` maps the flag's string to the kind
+    # (`PrincipalKind(args.kind)`), so only an operator's token carries it. Every other kind is a value a
+    # host or a release request may carry, and no module of Loom builds one. A comparison only reads a kind
+    # (core/handoff.py asks whether an operator is `human`), so it is left out.
     built = set()
     for path in _SRC.rglob("*.py"):
-        for node in ast.walk(ast.parse(path.read_text())):
+        tree = ast.parse(path.read_text())
+        compared = {id(n) for c in ast.walk(tree) if isinstance(c, ast.Compare) for n in [c.left, *c.comparators]}
+        for node in ast.walk(tree):
+            if id(node) in compared:
+                continue
             if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "PrincipalKind":
                 built.add(node.attr)
-    assert built == {"system", "service"}
+    assert built == {"system", "service", "agent"}
 
 
 def test_the_api_runs_cycles_as_a_service():
-    from loom.api.commands import _API_ACTOR
-
-    assert (_API_ACTOR.id, _API_ACTOR.kind) == ("api", PrincipalKind.service)
+    # The Agent API takes no actor from its body: `POST /cycles` runs as the principal its bearer token names
+    # (api/tokens.py `TokenCheck.authenticate`), and a service token names kind `service`. The HTTP route is
+    # proven in tests/test_api_commands.py::test_post_cycles_gates_as_the_api_actor.
+    backend = MemorySecrets()
+    namespace = namespace_for(make_bundle("alpha").name)
+    token = issue(backend, namespace, SIGNIN_CALLER)
+    actor = TokenCheck(backend, namespace).authenticate(token)
+    assert actor == Principal(id=SIGNIN_CALLER, kind=PrincipalKind.service, authenticated=True)
+    assert TokenCheck(backend, namespace).authenticate(None) is None
 
 
 async def test_severity_is_stored_printed_sent(tmp_path):

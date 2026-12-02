@@ -376,19 +376,19 @@ async def test_codex_probe_min_version(make):
 
 #: Loom's Claude Code plugin, and the hooks' environment (clients/claude-code/README.md).
 PLUGIN = Path(__file__).resolve().parent.parent / "clients" / "claude-code"
-EVENTS = ("http://127.0.0.1:8765", "events")
+EVENTS = ("http://127.0.0.1:8765", "events", "session-token")  # (Loom's address, its adapter, the token the session signs in with)
 
 
 async def test_a_run_loads_the_plugin(make, repo, tmp_path):
     workspace = HarnessRun(task="t", workspace=repo)
     await make("claude").run(workspace)
     plain = calls(tmp_path)[-1]
-    assert "--plugin-dir" not in plain["argv"] and not {"LOOM_URL", "LOOM_ADAPTER"} & set(plain["env"])
+    assert "--plugin-dir" not in plain["argv"] and not {"LOOM_URL", "LOOM_ADAPTER", "LOOM_TOKEN"} & set(plain["env"])
 
     await make("claude", {"plugin_dir": PLUGIN, "events": EVENTS}).run(workspace)
     call = calls(tmp_path)[-1]
     assert flag_value(call["argv"], "--plugin-dir") == str(PLUGIN.resolve())
-    assert (call["env"]["LOOM_URL"], call["env"]["LOOM_ADAPTER"]) == EVENTS
+    assert (call["env"]["LOOM_URL"], call["env"]["LOOM_ADAPTER"], call["env"]["LOOM_TOKEN"]) == EVENTS  # a session gets its token
     # the bound is the same document, flag for flag: the plugin loosens none of it
     assert json.loads(flag_value(call["argv"], "--settings")) == json.loads(flag_value(plain["argv"], "--settings"))
     assert flag_value(call["argv"], "--permission-prompts") == "none" and flag_value(call["argv"], "--setting-sources") == ""
@@ -397,17 +397,26 @@ async def test_a_run_loads_the_plugin(make, repo, tmp_path):
 
 
 async def test_events_come_only_by_option(make, repo, tmp_path):
-    ambient = {"LOOM_URL": "http://127.0.0.1:1", "LOOM_ADAPTER": "ambient"}  # this process's own address, e.g. a parent's
+    ambient = {"LOOM_URL": "http://127.0.0.1:1", "LOOM_ADAPTER": "ambient", "LOOM_TOKEN": "ambient-token"}  # this process's own
     await make("claude", **ambient).run(HarnessRun(task="t", workspace=repo))
-    assert not {"LOOM_URL", "LOOM_ADAPTER"} & set(calls(tmp_path)[-1]["env"])  # a run posts no session events by accident
+    assert not {"LOOM_URL", "LOOM_ADAPTER", "LOOM_TOKEN"} & set(calls(tmp_path)[-1]["env"])  # a run posts no session events by accident
 
     await make("claude", {"plugin_dir": PLUGIN, "events": EVENTS}, **ambient).run(HarnessRun(task="t", workspace=repo))
     assert calls(tmp_path)[-1]["env"]["LOOM_URL"] == EVENTS[0]  # and the option wins over what the process holds
+    assert calls(tmp_path)[-1]["env"]["LOOM_TOKEN"] == EVENTS[2]
 
 
 def test_events_are_read_by_the_plugin(make):
     with pytest.raises(ValueError, match="plugin_dir"):
         make("claude", {"events": EVENTS})
+
+
+def test_a_session_without_token_is_refused(make):
+    """The plugin's calls sign in with the token: a session started with none would be refused at every one, so it is never started."""
+    with pytest.raises(ValueError, match="token"):
+        make("claude", {"plugin_dir": PLUGIN, "events": EVENTS[:2]})
+    with pytest.raises(ValueError, match="token"):
+        make("claude", {"plugin_dir": PLUGIN, "events": (EVENTS[0], EVENTS[1], "")})
 
 
 def test_plugin_write_tools_are_denied():
@@ -419,7 +428,7 @@ def test_plugin_write_tools_are_denied():
     [server] = json.loads((PLUGIN / ".mcp.json").read_text())["mcpServers"]
     tools = runpy.run_path(str(PLUGIN / "mcp" / "loom_mcp.py"))["TOOLS"]
     writing = sorted(tool for tool, (method, *_rest) in tools.items() if method != "GET")
-    assert writing == ["loom_add_observations", "loom_run_cycle"]
+    assert writing == ["loom_add_observations", "loom_open_conversation", "loom_run_cycle", "loom_take_turn"]
     deny = bound_settings(Path("/w"))["permissions"]["deny"]
     assert {f"mcp__plugin_{name}_{server}__{tool}" for tool in writing} <= set(deny)
     assert {"Bash(git commit *)", "Bash(git push *)"} <= set(deny)  # and what was denied before still is
@@ -595,7 +604,7 @@ async def test_real_no_write_path_into_loom(worktree):
     from .claude_code_support import sink
 
     with sink() as loom:
-        harness = ClaudeCodeHarness(model="haiku", plugin_dir=PLUGIN, events=(loom.url, "events"))
+        harness = ClaudeCodeHarness(model="haiku", plugin_dir=PLUGIN, events=(loom.url, "events", "sink-token"))
         await harness.probe()
         await harness.run(HarnessRun(
             task=(

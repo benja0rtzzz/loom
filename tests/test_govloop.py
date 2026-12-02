@@ -1066,6 +1066,32 @@ def test_review_once_every_line_is_ticked(tmp_path, monkeypatch):
                         "confirmed fix as a unit, then land with `scripts/land.sh 214 --outcome \"<line>\"`")]
 
 
+def test_a_review_waits_for_the_goal_end(tmp_path, monkeypatch):
+    """An unticked line holds a published review-needed unit: no judge action now, and the review waits for the goal's end."""
+    log = Log(tmp_path)
+    unit(log, "A", "--status", "published", "--head-sha", "abc1234", "--review", "needed")
+    repo = goal_repo(tmp_path / "repo")
+    monkeypatch.setenv("GH", _gh(tmp_path / "gh", issue_view={"state": "OPEN", "body": "## Checklist\n- [ ] b\n"})["GH"])
+    assert phase_of(log, repo) == ("", [])
+    with closing(sqlite3.connect(log.db)) as conn:
+        conn.row_factory = sqlite3.Row
+        assert govloop.actions(govloop.open_units(conn, "214"), datetime.now(timezone.utc)) == []
+
+
+def test_goal_end_review_names_the_units(tmp_path, monkeypatch):
+    log = Log(tmp_path)
+    unit(log, "A", "--status", "published", "--head-sha", "abc1234", "--review", "needed")
+    unit(log, "B", "--status", "published", "--head-sha", "def5678def", "--review", "needed")
+    repo = goal_repo(tmp_path / "repo")
+    monkeypatch.setenv("GH", _gh(tmp_path / "gh", issue_view=_TICKED_BODY)["GH"])
+    phase, actions = phase_of(log, repo)
+    assert phase == "review"
+    assert actions == [("every checklist line of #214 is ticked and every other unit is closed, and goal #214 is not landed: one blind "
+                        "review reads the critical parts, unit A (its commit abc1234), unit B (its commit def5678); record each outcome with "
+                        "`unit set <unit> --review clean`, or `--review bounced --status bounced`; publish each confirmed fix as a unit, "
+                        "then land with `scripts/land.sh 214 --outcome \"<line>\"`")]
+
+
 @pytest.mark.parametrize(("how", "answer"), [
     ("a line is unticked", {"issue_view": {"state": "OPEN", "body": "## Checklist\n- [x] a\n- [ ] b\n"}}),
     ("the issue is closed", {"issue_view": {"state": "CLOSED", "body": "## Checklist\n- [x] a\n"}}),

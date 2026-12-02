@@ -7,6 +7,7 @@
 
 name: fleet-monitor
 schema_version: v1
+secrets: {namespaces: [fleet]}
 
 # --- goal (ObjectiveSpec) ---------------------------------------------------
 goal:

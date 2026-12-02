@@ -9,21 +9,22 @@ many records) is a 422 naming why. A 503 names the reason when the wiring cannot
 or a lock cannot be taken here, and the fix behind a `PendingStorage` with no store or one
 behind this Loom's version: this process never creates or migrates a store (ADR 0005 §10).
 
-The cycle's actor is stamped here, never read from the body: with no authentication
-yet (ADR 0008) a caller-declared `Principal` could claim any role a capability's
-`condition` reads, and the engine supplies `actor.*` (ADR 0003 §3).
+The cycle's actor is the caller its bearer token names (`api/tokens.py`), never read from the
+body: a caller-declared `Principal` could claim any role a capability's `condition` reads, and the
+engine supplies `actor.*` (ADR 0003 §3).
 ``create_app`` mounts the router only when handed the caller's `Commands`.
 """
 
 from __future__ import annotations
 
 from dataclasses import asdict
+from collections.abc import Callable
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..contracts.action import Principal, PrincipalKind
+from ..contracts.action import Principal
 from ..contracts.bundle import Bundle
 from ..core.commands import (
     MAX_KEY_LENGTH, Commands, CommandsUnavailable, CycleRunning, LazyCommands,
@@ -34,9 +35,6 @@ from .lazy_storage import PendingStorage
 from .zone import refuse_host_timezone
 
 __all__ = ["build_router", "AddObservationsRequest", "RunCycleRequest"]
-
-_API_ACTOR = Principal(id="api", kind=PrincipalKind.service)
-
 
 class RunCycleRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -60,7 +58,8 @@ def _require_store(storage: StorageBackend) -> None:
 
 
 def build_router(
-    bundle: Bundle, storage: StorageBackend, commands: Commands | LazyCommands
+    bundle: Bundle, storage: StorageBackend, commands: Commands | LazyCommands,
+    caller: Callable[..., Principal],
 ) -> APIRouter:
     router = APIRouter()
 
@@ -78,12 +77,12 @@ def build_router(
         return asdict(result)
 
     @router.post("/cycles")
-    async def run_cycle_now(body: RunCycleRequest) -> dict[str, Any]:
+    async def run_cycle_now(body: RunCycleRequest, actor: Principal = Depends(caller)) -> dict[str, Any]:
         # A `timezone: host` bundle's zone is the host's to supply, and this API is never given it.
         refuse_host_timezone(bundle, "POST /cycles")
         _require_store(storage)
         try:
-            result = await commands.run_now(body.key, actor=_API_ACTOR)
+            result = await commands.run_now(body.key, actor=actor)
         except CycleRunning as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (CommandsUnavailable, CycleLockUnavailable) as exc:

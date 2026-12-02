@@ -20,9 +20,7 @@ from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
-from fastapi.testclient import TestClient
 
-from loom.api import create_app
 from loom.api.lazy_storage import PendingStorage
 from loom.api.stream import build_router as build_stream_router
 from loom.contracts import (
@@ -34,7 +32,7 @@ from loom.contracts.envelope import Envelope
 from loom.core.history import DEFAULT_SELECT
 from loom.storage import SkipRecord, SqliteStorageBackend, sqlite_backend
 
-from .support import make_bundle
+from .support import make_bundle, signed_app, SignedInClient, signin
 from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 
@@ -396,10 +394,11 @@ def test_health_stream_behind_version(tmp_path):
     db_path = tmp_path / "behind-api.sqlite3"
     _v5_store(db_path)
     storage = PendingStorage(_bundle(db_path))
-    health = TestClient(create_app(_bundle(db_path), storage), base_url="http://127.0.0.1")
+    health = SignedInClient(signed_app(_bundle(db_path), storage), base_url="http://127.0.0.1")
+    check, headers = signin(_bundle(db_path))
     stream_app = FastAPI()
-    stream_app.include_router(build_stream_router(storage, poll_interval=0.02))
-    stream = TestClient(stream_app, base_url="http://127.0.0.1")
+    stream_app.include_router(build_stream_router(storage, check, poll_interval=0.02))
+    stream = SignedInClient(stream_app, base_url="http://127.0.0.1", headers=headers)
 
     body = health.get("/health").json()
     assert body["status"] == "ok" and "version 5" in body["storage"]
@@ -417,3 +416,35 @@ def test_health_stream_behind_version(tmp_path):
     assert event["kind"] == "observation" and event["data"]["id"] == "o2"
     assert event["data"]["extracted"] == {"a": "snippet"}
     assert event["data"]["unextracted"] == {"b": "no model"}
+
+
+def test_reader_one_thread_at_a_time(tmp_path):
+    import threading
+
+    db_path = tmp_path / "threads-api.sqlite3"
+    SqliteStorageBackend(_bundle(db_path)).close()
+    storage = PendingStorage(_bundle(db_path))
+    threads, rounds = 16, 50
+    barrier = threading.Barrier(threads)
+    errors: list[BaseException] = []
+
+    def hammer() -> None:
+        barrier.wait()
+        try:
+            for _ in range(rounds):
+                storage.latest_audit_id()
+                storage.pending_release()
+                assert storage.conversation_exists("c1") is False
+                storage.not_ready_reason()
+                assert storage.unusable_reason() is None
+                assert storage._require() is not None  # `_ready` outside `_read`'s own lock
+        except BaseException as exc:  # noqa: BLE001 -- the test reports whatever a thread hit
+            errors.append(exc)
+
+    workers = [threading.Thread(target=hammer) for _ in range(threads)]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join()
+    storage.close()
+    assert errors == []

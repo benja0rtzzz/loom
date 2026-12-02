@@ -307,7 +307,7 @@ async def test_a_store_not_made_fails_the_run(rig, monkeypatch, spoil):
         async def aclose(self) -> None:
             closed.append(True)
 
-    monkeypatch.setattr(run_module, "build_transport", lambda inference: Built(reply()))  # (the harness is given none: the drive builds it)
+    monkeypatch.setattr(run_module, "build_transport", lambda inference, **_: Built(reply()))  # (the harness is given none: the drive builds it)
     bundle = worker()
     if spoil == "file":
         rig.sessions.write_text("not a folder")

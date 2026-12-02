@@ -17,6 +17,8 @@ from loom.config.loader import load_bundle
 
 from .parse_cache import parsed_once  # noqa: F401  (a fixture)
 
+from .support import SignedInClient
+
 FLEET_BUNDLE = "tests/bundles/bundle.fleet.yaml"
 
 
@@ -24,7 +26,7 @@ def _client() -> TestClient:
     bundle = load_bundle(FLEET_BUNDLE)
     app = FastAPI()
     app.include_router(build_router(bundle))
-    return TestClient(app)
+    return SignedInClient(app)
 
 
 def test_definition_returns_all_parts():

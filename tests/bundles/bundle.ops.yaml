@@ -19,6 +19,7 @@
 
 name: ops-incident-response
 schema_version: v1
+secrets: {namespaces: [ops]}
 
 # --- goal ----------------------------------------------------------------------
 goal:

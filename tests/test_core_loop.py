@@ -1794,6 +1794,7 @@ async def test_run_cycle_secrets_to_webhook(tmp_path):
         return httpx.Response(200)
 
     bundle = _delivery_bundle(
+        secrets={"namespaces": ["webhook"]},
         notification_channels={
             "console": NotificationChannel(transport=NotificationTransport.stdout),
             "ops": NotificationChannel(
@@ -2311,7 +2312,7 @@ async def test_run_cycle_never_stores_secret_ref(tmp_path):
         normalize=NormalizeSpec(type="note"), options={"command": ["true"]},
         auth=AuthSpec(type=AuthType.api_token, secret_ref="vault://fixture/token"),
     )
-    bundle = _on_target_bundle(adapters=[adapter])
+    bundle = _on_target_bundle(adapters=[adapter], secrets={"namespaces": ["fixture"]})
     storage, registry, executor = wire(tmp_path, bundle)
     await run_cycle(bundle, storage, registry, executor, actor=_ACTOR, now=_NOW)
     raw = json.dumps(storage.get_revision(bundle.revision).definition)

@@ -65,6 +65,11 @@ def model_parent(parent):
     return parent
 
 
+def child_client(supervisor, row):
+    """A client of the child `row` names, signed in as the parent that spawned it: the token the supervisor sends."""
+    return supervisor._runner.client(row.handle, row.api, supervisor._child_token(row.instance))
+
+
 def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.bind(("127.0.0.1", 0))

@@ -26,7 +26,7 @@ import jsonschema
 from ..contracts.action import ActionProposal
 from ..contracts.bundle import Capability, OutputSchema, StructuredOutputMode
 from .params import capability_params_errors
-from .schema import emission_json_schema, output_json_schema
+from .schema import emission_json_schema, output_json_schema, turn_output_json_schema
 from .transport import ChatTransport
 from .types import Completion, InferenceError, Message, Role, SessionRef
 
@@ -35,7 +35,8 @@ from pydantic import BaseModel, Field, ValidationError
 
 class CycleEmission(BaseModel):
     """The validated per-cycle object. ``proposals`` head to the safety
-    pipeline; ``output`` conforms to the bundle's ``output_schema``."""
+    pipeline; ``output`` conforms to the bundle's ``output_schema``, or for a chat turn to its
+    own contract (``reply``)."""
 
     proposals: list[ActionProposal] = Field(default_factory=list)
     output: dict[str, Any]
@@ -80,23 +81,31 @@ def _extract_json(text: str) -> Any:
     raise ValueError("no parseable JSON object found in the reply")
 
 
+_TURN_FRAMING = (
+    "You are answering a person in a conversation. Put your answer in `output.reply`, in plain words "
+    "to the customer. Any action you want taken goes in `proposals`, never in the reply. "
+)
+
+
 def format_instruction(
-    output_schema: OutputSchema, capabilities: Sequence[Capability] = ()
+    output_schema: OutputSchema, capabilities: Sequence[Capability] = (), *, turn: bool = False
 ) -> str:
     """The prompt_fallback contract, handed to the model as a system message.
     ``capabilities`` threads to :func:`emission_json_schema`'s own per-capability
     projection (method and typed params) — empty (the default) is byte-identical
-    to today."""
+    to today. ``turn`` (chosen by the caller, govlog 710) gives a chat turn's contract: ``reply``
+    plus ``proposals``, framed as answering a person."""
     return (
-        "Respond with a single JSON object and nothing else — no prose outside it. "
+        (_TURN_FRAMING if turn else "")
+        + "Respond with a single JSON object and nothing else — no prose outside it. "
         "It must validate against this JSON Schema (`proposals` may be an empty list; "
         "`output` must not contain undeclared keys):\n"
-        + json.dumps(emission_json_schema(output_schema, capabilities), indent=2)
+        + json.dumps(emission_json_schema(output_schema, capabilities, turn=turn), indent=2)
     )
 
 
 def parse_emission(
-    text: str, output_schema: OutputSchema, capabilities: Sequence[Capability] = ()
+    text: str, output_schema: OutputSchema, capabilities: Sequence[Capability] = (), *, turn: bool = False
 ) -> CycleEmission:
     """Parse + mandatorily validate one reply. Raises ``ValueError`` whose
     message enumerates every failure (it is fed back to the model verbatim).
@@ -154,7 +163,8 @@ def parse_emission(
         errors.append("'output' must be a JSON object")
     else:
         validator = jsonschema.Draft202012Validator(
-            output_json_schema(output_schema), format_checker=jsonschema.FormatChecker()
+            turn_output_json_schema() if turn else output_json_schema(output_schema),
+            format_checker=jsonschema.FormatChecker()
         )
         errors.extend(
             f"output{'.' + '.'.join(str(p) for p in e.path) if e.path else ''}: {e.message}"
@@ -187,6 +197,8 @@ async def request_emission(
     temperature: float | None = None,
     max_tokens: int | None = None,
     session: SessionRef | None = None,
+    turn: bool = False,
+    checked: Sequence[Capability] | None = None,
 ) -> EmissionResult:
     """Ask, validate, retry-with-errors; return only a validated emission.
 
@@ -204,7 +216,10 @@ async def request_emission(
     method and params the model sees) and :func:`parse_emission` (the enforcement that
     actually rejects a well-formed-but-undeclared method, or params its
     ``params_schema`` refuses, back into this same retry loop) — empty (the
-    default) is byte-identical to today.
+    default) is byte-identical to today. ``turn`` is the caller's choice of a chat turn's contract
+    (``reply``, not the bundle's output fields) for the instruction and the validation alike.
+    ``checked`` are the capabilities the proposals are validated against when they differ from those shown
+    (a turn shows the model schemas without the parameters Loom fills in itself).
     """
     if mode is not StructuredOutputMode.prompt_fallback:
         raise UnsupportedStructuredOutputMode(
@@ -213,7 +228,7 @@ async def request_emission(
         )
 
     conversation = [
-        Message(role=Role.system, content=format_instruction(output_schema, capabilities)),
+        Message(role=Role.system, content=format_instruction(output_schema, capabilities, turn=turn)),
         *messages,
     ]
     completions: list[Completion] = []
@@ -229,7 +244,9 @@ async def request_emission(
             )
         completions.append(completion)
         try:
-            emission = parse_emission(completion.text, output_schema, capabilities)
+            emission = parse_emission(
+                completion.text, output_schema, capabilities if checked is None else checked, turn=turn,
+            )
         except ValueError as exc:
             errors = [str(exc)]
             correction = Message(

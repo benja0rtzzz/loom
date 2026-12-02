@@ -24,7 +24,7 @@ from typing import Any
 from ..audit.ledger import AuditEntry, CheckpointStage
 from ..contracts.runtime import ObjectiveStatusView
 from ..storage.backend import GENESIS_CURSOR, CycleCursor, CyclePage, StorageBackend
-from ..storage.records import CycleRecord, MeasureSample, SkipRecord, StatusRecord
+from ..storage.records import CycleRecord, MeasureSample, SkipRecord, StatusRecord, TurnRecord
 from ..storage.sqlite_backend import SELECTABLE_ENVELOPE_COLUMNS
 
 __all__ = [
@@ -96,6 +96,18 @@ def status_event(record: StatusRecord) -> dict[str, Any]:
     data = view.model_dump(mode="json")
     data["cycle"] = record.cycle_id
     return data
+
+
+def turn_event(turn: TurnRecord) -> dict[str, Any]:
+    """One turn of a conversation (`core.chat`) -> the `turn` event the stream tails: who it is in, its
+    place there, who said it, what it says, the actions an agent turn proposed with their outcomes, and a
+    failed turn's `error` kind and `cause` (both `None` otherwise). The stored `error` is `"<kind>: <cause>"`
+    (`storage.records.TurnRecord`), so the kind is what precedes the first colon-space."""
+    kind, _, cause = turn.error.partition(": ") if turn.error is not None else (None, None, None)
+    return {
+        "conversation": turn.conversation_id, "seq": turn.seq, "turn_id": turn.turn_id, "role": turn.role,
+        "text": turn.text, "actions": turn.actions, "error": kind, "cause": cause,
+    }
 
 
 def audit_event(entry: AuditEntry, storage: StorageBackend) -> tuple[str, dict[str, Any]]:

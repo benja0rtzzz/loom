@@ -19,19 +19,19 @@ from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
 
+import httpx
 import pytest
 
-from loom.api import create_app
 from loom.contracts import Bundle, Principal, PrincipalKind
 from loom.core import Commands, Supervision, Supervisor, run_cycle
-from loom.core.children import Boundary, ChildCapReached, SupervisedRegistry
-from loom.core.runner import InProcessRunner, RunnerError
+from loom.core.children import Boundary, ChildCapReached, ChildNotLive, SupervisedRegistry
+from loom.core.runner import InProcessRunner, Launch, RunnerError
 from loom.safety.executor import Executor
 from loom.safety.registry import Registry
 from loom.storage import ChildExit, SqliteStorageBackend, workspace_dir
 
 from .children_support import (
-    QUIET, REPORT, Host, child_bundle, children_settled, eventually, free_port, model_app, parent_bundle, serving, write_json,  # noqa: F401  (a fixture)
+    QUIET, REPORT, Host, child_bundle, child_client, children_settled, eventually, free_port, model_app, parent_bundle, serving, write_json,  # noqa: F401  (a fixture)
 )
 from .test_core_loop import _ScriptedTransport
 from .parse_cache import parsed_once  # noqa: F401  (a fixture)
@@ -39,6 +39,8 @@ from .one_certificate import one_certificate  # noqa: F401  (a fixture)
 from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 pytestmark = pytest.mark.usefixtures("children_settled")  # every child these tests start is gone, with its work, when each ends
+from .support import signed_app
+
 ACTOR = Principal(id="test", kind=PrincipalKind.service)
 T0 = datetime(2026, 3, 1, 9, 0, tzinfo=timezone.utc)
 SPAWN = {
@@ -117,7 +119,7 @@ async def rig_factory(tmp_path, host):
         api_commands = Commands(
             bundle, storage, plain, Executor(plain, storage, workspace_for=partial(workspace_dir, bundle))
         )
-        api_app = create_app(bundle, storage, commands=api_commands)
+        api_app = signed_app(bundle, storage, commands=api_commands)
         if api == "own":
             own_ctx = serving(api_app)
             parent_url = own_ctx.__enter__()
@@ -125,7 +127,7 @@ async def rig_factory(tmp_path, host):
         else:  # nobody listens at a "later" address until (and unless) the API is served there
             parent_url = host.use(api_app) if api == "up" else f"http://127.0.0.1:{free_port()}"
         supervisor = Supervisor(
-            bundle, storage, Supervision(base_dir=folder, self_api=parent_url, cycle_wait=30.0),  # (the default runner)
+            bundle, storage, Supervision(base_dir=folder, self_api=parent_url, cycle_wait=30.0, secrets=api_app.state.test_secrets),  # (the default runner)
             **({"clock": clock} if clock is not None else {}),
         )
         registry = SupervisedRegistry(bundle, supervisor)
@@ -168,7 +170,7 @@ async def test_spawn_task_and_report_back(rig_factory):
 
     # The task and the reply travelled the two Agent APIs, and each store is its own file: the parent's log holds the result
     # and not the task, the child's the task and not the result.
-    async with rig.supervisor._runner.client(row.handle, row.api) as child:
+    async with child_client(rig.supervisor, row) as child:
         seen = (await child.get("/observations", params={"select": ["type", "fields"]})).json()["rows"]
     assert [(r["type"], r["fields"]) for r in seen] == [("task", {"job": "t1"})]
     assert [r["type"] for r in rig.storage.query_observations(select=["type"], filter="true", limit=50).rows] == ["result"]
@@ -188,7 +190,7 @@ async def test_a_dead_parent_is_retried(rig_factory):
     assert result.executions[0].outcome.value == "success"  # the spawn itself worked
     [row] = rig.storage.query_lineage()
     assert not rig.results() and await rig.alive(row)  # up, and nothing was lost to the dead parent
-    async with rig.supervisor._runner.client(row.handle, row.api) as child:
+    async with child_client(rig.supervisor, row) as child:
         cycles = (await child.get("/cycles")).json()["cycles"]
         detail = (await child.get(f"/cycles/{cycles[0]['cycle_id']}")).json()
     outcomes = [s["data"].get("outcome") for s in detail["stages"]]
@@ -284,6 +286,7 @@ async def test_stopping_a_child_ends_its_cycle(rig_factory):
         spawned = await rig.supervisor.spawn("worker")
         await rig.supervisor.hand_task(spawned.instance, "inbox", [{"job": "t1"}])
         row = rig.storage.get_lineage(spawned.instance)
+        token = rig.supervisor._child_token(spawned.instance)  # (kept until the reap revokes it)
         assert (await rig.supervisor.start_cycle(spawned.instance, "stuck", wait=0.2))["finished"] is False
         await eventually(lambda: calls, what="the child to be at its model")
 
@@ -291,7 +294,7 @@ async def test_stopping_a_child_ends_its_cycle(rig_factory):
 
         assert not await rig.alive(row) and rig.storage.get_lineage(spawned.instance).exit_state is ChildExit.stopped
         with pytest.raises(RunnerError, match="not running here"):
-            rig.supervisor._runner.client(row.handle, row.api)
+            rig.supervisor._runner.client(row.handle, row.api, token)
     finally:
         model_ctx.__exit__(None, None, None)
 
@@ -310,7 +313,9 @@ async def test_a_restart_starts_children_again(rig_factory, tmp_path):
     for row in rig.storage.query_lineage(open_only=True):
         await rig.supervisor._runner.stop(row.handle)
     assert not await rig.alive(before)
-    again = Supervisor(rig.bundle, rig.storage, Supervision(base_dir=rig.folder, self_api=rig.parent_url, cycle_wait=30.0))
+    again = Supervisor(rig.bundle, rig.storage, Supervision(
+        base_dir=rig.folder, self_api=rig.parent_url, cycle_wait=30.0, secrets=rig.api_app.state.test_secrets,
+    ))
 
     reaped = await again.reap_boundary(Boundary.start, T0)
 
@@ -319,7 +324,7 @@ async def test_a_restart_starts_children_again(rig_factory, tmp_path):
     row = rig.storage.get_lineage(kept.instance)
     assert row.reaped_at is None and row.instance == before.instance and row.store == before.store
     assert row.handle != before.handle and await again._runner.alive(row.handle)  # running again, found by a lock of this process
-    async with again._runner.client(row.handle, row.api) as child:
+    async with child_client(again, row) as child:
         seen = (await child.get("/observations", params={"select": ["type", "fields"]})).json()["rows"]
     assert [(r["type"], r["fields"]) for r in seen] == [("task", {"job": "remember me"})]  # its own state, kept
     handed = await again.hand_task(kept.instance, "inbox", [{"job": "and this"}])  # and it takes a task
@@ -368,3 +373,57 @@ def _gone(pid: int) -> bool:
     except ProcessLookupError:
         return True
     return False
+
+
+def _spy_launches(supervisor) -> list[Launch]:
+    """Every `Launch` the supervisor's runner is handed from here on: the child's reply token is in it, and nowhere else."""
+    launches: list[Launch] = []
+    start = supervisor._runner.start
+
+    async def spy(launch: Launch, *, workdir: Path):
+        launches.append(launch)
+        return await start(launch, workdir=workdir)
+
+    supervisor._runner.start = spy
+    return launches
+
+
+async def test_a_child_signs_in_to_its_parent(rig_factory):
+    """Parent and child each sign in to the other with its own token: the parent's reaches the child, and the child's reply
+    token reaches the parent, but neither is taken for the other's, and a request with no token is refused."""
+    rig = rig_factory({"worker": DETACHED}, parent_reply=None)
+    launches = _spy_launches(rig.supervisor)
+    spawned = await rig.supervisor.spawn("worker")
+    row = rig.storage.get_lineage(spawned.instance)
+    reply = launches[0].parent.token
+    try:
+        async with child_client(rig.supervisor, row) as child:
+            assert (await child.get("/status")).status_code == 200
+        async with rig.supervisor._runner.client(row.handle, row.api, "") as anonymous:
+            assert (await anonymous.get("/status")).status_code == 401
+        async with rig.supervisor._runner.client(row.handle, row.api, reply) as replied:
+            assert (await replied.get("/status")).status_code == 401  # the child's own reply token is not a caller of the child
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=rig.api_app), base_url="http://127.0.0.1",
+            headers={"Authorization": f"Bearer {reply}"},
+        ) as parent:
+            assert (await parent.get("/status")).status_code == 200
+    finally:
+        await rig.supervisor.reap(spawned.instance)
+
+
+async def test_a_reaped_child_token_is_refused(rig_factory):
+    """Reaping a child revokes the token it reports with and drops the copy the parent sent it with: the parent refuses
+    the reply from then on, and no token is kept for the child."""
+    rig = rig_factory({"worker": DETACHED}, parent_reply=None)
+    launches = _spy_launches(rig.supervisor)
+    spawned = await rig.supervisor.spawn("worker")
+    reply = launches[0].parent.token
+    await rig.supervisor.reap(spawned.instance)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=rig.api_app), base_url="http://127.0.0.1",
+        headers={"Authorization": f"Bearer {reply}"},
+    ) as parent:
+        assert (await parent.get("/status")).status_code == 401
+    with pytest.raises(ChildNotLive, match="did not spawn it"):
+        rig.supervisor._child_token(spawned.instance)

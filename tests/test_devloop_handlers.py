@@ -80,6 +80,7 @@ def rig(tmp_path, monkeypatch, repo_template, served_log):
     monkeypatch.chdir(repo)
     standins = Claude().install(monkeypatch)
     parent = served_log.reset()
+    monkeypatch.setenv("LOOM_TOKEN", parent.token)  # the sessions the loop starts sign in with it
     monkeypatch.setenv("GH", str(gh_stub(tmp_path)))
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -104,7 +105,7 @@ async def test_a_unit_runs_in_its_own_worktree(rig):
     assert Path(call["cwd"]).resolve() == rig.worktree.resolve() and not call["resumed"]
     argv = call["argv"]
     assert argv[argv.index("--model") + 1] == "sonnet" and argv[argv.index("--plugin-dir") + 1].endswith("clients/claude-code")
-    assert {k: v for k, v in call["env"].items() if k in ("LOOM_URL", "LOOM_ADAPTER")} == {"LOOM_URL": rig.log.url, "LOOM_ADAPTER": "events"}  # the hooks' target only
+    assert {k: v for k, v in call["env"].items() if k in ("LOOM_URL", "LOOM_ADAPTER", "LOOM_TOKEN")} == {"LOOM_URL": rig.log.url, "LOOM_ADAPTER": "events", "LOOM_TOKEN": rig.log.token}  # the hooks' target only
     [report] = rig.reports()
     assert (report["state"], report["unit"], report["goal"], report["lane"], report["worktree"]) == ("reported", UNIT, 2, LANE, WORKTREE)
     assert report["paths"] == ["src/demo.py", "tests/test_demo.py"] and report["outside"] == []  # read from git, staged by Loom
@@ -728,6 +729,7 @@ def parent(tmp_path, monkeypatch, served_log):
     (wt / "src" / "demo.py").write_text("VALUE = 1\n")
     made = served_log.reset()
     monkeypatch.setenv("LOOM_URL", made.url)
+    monkeypatch.setenv("LOOM_TOKEN", made.token)
     monkeypatch.setattr(sandbox, "PREFIX", (SANDBOX, "-p"))  # (the OS sandbox cannot be applied inside a test run that is in one: tests of it below)
     monkeypatch.setattr(sandbox, "CHECK", ("/usr/bin/true",))
     yield made, repo
@@ -1043,6 +1045,16 @@ async def test_publish_needs_its_log(parent, monkeypatch):
         await publish.publish(2)
 
 
+def test_a_loop_without_its_token_is_refused(monkeypatch):
+    """The loop and every session it starts sign in with `LOOM_TOKEN`: without it the loop does not start one."""
+    monkeypatch.setenv("LOOM_URL", "http://127.0.0.1:9")
+    monkeypatch.delenv("LOOM_TOKEN", raising=False)
+    with pytest.raises(DevloopError, match="LOOM_TOKEN"):
+        log.token()
+    with pytest.raises(DevloopError, match="LOOM_TOKEN"):
+        log.own()
+
+
 def test_the_door_s_answer_is_read():
     said = publish.read_door(DOOR_CRITICAL)
     assert said == {"amended": False, "door_sha": "abc1234", "branch": "goal/2-demo",
@@ -1218,10 +1230,10 @@ class _ClaimInFlight:
     def __init__(self, log: Log) -> None:
         self.landed = asyncio.Event()
         self.parent = Parent(log.url, log.parent.adapter, client=self._client)
-        self._base = log.url
+        self._base, self._headers = log.url, log.headers
 
     def _client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(transport=_HoldFirstPost(self), base_url=self._base, trust_env=False)
+        return httpx.AsyncClient(transport=_HoldFirstPost(self), base_url=self._base, trust_env=False, headers=self._headers)
 
 
 class _HoldFirstPost(httpx.AsyncBaseTransport):
@@ -1303,4 +1315,4 @@ async def test_the_judge_s_hooks_report_to_the_log(rig):
     rig.standins.queue("harness-review", {"reply": units_verdict_of({UNIT: []})})
     await reviewer.judge(parent=rig.log.parent)
     [call] = rig.standins.calls("harness")
-    assert {k: v for k, v in call["env"].items() if k in ("LOOM_URL", "LOOM_ADAPTER")} == {"LOOM_URL": rig.log.url, "LOOM_ADAPTER": "events"}
+    assert {k: v for k, v in call["env"].items() if k in ("LOOM_URL", "LOOM_ADAPTER", "LOOM_TOKEN")} == {"LOOM_URL": rig.log.url, "LOOM_ADAPTER": "events", "LOOM_TOKEN": rig.log.token}

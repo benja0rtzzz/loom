@@ -278,7 +278,6 @@ def test_live_and_reserved_values_are_named() -> None:
     assert table["`memory.policy`"][0] == "`tiered`, `rolling_window`"
     assert set(table["`memory.policy`"][1].replace("`", "").split(", ")) == {"summary_buffer", "entity", "retrieval"}
     assert table["`capabilities[].reference`"] == ("none", "the field itself")
-    assert table["`capabilities[].secret_ref`"] == ("none", "the field itself")
     live = table["`adapters[].options` (keys, by transport)"][0]
     for transport, keys in HONORED_OPTIONS.items():
         assert f"{transport.value}: " + (", ".join(f"`{k}`" for k in sorted(keys)) or "none") in live
@@ -286,7 +285,7 @@ def test_live_and_reserved_values_are_named() -> None:
 
 def _bundle(**overrides: object) -> dict:
     raw: dict = {
-        "name": "doc-test", "schema_version": "v1", "goal": {"objectives": {"quiet": "m.count_x == 0"}},
+        "name": "doc-test", "schema_version": "v1", "secrets": {"namespaces": ["feed"]}, "goal": {"objectives": {"quiet": "m.count_x == 0"}},
         "measures": {"count_x": {"aggregation": "count", "default": 0}}, "behavior": {"directive": "a terse test agent"},
         "inference": {"provider": "local", "model": "m", "endpoint": "http://127.0.0.1:8080/v1", "location": "local",
                       "structured_output": "prompt_fallback"},

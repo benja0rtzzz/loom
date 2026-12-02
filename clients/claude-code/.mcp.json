@@ -3,7 +3,7 @@
     "loom": {
       "command": "python3",
       "args": ["${CLAUDE_PLUGIN_ROOT}/mcp/loom_mcp.py"],
-      "env": {"LOOM_URL": "${LOOM_URL:-}"}
+      "env": {"LOOM_URL": "${LOOM_URL:-}", "LOOM_TOKEN": "${LOOM_TOKEN:-}"}
     }
   }
 }

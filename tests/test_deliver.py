@@ -177,6 +177,7 @@ class _FakeSecretBackend(SecretBackend):
 @pytest.mark.asyncio
 async def test_webhook_secret_bearer_header():
     bundle = _bundle(
+        secrets={"namespaces": ["webhook"]},
         notification_channels={
             "ops": NotificationChannel(
                 transport=NotificationTransport.webhook,
@@ -206,6 +207,7 @@ async def test_webhook_secret_bearer_header():
 @pytest.mark.asyncio
 async def test_webhook_secret_no_backend():
     bundle = _bundle(
+        secrets={"namespaces": ["webhook"]},
         notification_channels={
             "ops": NotificationChannel(
                 transport=NotificationTransport.webhook,

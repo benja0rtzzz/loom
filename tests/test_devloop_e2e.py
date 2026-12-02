@@ -140,9 +140,9 @@ def test_two_workers_one_file_bounce(world):
 
 
 def approve(world) -> dict:
-    """The maintainer approves the one pending proposal at the parent's API."""
-    pending = httpx.get(f"{world.url}/proposals").json()
-    return httpx.post(f"{world.url}/proposals/{pending[0]['proposal_id']}/approve", json={"actor": {"id": "maintainer", "kind": "human"}}, timeout=300).json()
+    """The maintainer approves the one pending proposal at the parent's API: its token names the actor, so the body carries none."""
+    pending = world.client.get("/proposals").json()
+    return world.client.post(f"/proposals/{pending[0]['proposal_id']}/approve", timeout=300).json()
 
 
 def children_of(world, alias):
@@ -176,7 +176,7 @@ def test_the_loop_from_line_to_landed_goal(landing_world):
     assert CHECKLIST[0] in world.calls("model")[0]["prompt"]  # the issue's open lines are in what the parent's model reads
     [call] = world.calls("harness")  # the worker's harness: Loom's plugin, its session events to the parent's adapter
     assert call["cwd"].endswith(f".claude/worktrees/{WORKTREE}") and not call["resumed"]
-    assert {k: v for k, v in call["env"].items() if k in ("LOOM_URL", "LOOM_ADAPTER")} == {"LOOM_URL": world.url, "LOOM_ADAPTER": "events"}
+    assert {k: v for k, v in call["env"].items() if k in ("LOOM_URL", "LOOM_ADAPTER", "LOOM_TOKEN")} == {"LOOM_URL": world.url, "LOOM_ADAPTER": "events", "LOOM_TOKEN": world.token}  # the session signs in too
     assert call["argv"][call["argv"].index("--plugin-dir") + 1].endswith("clients/claude-code")
     [claim] = [row["fields"] for row in world.rows("type == 'claim'")]
     assert (claim["lines"], claim["bounce"]) == (CHECKLIST, False)

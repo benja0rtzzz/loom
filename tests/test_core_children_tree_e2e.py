@@ -13,20 +13,22 @@ from pathlib import Path
 
 import pytest
 
-from loom.api import create_app
 from loom.contracts import Bundle
 from loom.core import Commands, Supervision, Supervisor
+from loom.core.children import child_secrets, held_child_token
 from loom.safety.executor import Executor
 from loom.safety.registry import Registry
 from loom.storage import SqliteStorageBackend, read_lineage, workspace_dir
 
-from .children_support import REPORT, child_bundle, children_settled, model_app, parent_bundle, serving, spawn_capability, write_json  # noqa: F401  (a fixture)
+from .children_support import REPORT, child_bundle, child_client, children_settled, model_app, parent_bundle, serving, spawn_capability, write_json  # noqa: F401  (a fixture)
 from .parse_cache import parsed_once  # noqa: F401  (a fixture)
 from .one_certificate import one_certificate  # noqa: F401  (a fixture)
 from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 pytestmark = pytest.mark.usefixtures("children_settled")  # every child these tests start is gone, with its work, when each ends
 
+
+from .support import signed_app
 
 def _spawn(child: str, task: list | None = None) -> dict:
     params = {"child": child, **({"task": task} if task is not None else {})}
@@ -64,17 +66,18 @@ class Tree:
         write_json(self.folder / "boss.json", data)
         self.bundle = Bundle.model_validate(data)
         self.storage = SqliteStorageBackend(self.bundle, shared_across_threads=True)
-        boss_api = None
+        boss_api, secrets = None, None
         if leaf_reports:
             plain = Registry(self.bundle)
-            app = create_app(self.bundle, self.storage, commands=Commands(
+            app = signed_app(self.bundle, self.storage, commands=Commands(
                 self.bundle, self.storage, plain, Executor(plain, self.storage, workspace_for=partial(workspace_dir, self.bundle))))
             ctx = serving(app)
             boss_api = ctx.__enter__()
             stack.append(ctx)
+            secrets = app.state.test_secrets
         self.supervisor = Supervisor(
             self.bundle, self.storage,
-            Supervision(base_dir=self.folder, cycle_wait=60.0, self_api=boss_api),
+            Supervision(base_dir=self.folder, cycle_wait=60.0, self_api=boss_api, secrets=secrets),
         )
 
     def below(self, row) -> list:
@@ -122,7 +125,9 @@ async def test_each_generation_gets_its_depth(tree):
     assert leaf.depth_remaining == 0  # mid was handed 1, so its own 5 does not widen it: min(1 - 1, leaf's own 5)
 
     # The grandchild was handed nothing: its cycle asked for a child of its own and was refused.
-    async with t.supervisor._runner.client(leaf.handle, leaf.api) as child:
+    # (the leaf's parent is mid, so the token that signs in to the leaf is mid's, kept in mid's own store)
+    token = held_child_token(child_secrets(Path(mid.store)), "mid", leaf.instance)
+    async with t.supervisor._runner.client(leaf.handle, leaf.api, token) as child:
         [cycle] = (await child.get("/cycles")).json()["cycles"]
         detail = (await child.get(f"/cycles/{cycle['cycle_id']}")).json()
     refusals = [s["data"] for s in detail["stages"] if "may spawn no generation below itself" in json.dumps(s["data"])]
@@ -152,8 +157,7 @@ async def test_a_grandchild_reports_to_its_parent(tree):
 
     mid, leaf = await _grandchild(t)
 
-    runner = t.supervisor._runner
-    async with runner.client(mid.handle, mid.api) as child:
+    async with child_client(t.supervisor, mid) as child:
         got = (await child.get("/observations", params={"select": ["type", "fields"], "filter": "type == 'task'", "limit": 50})).json()["rows"]
     assert [r["fields"] for r in got if "result" in r["fields"]] == [{"task": "t1", "result": "done"}]  # what the leaf reported, in mid's store
     assert [r.instance for r in t.below(mid)] == [leaf.instance]

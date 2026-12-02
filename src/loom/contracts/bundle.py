@@ -42,7 +42,7 @@ from ..audit.ledger import (
 )
 from . import process_probe
 from .action import ApprovalMode, Principal, RiskTier
-from .adapter import _PATH_SEGMENT_RE, AdapterConfig, _zone_problem
+from .adapter import _PATH_SEGMENT_RE, _VAULT_REF_RE, AdapterConfig, _zone_problem
 from .bindings import (
     CAPABILITY_CONDITION,
     MEASURE_COLUMNS,
@@ -60,6 +60,12 @@ _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # The `schema_version` spellings this runtime reads (ADR 0002): exactly these, newest last.
 # A breaking change adds the next major here with its converter; it never edits a member.
 SCHEMA_VERSIONS = ("v1",)
+
+
+# A role name (a caller's `Principal.roles` entry) and a vault namespace or channel name: short
+# strings with no whitespace; a namespace and a channel name use the vault's own charset.
+_Role = Annotated[str, StringConstraints(min_length=1, max_length=64, pattern=r"^\S+$")]
+_VaultName = Annotated[str, StringConstraints(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")]
 
 
 def _dupes(items: list[str]) -> list[str]:
@@ -548,6 +554,15 @@ HOST_PROVIDER = "host"
 HOST_TIMEZONE = "host"
 
 
+def _checked_vault_ref(v: str | None) -> str | None:
+    if v is not None and not _VAULT_REF_RE.fullmatch(v):
+        raise ValueError(
+            f"secret_ref {v!r} must be spelled 'vault://<namespace>/<name>' (letters, "
+            "digits, '_' and '-' in each part)"
+        )
+    return v
+
+
 class InferenceConfig(BaseModel):
     """Which model answers and how Loom reaches it: a subprocess, an in-process model, the
     embedding host's own transport, or an OpenAI-compatible HTTP server."""
@@ -595,9 +610,25 @@ class InferenceConfig(BaseModel):
         "only the coding-agent providers ('claude-cli', 'codex-cli') keep one, any "
         "other is refused at load, and so is one whose `audit.payloads` keeps no model text.",
     )
+    secret_ref: str | None = Field(
+        default=None,
+        description="Vault pointer, `vault://<namespace>/<name>`, for the model's own "
+        "credential; never inline. Resolved when the transport is built and on every call; "
+        "an HTTP provider only (the CLI and in-process providers take no key).",
+    )
+
+    @field_validator("secret_ref")
+    @classmethod
+    def _secret_ref_is_a_vault_ref(cls, v: str | None) -> str | None:
+        return _checked_vault_ref(v)
 
     @model_validator(mode="after")
     def _locality(self) -> InferenceConfig:
+        if self.secret_ref is not None and (self.provider in _SERVERLESS_PROVIDERS or self.provider == HOST_PROVIDER):
+            raise ValueError(
+                f"inference.secret_ref {self.secret_ref!r} is not read by provider "
+                f"'{self.provider}' -- it takes no key from Loom -- remove secret_ref"
+            )
         if self.provider == HOST_PROVIDER:
             # The host states its own locality (ADR 0012); unlike every other
             # provider it is not pinned to one here -- `run_cycle` refuses a
@@ -1332,8 +1363,14 @@ class Capability(BaseModel):
     secret_ref: str | None = Field(
         default=None,
         description="Vault pointer for the handler's OWN outbound credential; never "
-        "inline. Refused at load until handlers receive it.",
+        "inline. Resolved on every call and given to the handler as the keyword "
+        "`secret`; the handler must accept it, and `secret` is not a param.",
     )
+
+    @field_validator("secret_ref")
+    @classmethod
+    def _secret_ref_is_a_vault_ref(cls, v: str | None) -> str | None:
+        return _checked_vault_ref(v)
     workspace: bool = Field(
         default=False,
         description="True: Loom calls the handler with `workspace=<Path>`, a folder it "
@@ -1354,6 +1391,18 @@ class Capability(BaseModel):
         "considered. Progressive disclosure, the same move BehaviorSpec's length caps make "
         "for prose: keep the always-loaded bundle lean by keeping the bulk out of it. "
         "Refused at load until the core loop reads it.",
+    )
+    customer: str | None = Field(
+        default=None,
+        description="The name of the one property of `params_schema` that holds the customer "
+        "the action is for; Loom, not the model, supplies it from the turn. Refused at load "
+        "when it names no property, and on a bundle whose `kind` is 'goal'.",
+    )
+    approvers: list[_Role] = Field(
+        default_factory=list,
+        description="The roles that may approve a proposal of this method that is held. "
+        "Empty keeps the rule without it. Refused at load unless `approval` is 'human', "
+        "since no other mode holds a proposal for a person.",
     )
 
     @field_validator("params_schema", "returns")
@@ -1385,6 +1434,26 @@ class Capability(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _chat_fields_fit(self) -> Capability:
+        if self.customer is not None:
+            properties = self.params_schema.get("properties")
+            if not isinstance(properties, dict) or self.customer not in properties:
+                raise ValueError(
+                    f"capability {self.method!r}: `customer` {self.customer!r} names no "
+                    "property of its `params_schema`"
+                )
+        if self.approvers and self.approval is not ApprovalMode.human:
+            raise ValueError(
+                f"capability {self.method!r}: `approvers` is allowed only with `approval: "
+                f"human` (this one is {self.approval.value!r}): no other mode holds a "
+                "proposal for a person"
+            )
+        dupes = _dupes(self.approvers)
+        if dupes:
+            raise ValueError(f"capability {self.method!r}: `approvers` repeats {dupes}")
+        return self
+
+    @model_validator(mode="after")
     def _workspace_is_loom_supplied(self) -> Capability:
         # `workspace: true` makes `workspace` the keyword the executor passes the
         # handler, and the method name the folder's name. Both must be Loom's alone:
@@ -1412,6 +1481,24 @@ class Capability(BaseModel):
                 "never does"
             )
         return self
+
+
+class PerCustomerLimit(BaseModel):
+    """A cap on how many turns one customer may take in a rolling span, in a bundle of `kind: chat`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_turns: int = Field(
+        gt=0,
+        description="Cap on the turns one customer takes in the trailing `window`. Reaching "
+        "it refuses that customer's next turn until the window rolls on; every other "
+        "customer is unaffected.",
+    )
+    window: Duration = Field(
+        default="1h",
+        description="The trailing span `max_turns` counts over; it rolls with the clock, so "
+        "a tripped customer resumes once old turns leave it.",
+    )
 
 
 class Limits(BaseModel):
@@ -1455,6 +1542,11 @@ class Limits(BaseModel):
         description="The trailing span `max_calls` and `max_tokens` count over; it rolls "
         "with the clock, so a tripped breaker resumes once old calls leave it. It also "
         "sets how recent a settled audit row must be to stay out of the cold archive.",
+    )
+    per_customer: PerCustomerLimit | None = Field(
+        default=None,
+        description="A turn cap per customer, beside the bundle-wide caps above. Unset sets "
+        "none. Refused at load on a bundle whose `kind` is 'goal', which has no customers.",
     )
 
 
@@ -1944,6 +2036,80 @@ class AgentsSpec(BaseModel):
         return self
 
 
+class Schedule(BaseModel):
+    """The timer of a bundle that has no goal (a goal's timer is `goal.evaluate_every`)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    every: Duration = Field(
+        description="How often the timer runs a cycle: the same Duration grammar as "
+        "`goal.evaluate_every`."
+    )
+
+
+class BundleKind(str, Enum):
+    goal = "goal"  # reasons toward its `goal`, re-evaluated on a timer; the default
+    chat = "chat"  # serves customers turn by turn on its `channels`; has no `goal`
+
+
+class ChatChannel(BaseModel):
+    """One way a customer reaches a bundle of `kind: chat`: a name and the identity the
+    customer is known by on it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: _VaultName = Field(
+        description="The channel's label, unique in `channels`: letters, digits, '_' and '-'."
+    )
+    identity: Annotated[str, StringConstraints(min_length=1, max_length=120)] = Field(
+        description="How a customer is named on this channel (a phone number, a handle): a "
+        "short string, up to 120 characters."
+    )
+
+
+class Conversations(BaseModel):
+    """How long a chat conversation lives; both timers are off unless set."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    idle_close: Duration | None = Field(
+        default=None,
+        description="After this long without a turn a conversation closes, and the customer's "
+        "next turn opens a new one. Unset never closes one. Refused at load on a bundle whose "
+        "`kind` is 'goal'.",
+    )
+    delete_after: Duration | None = Field(
+        default=None,
+        description="After this long a closed conversation's text is deleted; its audit rows "
+        "stay. Unset never deletes. Refused at load on a bundle whose `kind` is 'goal'.",
+    )
+
+
+class Handoff(BaseModel):
+    """Who may take a chat conversation over from the model."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    operators: list[_Role] = Field(
+        default_factory=list,
+        description="The roles that may take a conversation over and hand it back. Empty "
+        "means nobody may. Refused at load on a bundle whose `kind` is 'goal'.",
+    )
+
+
+class Secrets(BaseModel):
+    """The vault namespaces a bundle may read."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    namespaces: list[_VaultName] = Field(
+        default_factory=list,
+        description="The `<namespace>` part of every `vault://<namespace>/<name>` the bundle "
+        "names (inference, capabilities, notification channels, storage, adapter auth). A "
+        "reference to any other namespace is refused at load; none declared means none read.",
+    )
+
+
 class Bundle(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1960,9 +2126,46 @@ class Bundle(BaseModel):
         "says which kind of wrong it is: a newer major is refused with 'upgrade Loom', "
         "rather than misread, and the rest as unrecognized."
     )
-    goal: ObjectiveSpec = Field(
+    kind: BundleKind = Field(
+        default=BundleKind.goal,
+        description="'goal' reasons toward `goal` and needs one; 'chat' serves customers turn "
+        "by turn on its `channels`, needs at least one, and refuses `goal` and every field "
+        "only a goal reads. The chat-only fields (`channels`, `conversations`, "
+        "`limits.per_customer`, `handoff`, a capability's `customer`) are refused on 'goal'.",
+    )
+    channels: list[ChatChannel] = Field(
+        default_factory=list,
+        description="The ways customers reach a 'chat' bundle; names are unique and there is "
+        "at least one. Refused at load on a bundle whose `kind` is 'goal'.",
+    )
+    conversations: Conversations = Field(
+        default_factory=Conversations,
+        description="How long a chat conversation lives: `idle_close` and `delete_after`, both "
+        "off by default.",
+    )
+    handoff: Handoff = Field(
+        default_factory=Handoff,
+        description="Who may take a chat conversation over from the model.",
+    )
+    secrets: Secrets = Field(
+        default_factory=Secrets,
+        description="The vault namespaces the bundle may read; a `secret_ref` into any other is "
+        "refused at load.",
+    )
+    goal: ObjectiveSpec | None = Field(
+        default=None,
         description="The named conditions the agent reasons toward, and how often they are "
-        "re-evaluated."
+        "re-evaluated. Required when `kind` is 'goal'; refused when it is 'chat', whose agent has "
+        "no heartbeat unless it declares `schedule`, whose timer runs a cycle that pulls and "
+        "notifies and never asks the model. Otherwise it runs only when a consumer drives it, "
+        "by a chat turn or on demand.",
+    )
+    schedule: Schedule | None = Field(
+        default=None,
+        description="A timer for a 'chat' bundle: a cycle runs every `every`, pulling the "
+        "adapters and evaluating notifications with their cooldown; it never asks the model. "
+        "`python -m loom.config --launchd` renders its launchd plist from it. Refused on a "
+        "bundle with a goal, whose timer is `goal.evaluate_every`.",
     )
     measures: dict[str, MeasureSpec] = Field(
         default_factory=dict,
@@ -2068,6 +2271,67 @@ class Bundle(BaseModel):
         return v
 
     @model_validator(mode="after")
+    def _kind_fits_its_fields(self) -> Bundle:
+        kind = self.kind.value
+        if self.kind is BundleKind.goal:
+            if self.goal is None:
+                raise ValueError(
+                    "kind 'goal' needs `goal`: a bundle that serves customers instead is "
+                    "`kind: chat`"
+                )
+            chat_only = {
+                "channels": bool(self.channels),
+                "conversations.idle_close": self.conversations.idle_close is not None,
+                "conversations.delete_after": self.conversations.delete_after is not None,
+                "limits.per_customer": self.limits.per_customer is not None,
+                "handoff.operators": bool(self.handoff.operators),
+            }
+            for cap in self.capabilities:
+                chat_only[f"capability {cap.method!r} customer"] = cap.customer is not None
+            set_here = [name for name, is_set in chat_only.items() if is_set]
+            if set_here:
+                raise ValueError(
+                    f"kind {kind!r} refuses {set_here}: they belong to a bundle of `kind: chat`"
+                )
+            return self
+        if self.goal is not None:
+            raise ValueError(
+                f"kind {kind!r} refuses `goal`: a chat bundle reasons per turn and has no "
+                "objectives to evaluate (its timer is `schedule`)"
+            )
+        if not self.channels:
+            raise ValueError(f"kind {kind!r} needs at least one entry in `channels`")
+        dupes = _dupes([c.name for c in self.channels])
+        if dupes:
+            raise ValueError(f"kind {kind!r}: `channels` repeats the name(s) {dupes}")
+        for field, values in (
+            ("handoff.operators", self.handoff.operators),
+            ("secrets.namespaces", self.secrets.namespaces),
+        ):
+            repeated = _dupes(values)
+            if repeated:
+                raise ValueError(f"kind {kind!r}: `{field}` repeats {repeated}")
+        return self
+
+    @model_validator(mode="after")
+    def _request_human_is_loom_s(self) -> Bundle:
+        # `request_human` is Loom's own action on a chat bundle with `handoff.operators` (`core.handoff`): a
+        # bundle's capability of that name would shadow it, so the name is not the bundle's to declare.
+        if any(c.method == "request_human" for c in self.capabilities):
+            raise ValueError("capability 'request_human' is Loom's own built-in name: choose another method name")
+        return self
+
+    @model_validator(mode="after")
+    def _one_timer(self) -> Bundle:
+        if self.goal is not None and self.schedule is not None:
+            raise ValueError(
+                "`goal` and `schedule` are both set: a bundle with a goal is timed by "
+                "`goal.evaluate_every`, and `schedule` is the timer of a bundle with no goal; "
+                "one bundle never has two timers"
+            )
+        return self
+
+    @model_validator(mode="after")
     def _validate_and_derive(self) -> Bundle:
         # Semantic-recall policies need a vector index; non-vector policies don't. The
         # need is read off the typed policy.
@@ -2126,7 +2390,7 @@ class Bundle(BaseModel):
                     f"measure name '{mname}' must be a valid identifier (it is read as m.{mname})"
                 )
         referenced: set[str] = set()
-        for obj in self.goal.resolved().values():
+        for obj in (self.goal.resolved() if self.goal is not None else {}).values():
             OBJECTIVE_CONDITION.refuse_unbound(obj.condition)
             referenced |= measure_refs(obj.condition)
         for cap in self.capabilities:
@@ -2401,7 +2665,7 @@ class Bundle(BaseModel):
                 f"audit.erasure {self.audit.erasure.value!r} has no runtime reader yet"
             )
         for cap in self.capabilities:
-            unread = [f for f in ("reference", "secret_ref") if getattr(cap, f) is not None]
+            unread = [f for f in ("reference",) if getattr(cap, f) is not None]
             if unread:
                 refused.append(
                     f"capability {cap.method!r} {'/'.join(unread)} has no runtime "
@@ -2422,5 +2686,39 @@ class Bundle(BaseModel):
             raise ValueError(
                 "refused at load -- declared but not honored by the runtime: "
                 + "; ".join(refused)
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _secret_namespaces_are_declared(self) -> Bundle:
+        # A bundle reads only the namespaces it declares (goal 12's rule): every vault
+        # pointer the bundle names is checked here, wherever it sits.
+        refs: dict[str, str | None] = {
+            "inference.secret_ref": self.inference.secret_ref,
+            "storage.secret_ref": self.storage.secret_ref,
+        }
+        for cap in self.capabilities:
+            refs[f"capability {cap.method!r} secret_ref"] = cap.secret_ref
+        for label, channel in self.notification_channels.items():
+            refs[f"notification_channels.{label}.secret_ref"] = channel.secret_ref
+        for adapter in self.adapters:
+            refs[f"adapter {adapter.name!r} auth.secret_ref"] = adapter.auth.secret_ref
+        declared = set(self.secrets.namespaces)
+        from ..secrets import namespace_for  # lazy: the secrets package imports contracts
+
+        if namespace_for(self.name) in declared:
+            raise ValueError(
+                f"`secrets.namespaces` lists {namespace_for(self.name)!r}, the namespace of this "
+                "agent's API caller tokens; a handler must never be handed token records"
+            )
+        stray = [
+            f"{field} {ref!r}"
+            for field, ref in refs.items()
+            if ref is not None and ref.removeprefix("vault://").split("/", 1)[0] not in declared
+        ]
+        if stray:
+            raise ValueError(
+                f"kind {self.kind.value!r}: {'; '.join(stray)} uses a namespace not listed "
+                f"in `secrets.namespaces` ({sorted(declared)}); declare it there"
             )
         return self

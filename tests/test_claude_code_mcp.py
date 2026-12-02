@@ -19,7 +19,7 @@ import pytest
 
 from .children_support import free_port
 from .claude_code_support import (  # noqa: F401  (the fixtures)
-    ADAPTER, PLUGIN, bare, dead_proxy_env, loom, mcp_here, mcp_session, needs_system_python, sink,
+    ADAPTER, ANY_TOKEN, PLUGIN, bare, dead_proxy_env, loom, mcp_here, mcp_session, needs_system_python, sink,
 )
 
 from .one_certificate import one_certificate  # noqa: F401  (a fixture)
@@ -44,21 +44,25 @@ SCHEMAS = {
     "loom_proposals": ((), {}),
     "loom_run_cycle": (("key",), {"key": "string"}),
     "loom_add_observations": (("adapter", "records"), {"adapter": "string", "records": "array"}),
+    "loom_open_conversation": ((), {}),
+    "loom_take_turn": (
+        ("conversation_id", "text"), {"conversation_id": "string", "text": "string", "refresh": "boolean"}),
+    "loom_read_turns": (("conversation_id",), {"conversation_id": "string", "after": "integer", "limit": "integer"}),
 }
-WRITES = {"loom_run_cycle", "loom_add_observations"}
+WRITES = {"loom_run_cycle", "loom_add_observations", "loom_open_conversation", "loom_take_turn"}
 RECORD = {"id": "mcp-1", "kind": "tool_use", "session_id": "mcp-sess", "at": "2026-10-17T10:00:00Z"}
 ODD = "a+b&c#d/e f=g%h?i"  # every character a URL gives a meaning to
 
 
 @pytest.fixture
 def mcp(loom):
-    with mcp_here(LOOM_URL=loom.base) as client:
+    with mcp_here(LOOM_TOKEN=loom.token, LOOM_URL=loom.base) as client:
         yield client
 
 
 @pytest.fixture
 def launched(loom):
-    with mcp_session(LOOM_URL=loom.base) as client:
+    with mcp_session(LOOM_TOKEN=loom.token, LOOM_URL=loom.base) as client:
         yield client
 
 
@@ -102,14 +106,14 @@ def test_reads_are_what_loom_serves(loom, launched):
 
     for tool, path in pairs:
         error, text = launched.call(tool)
-        assert not error and steady(path, json.loads(text)) == steady(path, httpx.get(f"{loom.base}{path}").json()), tool
+        assert not error and steady(path, json.loads(text)) == steady(path, loom.client.get(f"{loom.base}{path}").json()), tool
     assert json.loads(launched.call("loom_definition")[1])["name"] == "plugin-test-agent"
     error, text = launched.call("loom_report", name="events")
-    assert not error and no_clock(json.loads(text)) == no_clock(httpx.get(f"{loom.base}/reports/events").json())
+    assert not error and no_clock(json.loads(text)) == no_clock(loom.client.get(f"{loom.base}/reports/events").json())
 
 
 def test_signals_pass_their_filters(loom, mcp):
-    direct = httpx.get(f"{loom.base}/signals", params={"to": "nobody"}).json()
+    direct = loom.client.get(f"{loom.base}/signals", params={"to": "nobody"}).json()
 
     assert json.loads(mcp.call("loom_signals", to="nobody")[1]) == direct == []
     error, text = mcp.call("loom_signals", to="nobody", kind="signal.ack", acked=False, correlation_id="c1", limit=5)
@@ -119,21 +123,21 @@ def test_signals_pass_their_filters(loom, mcp):
 
 
 def test_run_cycle_starts_one(loom, mcp):
-    before = httpx.get(f"{loom.base}/cycles").json()["cycles"]
+    before = loom.client.get(f"{loom.base}/cycles").json()["cycles"]
 
     error, text = mcp.call("loom_run_cycle", key="plugin-k1")
     started = json.loads(text)
 
     assert not error and started["key"] == "plugin-k1" and started["error"] is None
-    cycles = httpx.get(f"{loom.base}/cycles").json()["cycles"]  # Loom's own account: the cycle ran
+    cycles = loom.client.get(f"{loom.base}/cycles").json()["cycles"]  # Loom's own account: the cycle ran
     assert len(cycles) == len(before) + 1 and cycles[0]["cycle_id"] == started["cycle_id"]
     assert json.loads(mcp.call("loom_run_cycle", key="plugin-k1")[1]) == started  # a resent key returns the first
-    assert len(httpx.get(f"{loom.base}/cycles").json()["cycles"]) == len(cycles)
+    assert len(loom.client.get(f"{loom.base}/cycles").json()["cycles"]) == len(cycles)
     one = json.loads(mcp.call("loom_cycle", cycle_id=started["cycle_id"])[1])
-    assert one == httpx.get(f"{loom.base}/cycles/{started['cycle_id']}").json()
+    assert one == loom.client.get(f"{loom.base}/cycles/{started['cycle_id']}").json()
     assert json.loads(mcp.call("loom_cycles")[1])["cycles"][0]["cycle_id"] == started["cycle_id"]
     status = json.loads(mcp.call("loom_status")[1])  # and the stored status reads back through the tool
-    assert status == httpx.get(f"{loom.base}/status").json()
+    assert status == loom.client.get(f"{loom.base}/status").json()
     assert [o["objective"] for o in status["objectives"]] == ["noop"]
 
 
@@ -146,7 +150,7 @@ def test_paging_walks_the_cycles(loom, mcp):
 
     assert len(first["cycles"]) == 1 and first["next_cursor"] and len(second["cycles"]) == 1
     assert second["cycles"][0]["cycle_id"] != first["cycles"][0]["cycle_id"]
-    assert second == httpx.get(f"{loom.base}/cycles", params={"limit": 1, "cursor": first["next_cursor"]}).json()
+    assert second == loom.client.get(f"{loom.base}/cycles", params={"limit": 1, "cursor": first["next_cursor"]}).json()
 
 
 def test_add_observations_stores_a_record(loom, mcp):
@@ -177,7 +181,7 @@ def test_paging_and_range_reach_loom(loom, mcp):
     assert sorted(seen) == ["range-1", "range-2", "range-3"]
     window = {"select": ["fields"], "filter": where, "start": "2026-03-01T00:00:02+00:00", "end": "2026-03-01T00:00:03+00:00"}
     through = json.loads(mcp.call("loom_observations", **window)[1])
-    assert through == httpx.get(f"{loom.base}/observations", params=window).json()
+    assert through == loom.client.get(f"{loom.base}/observations", params=window).json()
     assert 0 < len(through["rows"]) < 3  # the window narrowed it
 
 
@@ -219,7 +223,7 @@ def test_odd_characters_reach_loom(loom, mcp):
 
 
 def test_odd_characters_are_encoded():
-    with sink() as wire, mcp_here(LOOM_URL=wire.url) as client:
+    with sink() as wire, mcp_here(LOOM_TOKEN=ANY_TOKEN, LOOM_URL=wire.url) as client:
         client.call("loom_cycle", cycle_id=ODD)
         client.call("loom_observations", select=["id", ODD], filter=f"fields.s == '{ODD}'", start="2026-03-01T00:00:02+00:00")
 
@@ -243,7 +247,7 @@ def test_non_ascii_arguments_reach_loom(loom, mcp):
 
 def test_a_503_names_the_fix(bare):
     # No store yet: reads answer empty, and a command is Loom's 503 saying what to run (ADR 0005 §10).
-    with mcp_here(LOOM_URL=bare.base) as client:
+    with mcp_here(LOOM_TOKEN=bare.token, LOOM_URL=bare.base) as client:
         error, text = client.call("loom_run_cycle", key="k1")
         assert error and text.startswith("HTTP 503: ") and "python -m loom.core" in text
         error, text = client.call("loom_add_observations", adapter=ADAPTER, records=[RECORD])
@@ -257,7 +261,7 @@ def test_a_503_names_the_fix(bare):
 )
 def test_a_release_tool_is_refused(name):
     # Nothing listens at this address: a tool that went to Loom would answer "cannot reach", not refuse the name.
-    with mcp_here(LOOM_URL=f"http://127.0.0.1:{free_port()}") as client:
+    with mcp_here(LOOM_TOKEN=ANY_TOKEN, LOOM_URL=f"http://127.0.0.1:{free_port()}") as client:
         reply = client.ask("tools/call", {"name": name, "arguments": {"proposal_id": "p1", "actor": {"id": "x"}}})
 
     assert reply["error"]["code"] == -32602 and reply["error"]["message"] == f"unknown tool: {name}"
@@ -266,36 +270,38 @@ def test_a_release_tool_is_refused(name):
 def test_only_two_things_are_written():
     served = runpy.run_path(str(PLUGIN / "mcp" / "loom_mcp.py"))["TOOLS"]
 
-    assert {(m, p) for m, p, *_ in served.values() if m != "GET"} == {("POST", "/cycles"), ("POST", "/observations")}
+    assert {(m, p) for m, p, *_ in served.values() if m != "GET"} == {
+        ("POST", "/cycles"), ("POST", "/observations"), ("POST", "/conversations"), ("POST", "/conversations/{conversation_id}/turns"),
+    }
     assert not [n for n in served if any(w in n for w in ("approve", "reject", "release"))]
 
 
 @pytest.mark.parametrize("url", [None, ""], ids=["unset", "empty"])
 def test_no_loom_url_says_so(url):
     # `${LOOM_URL:-}` in `.mcp.json` hands an unset address over as an empty one.
-    with mcp_here(**({} if url is None else {"LOOM_URL": url})) as client:
+    with mcp_here(**({} if url is None else {"LOOM_TOKEN": ANY_TOKEN, "LOOM_URL": url})) as client:
         error, text = client.call("loom_status")
         tools = client.ask("tools/list")["result"]["tools"]
 
-    assert error and "LOOM_URL is not set" in text and {t["name"] for t in tools} == set(SCHEMAS)
+    assert error and "LOOM_URL" in text and "LOOM_TOKEN" in text and "must both be set" in text and {t["name"] for t in tools} == set(SCHEMAS)
 
 
 def test_loom_down_is_an_error_not_a_crash():
-    with mcp_session(LOOM_URL=f"http://127.0.0.1:{free_port()}") as client:
+    with mcp_session(LOOM_TOKEN=ANY_TOKEN, LOOM_URL=f"http://127.0.0.1:{free_port()}") as client:
         error, text = client.call("loom_status")
         assert error and text.startswith("cannot reach Loom at http://127.0.0.1:")
         assert client.ask("ping")["result"] == {}  # still serving
 
 
 def test_a_proxy_is_not_asked(loom):
-    with mcp_here(LOOM_URL=loom.base, **dead_proxy_env()) as client:  # Loom's address is explicit
+    with mcp_here(LOOM_TOKEN=loom.token, LOOM_URL=loom.base, **dead_proxy_env()) as client:  # Loom's address is explicit
         error, text = client.call("loom_health")
 
     assert not error and json.loads(text)["status"] == "ok"
 
 
 def test_a_long_call_does_not_block_a_ping():
-    with sink(delay=3) as slow, mcp_session(LOOM_URL=slow.url) as client:
+    with sink(delay=3) as slow, mcp_session(LOOM_TOKEN=ANY_TOKEN, LOOM_URL=slow.url) as client:
         call = client.send("tools/call", {"name": "loom_run_cycle", "arguments": {"key": "slow"}})
         ping = client.send("ping")
         started = time.monotonic()

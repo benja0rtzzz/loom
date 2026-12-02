@@ -77,7 +77,7 @@ async def test_run_nonzero_on_probe_failure(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)  # SqliteStorageBackend's default path is cwd-relative
     monkeypatch.setattr("loom.core.__main__.load_bundle", lambda path: _loadable_bundle())
     stub = _StubTransport(probe_error="codex-cli 0.1.0 found, 0.144.1+ required")
-    monkeypatch.setattr("loom.core.__main__.build_transport", lambda cfg: stub)
+    monkeypatch.setattr("loom.core.__main__.build_transport", lambda cfg, **_: stub)
 
     code = await _run(str(BUNDLE))
 
@@ -93,7 +93,7 @@ async def test_run_zero_when_probe_passes(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("loom.core.__main__.load_bundle", lambda path: _loadable_bundle())
     stub = _StubTransport()
-    monkeypatch.setattr("loom.core.__main__.build_transport", lambda cfg: stub)
+    monkeypatch.setattr("loom.core.__main__.build_transport", lambda cfg, **_: stub)
 
     code = await _run(str(BUNDLE))
 
@@ -110,6 +110,7 @@ def _secret_webhook_bundle():
     """`test_core_loop`'s two-channel 'flagged' bundle, its webhook carrying
     `secret_ref` — the shape the entrypoint used to leave unresolved."""
     return _delivery_bundle(
+        secrets={"namespaces": ["webhook"]},
         notification_channels={
             "console": NotificationChannel(transport=NotificationTransport.stdout),
             "ops": NotificationChannel(
@@ -129,7 +130,7 @@ def _wire_entrypoint(tmp_path, monkeypatch, handler) -> None:
     monkeypatch.setattr("loom.core.__main__.load_bundle", lambda path: _secret_webhook_bundle())
     monkeypatch.setattr(
         "loom.core.__main__.build_transport",
-        lambda cfg: _ScriptedTransport([json.dumps(_FLAG_EMISSION)]),
+        lambda cfg, **_: _ScriptedTransport([json.dumps(_FLAG_EMISSION)]),
     )
     real_run_cycle = loop.run_cycle
 
@@ -265,7 +266,7 @@ _PINNED = datetime(2026, 8, 13, 20, 0, 0, tzinfo=timezone.utc)
 async def test_run_threads_now(tmp_path, monkeypatch, call, now):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("loom.core.__main__.load_bundle", lambda path: _loadable_bundle())
-    monkeypatch.setattr("loom.core.__main__.build_transport", lambda cfg: _StubTransport())
+    monkeypatch.setattr("loom.core.__main__.build_transport", lambda cfg, **_: _StubTransport())
     seen = {}
 
     async def fake_run_cycle(*args, **kwargs):
@@ -284,7 +285,7 @@ async def test_heartbeat_actor_is_system(tmp_path, monkeypatch):
     # ADR 0003 §3: a heartbeat's actor is `system`; a condition reads it as `actor.kind`.
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("loom.core.__main__.load_bundle", lambda path: _loadable_bundle())
-    monkeypatch.setattr("loom.core.__main__.build_transport", lambda cfg: _StubTransport())
+    monkeypatch.setattr("loom.core.__main__.build_transport", lambda cfg, **_: _StubTransport())
     seen = {}
 
     async def fake_run_cycle(*args, **kwargs):
@@ -347,3 +348,13 @@ def test_main_refuses_bad_argv(capsys, argv, needles):
     assert "usage:" in err
     for needle in needles:
         assert needle in err
+
+
+def test_missing_model_key_warns_not_traces(tmp_path, capsys):
+    from loom.contracts import InferenceConfig
+    from loom.core.__main__ import _model_transport
+
+    bundle = type("B", (), {"inference": InferenceConfig(
+        provider="openai", model="m", endpoint="https://api.example.com/v1", secret_ref="vault://keys/missing")})()
+    assert _model_transport(bundle, "loom api") is None
+    assert "no transport available" in capsys.readouterr().err

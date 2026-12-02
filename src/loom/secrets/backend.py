@@ -9,6 +9,8 @@ same surface later without touching callers — additive, not a rewrite
 
 from __future__ import annotations
 
+import hashlib
+import re
 from abc import ABC, abstractmethod
 
 from ..errors import LoomError
@@ -31,3 +33,10 @@ class SecretBackend(ABC):
     def resolve(self, ref: str) -> str:
         """Return the credential material ``ref`` points to, or raise
         :class:`SecretResolutionError`."""
+
+
+def namespace_for(bundle_name: str) -> str:
+    """The secret namespace of one agent. Its name with each character the ref charset refuses
+    replaced by ``_``, and a hash of the exact name, so two names that map alike never share a store."""
+    readable = re.sub(r"[^A-Za-z0-9_-]", "_", bundle_name)
+    return f"{readable}-{hashlib.sha256(bundle_name.encode('utf-8')).hexdigest()[:12]}"

@@ -437,7 +437,7 @@ async def test_a_store_not_made_is_refused(folders, spoil):
 async def test_a_built_transport_is_closed(folders, monkeypatch, ends):
     store, work = folders
     built = Closing(reply(call("put", path="a", text="b")))
-    monkeypatch.setattr(run_module, "build_transport", lambda inference: built)
+    monkeypatch.setattr(run_module, "build_transport", lambda inference, **_: built)
     if ends == "refused":
         store.write_text("not a folder")
         with pytest.raises(DriveRefused):

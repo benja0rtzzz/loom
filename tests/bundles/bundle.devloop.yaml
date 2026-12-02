@@ -10,6 +10,7 @@
 # .loom/secrets/devloop/github-read. A decision for the maintainer waits in /proposals until they approve it there.
 name: devloop-goal-2
 schema_version: v1
+secrets: {namespaces: [devloop]}
 
 goal:
   objectives:

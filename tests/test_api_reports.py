@@ -13,9 +13,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from fastapi.testclient import TestClient
 
-from loom.api import create_app
 from loom.contracts import (
     Aggregation,
     Bundle,
@@ -25,7 +23,7 @@ from loom.contracts import (
 )
 from loom.storage import SqliteStorageBackend
 
-from .support import make_bundle
+from .support import make_bundle, signed_app, SignedInClient
 from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 
 NOW = datetime(2026, 7, 30, 12, 0, 0, tzinfo=timezone.utc)
@@ -45,8 +43,8 @@ def _client(measures: dict[str, MeasureSpec], envelopes: list[Envelope], tmp_pat
     backend = SqliteStorageBackend(bundle, base_dir=tmp_path, shared_across_threads=True)
     for e in envelopes:
         backend.write_envelope(e, OnConflict.update)
-    app = create_app(bundle, backend)
-    client = TestClient(app, base_url="http://127.0.0.1")
+    app = signed_app(bundle, backend)
+    client = SignedInClient(app, base_url="http://127.0.0.1")
     return client, backend
 
 

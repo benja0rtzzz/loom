@@ -114,15 +114,14 @@ id, source, type, timestamp, ingested_at, fields, tags, raw_ref
   - Cloud → that provider's native structured-output / tool-calling. The real
     axis here is **who controls the grammar**, not "grammar vs. not" — e.g.
     OpenAI's `native` mode is grammar-based under the hood too; only the
-    controlling party differs. Anthropic's `native` mode is a <8-month-old
-    beta as of this writing — treat it as less battle-tested than the others.
+    controlling party differs.
   - **Universal fallback** (provider supports neither) → prompt → parse →
     validate against schema → retry with the validation error.
   - **Validation is mandatory regardless of generation method.** Constrained
     decoding only *reduces retries*; it never replaces validation.
 
 ### The agent loop (run model)
-"When does an agent run?" has one answer: its **heartbeat**, `goal.evaluate_every`.
+"When does an agent run?": on its **heartbeat**, `goal.evaluate_every`. A goal-less agent has no heartbeat unless it declares `schedule`, whose timer runs a cycle that pulls and notifies, never the model; otherwise it runs only when driven: by a chat turn or on demand.
 Adapters *sense* in the background (their own triggers feed the observation log);
 the heartbeat is when the agent *thinks*. One iteration is **consume → evaluate →
 (maybe) propose**:

@@ -6,7 +6,7 @@
 // /proposals and POST /proposals/{id}/approve|reject (the uniform lifecycle
 // surface). Same-origin fetches/WS only — the page is served
 // beside the API (`loom.api.app.create_app`), so it never needs CORS and
-// the loopback Host-header gate already protects it.
+// the loopback Host-header gate already protects it. Calls carry the token in the URL fragment.
 //
 // Deliberately renders only the fields the wire shape actually carries --
 // `/definition`'s own view classes (`loom.api.definition`), never a guess at
@@ -21,10 +21,11 @@
 (function () {
   "use strict";
 
-  // The approving actor this page asserts (docs/instructions/security-model.md:
-  // "the approving actor is client-asserted" by design -- a human operating
-  // this page in a browser is exactly that claim).
-  const ACTOR = { id: "viewer", kind: "human", authenticated: true };
+  // The caller's bearer token, from the URL fragment (`/viewer/#token=...`): a fragment is never sent.
+  const TOKEN = new URLSearchParams(location.hash.slice(1)).get("token");
+  // Every API call goes through here, sending the token as a bearer header.
+  const api = (path, init = {}) =>
+    fetch(path, { ...init, headers: { Authorization: "Bearer " + TOKEN, ...init.headers } });
 
   // Bounds the feed's DOM growth for a long-running demo -- oldest cycle
   // cards are dropped, never the events inside a still-visible one.
@@ -139,7 +140,7 @@
 
   async function loadDefinition() {
     try {
-      const resp = await fetch("/definition");
+      const resp = await api("/definition");
       if (!resp.ok) return;
       const def = await resp.json();
       el.name.textContent = def.name;
@@ -332,7 +333,7 @@
   async function refreshPending() {
     let proposals;
     try {
-      const resp = await fetch("/proposals");
+      const resp = await api("/proposals");
       if (!resp.ok) return;
       proposals = await resp.json();
     } catch (err) {
@@ -355,13 +356,9 @@
     const buttons = li.querySelectorAll("button");
     buttons.forEach((b) => (b.disabled = true));
     try {
-      const resp = await fetch(
+      const resp = await api(
         "/proposals/" + encodeURIComponent(proposalId) + "/" + action,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ actor: ACTOR }),
-        }
+        { method: "POST" }
       );
       if (!resp.ok) {
         const detail = await resp.text();
@@ -382,7 +379,7 @@
 
   function connectStream() {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(proto + "//" + location.host + "/stream");
+    const ws = new WebSocket(proto + "//" + location.host + "/stream", ["loom.bearer", TOKEN]);
     ws.addEventListener("open", () => setStatus("live", "status-live"));
     ws.addEventListener("message", (ev) => {
       let msg;
@@ -401,6 +398,7 @@
     ws.addEventListener("error", () => ws.close());
   }
 
+  if (!TOKEN) return setStatus("no token: run `python -m loom.api.tokens issue <bundle> <caller-id>`, open /viewer/#token=<token>", "status-connecting");
   loadDefinition();
   refreshPending();
   setInterval(refreshPending, PENDING_POLL_MS);

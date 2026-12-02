@@ -144,7 +144,7 @@ def definition_view(bundle: Bundle) -> BundleDefinitionView:
         revision=bundle.revision,
         objectives={
             label: ObjectiveView(condition=o.condition, terminal=o.terminal, deadline=o.deadline)
-            for label, o in bundle.goal.resolved().items()
+            for label, o in (bundle.goal.resolved() if bundle.goal is not None else {}).items()
         },
         measures={
             name: MeasureView(

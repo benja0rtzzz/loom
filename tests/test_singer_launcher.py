@@ -654,7 +654,7 @@ async def test_run_m_core_singer_end_to_end(tmp_path, monkeypatch):
     )
     bundle = _bundle([config], name="singer-run-dod-test")
     monkeypatch.setattr("loom.core.__main__.load_bundle", lambda path: bundle)
-    monkeypatch.setattr("loom.core.__main__.build_transport", lambda cfg: _StubTransport())
+    monkeypatch.setattr("loom.core.__main__.build_transport", lambda cfg, **_: _StubTransport())
 
     code = await _run("unused-bundle-path.yaml")
 

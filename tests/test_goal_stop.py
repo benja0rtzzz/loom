@@ -93,7 +93,7 @@ _NONE, _NEEDED = (*_PUB, "--review", "none"), (*_PUB, "--review", "needed")
     ("a worker is running", [("U1", ())], None),
     ("only the maintainer left", [("U1", ("--status", "waiting-maintainer", "--blocked-on", "the merge"))], None),
     ("workers and the maintainer", [("U1", ()), ("U2", ("--status", "waiting-maintainer", "--blocked-on", "x"))], None),
-    ("a review is owed", [("U1", _NEEDED)], "continue: unit U1: its commit abc1234 is on the goal branch and needs a blind review"),
+    ("a review waits for the goal's end", [("U1", _NEEDED)], None),
     ("no review is owed", [("U1", _NONE)],
      "continue: unit U1: its commit abc1234 is on the goal branch and no review is owed: close it with `scripts/govlog.py unit close U1`"),
     ("a blocked unit", [("U1", ("--status", "blocked", "--blocked-on", "unit U2 landing"))],
@@ -115,14 +115,15 @@ def test_what_keeps_a_run_going(board, name, rows, says):
 # --- the flow: review, bounce, the landing, the demo (ADR 0015) ------------------------------------------------------
 
 
-def test_a_clean_review_lets_a_unit_close(board):
+def test_a_clean_review_lets_a_unit_close(board, tmp_path, monkeypatch):
     unit(board, "A1", *_NEEDED)
-    assert ("needs a blind review: run the judge, then record the outcome with `unit set A1 --review clean`, "
-            "or `--review bounced --status bounced`") in stop()["reason"]
+    assert stop() is None  # published, its review owed at the goal's end: no gh answer, nothing to say yet
+    gh_says(tmp_path, monkeypatch, issue_view=_TICKED)
+    assert "one blind review reads the critical parts, unit A1 (its commit abc1234)" in stop()["reason"]
     board.ok("unit", "set", "A1", "--review", "clean")
     assert "no review is owed: close it with `scripts/govlog.py unit close A1`" in stop(active=False)["reason"]
     board.ok("unit", "close", "A1")
-    assert stop() is None  # nothing is open; with no gh answer the goal has nothing to say
+    assert stop(active=False)["reason"].startswith(_REVIEW)  # all closed: the goal's own review and landing, as before
 
 
 def test_a_bounced_unit_is_respawned(board):
@@ -145,34 +146,41 @@ def judge(board, name: str, sha: str = "abc1234def", *extra: str, issue: str = "
     unit(board, name, "--status", "running", "--head-sha", sha, "--next", "reviewing", *extra, issue=issue)
 
 
-def test_a_running_reviewer_is_waited_for(board):
+def test_a_running_reviewer_is_waited_for(board, tmp_path, monkeypatch):
     unit(board, "A1", *_NEEDED)
-    assert "needs a blind review" in stop()["reason"]  # no reviewer: the governor's move
+    gh_says(tmp_path, monkeypatch, issue_view=_TICKED)
     judge(board, "judge-A1")
-    assert stop() is None  # its judge is reading the commit: nothing to do until the report
+    assert stop() is None  # its judge is reading the commit: an open unit of the goal holds the review until the report
     assert next(u for u in board.units() if u["unit"] == "judge-A1")["pr"] is None  # the reviewer needs no PR to be seen
     board.ok("unit", "drop", "judge-A1")
-    assert "needs a blind review" in stop()["reason"]  # the report is in: record the outcome
+    assert "one blind review reads the critical parts, unit A1" in stop()["reason"]  # the report is in: record the outcome
 
 
-def test_two_reviewers_one_finished(board):
+def test_two_reviewers_one_finished(board, tmp_path, monkeypatch):
     unit(board, "A1", *_NEEDED)
+    gh_says(tmp_path, monkeypatch, issue_view=_TICKED)
     judge(board, "judge-1")
     judge(board, "judge-2")
     board.ok("unit", "drop", "judge-1")
     assert stop() is None, "the second reviewer is still running"
     board.ok("unit", "drop", "judge-2")
-    assert "needs a blind review" in stop()["reason"]
+    assert "one blind review reads the critical parts, unit A1" in stop()["reason"]
 
 
 @pytest.mark.parametrize(("how", "sha", "issue"), [("another commit", "def5678", "214"), ("a silent reviewer", "abc1234def", "214"),
                                                    ("another goal's reviewer", "abc1234def", "300")])
-def test_only_a_live_reviewer_counts(board, how, sha, issue):
+def test_only_a_live_reviewer_counts(board, tmp_path, monkeypatch, how, sha, issue):
     unit(board, "A1", *_NEEDED)
+    gh_says(tmp_path, monkeypatch, issue_view=_TICKED)
     judge(board, "judge-A1", sha, issue=issue)
     if how == "a silent reviewer":
         board.sql("UPDATE units SET updated_at = ? WHERE unit = 'judge-A1'", (_LONG_AGO,))
-    assert stop()["reason"].startswith("continue: unit A1: its commit abc1234 is on the goal branch and needs a blind review")
+    if how == "a silent reviewer":
+        assert stop()["reason"].startswith("continue: unit judge-A1 has not checkpointed")
+    elif how == "another commit":
+        assert stop() is None  # a running unit of the goal holds its review
+    else:
+        assert "one blind review reads the critical parts, unit A1" in stop()["reason"]  # another goal's judge is not this goal's
 
 
 @pytest.mark.parametrize(("unit_sha", "judge_sha"), [("abc1234def56789012345678901234567890abcd", "abc1234"),

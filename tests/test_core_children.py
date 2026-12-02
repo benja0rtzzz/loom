@@ -36,7 +36,7 @@ from loom.core import compose
 from loom.core.compose import ChildBundleInvalid, compose_child, dry_spawn
 from loom.core import child as child_module
 from loom.core.runner import (
-    IN_PROCESS, LOCK_NAME, ForeignChild, InProcessRunner, Launch, ParentLink, ProcessRunner, Runner, RunnerError, Started,
+    IN_PROCESS, LOCK_NAME, ForeignChild, InProcessRunner, Launch, ProcessRunner, Runner, RunnerError, Started,
 )
 from loom.safety.executor import Executor
 from loom.safety.registry import Registry
@@ -81,7 +81,7 @@ class RecordingRunner(Runner):
         self.stopped.append(handle)
         return 0
 
-    def client(self, handle, api):
+    def client(self, handle, api, token):
         raise NotImplementedError("a recording runner has no Agent API")
 
 
@@ -649,7 +649,7 @@ async def test_in_process_runner_serves_a_child(rig):
             assert [o["status"] for o in handed["records"]] == ["stored"]
             cycle = await r.supervisor.start_cycle(spawned.instance, "k1", wait=20)
             assert cycle["finished"] and cycle["error"] is None  # the child's own cycle, over its own store
-            async with r.runner.client(r.open_rows()[0].handle, "http://127.0.0.1") as child:
+            async with r.runner.client(r.open_rows()[0].handle, "http://127.0.0.1", r.supervisor._child_token(spawned.instance)) as child:
                 seen = (await child.get("/observations", params={"select": ["type"]})).json()
             assert [row["type"] for row in seen["rows"]] == ["task"]
             assert len(replies) == 1  # the unmet `idle` made the child reason
@@ -865,14 +865,14 @@ async def test_several_push_adapters_need_a_name(rig, tmp_path):
     assert runner.launches == []  # a refused request starts nothing
 
     await r.supervisor.spawn("worker", report_adapter="alerts")
-    assert runner.launches[0].parent == ParentLink(api="http://127.0.0.1:9", adapter="alerts")
+    assert runner.launches[0].parent.model_dump(exclude={"token"}) == {"api": "http://127.0.0.1:9", "adapter": "alerts"}
 
 
 async def test_one_push_adapter_is_the_default(rig, tmp_path):
     runner = RecordingRunner()
     r = rig(runner=runner, supervision=Supervision(base_dir=tmp_path / "conf", runner=runner, self_api="http://127.0.0.1:9"))
     await r.supervisor.spawn("worker")
-    assert runner.launches[0].parent == ParentLink(api="http://127.0.0.1:9", adapter="results")
+    assert runner.launches[0].parent.model_dump(exclude={"token"}) == {"api": "http://127.0.0.1:9", "adapter": "results"}
 
 
 async def test_a_busy_child_defers_a_second_cycle(rig):
@@ -1067,7 +1067,7 @@ async def test_a_child_is_found_by_its_lock(tmp_path):
         with pytest.raises(RunnerError, match="another process"):
             await InProcessRunner().stop(started.handle)
         with pytest.raises(RunnerError, match="not running here"):
-            InProcessRunner().client(started.handle, started.api)
+            InProcessRunner().client(started.handle, started.api, "parent.token")
     finally:
         assert await runner.stop(started.handle) == 0
     assert not await runner.alive(started.handle) and await runner.stop(started.handle) is None  # stopped once, and as often as asked
@@ -1107,9 +1107,9 @@ async def test_a_parent_is_reached_by_runner(tmp_path):
     runner = InProcessRunner()
     started = await runner.start(_launch_of(tmp_path), workdir=tmp_path / "w")
     try:
-        async with runner.parent_client(started.api) as client:
+        async with runner.parent_client(started.api, "parent.token") as client:
             assert (await client.get("/health")).status_code == 200  # the child's own Agent API, with no socket
-        async with runner.parent_client("http://127.0.0.1:9") as client:
+        async with runner.parent_client("http://127.0.0.1:9", "parent.token") as client:
             assert client.base_url.host == "127.0.0.1" and client.base_url.port == 9  # an address no child holds is just an address
     finally:
         await runner.stop(started.handle)
@@ -1357,7 +1357,7 @@ async def test_a_restart_keeps_parent_and_depth(rig, tmp_path):
     r = _keeper_parent(tmp_path, rig, first, "http://127.0.0.1:9")
     kept = await r.supervisor.spawn("keeper", tag="desk")
     [original] = first.launches
-    assert original.depth_remaining == 2 and original.parent == ParentLink(api="http://127.0.0.1:9", adapter="results")
+    assert original.depth_remaining == 2 and original.parent.model_dump(exclude={"token"}) == {"api": "http://127.0.0.1:9", "adapter": "results"}
     for row in r.open_rows():
         await first.stop(row.handle)  # the process ends
     second = _Launches()
@@ -1368,7 +1368,7 @@ async def test_a_restart_keeps_parent_and_depth(rig, tmp_path):
     [restarted] = second.launches
     assert (restarted.instance, restarted.alias) == (kept.instance, "keeper")
     assert restarted.depth_remaining == 2  # the generations it may still spawn are not reset
-    assert restarted.parent == ParentLink(api="http://127.0.0.1:19", adapter="results")  # and it reports to the parent that runs now
+    assert restarted.parent.model_dump(exclude={"token"}) == {"api": "http://127.0.0.1:19", "adapter": "results"}  # and it reports to the parent that runs now
     await again.reap(kept.instance)
 
 

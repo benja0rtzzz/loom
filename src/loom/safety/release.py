@@ -37,6 +37,8 @@ __all__ = [
     "PendingProposal",
     "ReleaseResult",
     "UnknownProposal",
+    "NotAnApprover",
+    "require_approver",
     "ProposalNotReleasable",
     "list_pending",
     "approve",
@@ -81,6 +83,23 @@ class ProposalNotReleasable(LoomError):
     an approval after rejection), or still mid-flight with no `GateDecision` yet
     to act on. Asserts ledger state, never in-memory state (two approvals
     of one proposal must be impossible)."""
+
+
+class NotAnApprover(LoomError):
+    """The caller holds none of the roles the held capability's `approvers` names: nothing was released."""
+
+
+def require_approver(registry: Registry, model_output: dict[str, Any] | None, *, actor: Principal) -> None:
+    """Refuse a release by a caller outside the capability's `approvers`; an empty `approvers` keeps today's
+    rule (any signed-in caller). A proposal whose recorded `model_output` is missing names no capability to
+    check against, so it is refused rather than passed (`approve` and `reject` call this for every caller)."""
+    if model_output is None:
+        raise NotAnApprover(f"{actor.id!r} cannot be checked against the approvers: the proposal records no method")
+    capability = registry.capability(ActionProposal.model_validate(model_output).method)
+    if capability is not None and capability.approvers and not set(actor.roles) & set(capability.approvers):
+        raise NotAnApprover(
+            f"{actor.id!r} holds none of the roles {capability.approvers} that may release {capability.method!r}"
+        )
 
 
 @dataclass(frozen=True)
@@ -185,7 +204,8 @@ async def reject(
     regardless of whether the gate's condition still holds (rejecting one by
     proposal id, after which it never executes)."""
     async with _RELEASE_LOCK:
-        context_ref, cycle_id, _params = _require_parked(storage, proposal_id)
+        context_ref, cycle_id, model_output = _require_parked(storage, proposal_id)
+        require_approver(executor._registry, model_output, actor=actor)  # the registry the executor runs against
         executor._write(
             proposal_id,
             CheckpointStage.failed,
@@ -227,6 +247,7 @@ async def approve(
         raise ValueError("now must be timezone-aware (measure windows anchor on UTC)")
     async with _RELEASE_LOCK:
         context_ref, cycle_id, model_output = _require_parked(storage, proposal_id)
+        require_approver(registry, model_output, actor=actor)
         proposal = ActionProposal.model_validate(model_output)
         released_by = {"released_by": actor.model_dump(mode="json"), "release_action": "approve"}
 

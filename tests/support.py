@@ -24,6 +24,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from loom.api import create_app
+from loom.api.tokens import TokenCheck, issue, namespace_for
+from loom.secrets import DEFAULT_SECRETS_DIR, FileSecretBackend, SecretResolutionError
 from loom.contracts import (
     ActionProposal,
     ApprovalMode,
@@ -209,10 +211,82 @@ def read_only_storage(bundle, tmp_path):
     writer.close()
 
 
+SIGNIN_CALLER = "tester"
+
+
+class MemorySecrets:
+    """A secret store in memory, with the surface `TokenCheck` reads and `issue` writes (the
+    `FileSecretBackend` methods), so a test's app needs no folder."""
+
+    def __init__(self) -> None:
+        self._values: dict[str, str] = {}
+
+    def resolve(self, ref: str) -> str:
+        try:
+            return self._values[ref]
+        except KeyError:
+            raise SecretResolutionError(f"no secret stored at {ref!r}") from None
+
+    def put(self, ref: str, value: str) -> None:
+        self._values[ref] = value
+
+    def names(self, namespace: str) -> list[str]:
+        prefix = f"vault://{namespace}/"
+        return sorted(ref.removeprefix(prefix) for ref in self._values if ref.startswith(prefix))
+
+    def remove(self, ref: str) -> bool:
+        return self._values.pop(ref, None) is not None
+
+
+def signin(bundle: Bundle, backend: MemorySecrets | None = None) -> tuple[TokenCheck, dict[str, str]]:
+    """A token check over a fresh in-memory store (or `backend`, the store the app's supervisor writes its
+    children's tokens to), with one service caller `SIGNIN_CALLER` issued, and the headers that send its token."""
+    backend = MemorySecrets() if backend is None else backend
+    namespace = namespace_for(bundle.name)
+    token = issue(backend, namespace, SIGNIN_CALLER)
+    return TokenCheck(backend, namespace), {"Authorization": f"Bearer {token}"}
+
+
+def issue_on_disk(bundle: Bundle, root) -> dict[str, str]:
+    """Issue `SIGNIN_CALLER`'s token into the secret store `python -m loom.api` reads from the working
+    folder `root` (the caller changes into it), and return the headers that send it."""
+    store = FileSecretBackend(Path(root) / DEFAULT_SECRETS_DIR)
+    token = issue(store, namespace_for(bundle.name), SIGNIN_CALLER)
+    return {"Authorization": f"Bearer {token}"}
+
+
+def signed_app(bundle: Bundle, storage, **kwargs):
+    """`create_app` signed in as `SIGNIN_CALLER`: the app keeps the headers that send its token in
+    `app.state.test_headers`, which `SignedInClient` sends on every call, and the store its callers are
+    checked in as `app.state.test_secrets`, the one a supervisor of its children is given (`Supervision.secrets`)."""
+    backend = MemorySecrets()
+    check, headers = signin(bundle, backend)
+    app = create_app(bundle, storage, signin=check, **kwargs)
+    app.state.test_headers = headers
+    app.state.test_secrets = backend
+    return app
+
+
+class SignedInClient(TestClient):
+    """A `TestClient` that signs in as the app it was built on: its HTTP calls send the token
+    (`api/tokens.py`), and so does each WebSocket, offered as the viewer does
+    (`clients/viewer/app.js`): subprotocols ``["loom.bearer", <token>]``."""
+
+    def __init__(self, app, *args, **kwargs):
+        headers = {**(getattr(app.state, "test_headers", None) or {}), **kwargs.pop("headers", {})}
+        super().__init__(app, *args, headers=headers, **kwargs)
+
+    def websocket_connect(self, url, subprotocols=None, **kwargs):
+        authorization = self.headers.get("Authorization")
+        if subprotocols is None and authorization is not None:
+            subprotocols = ["loom.bearer", authorization.removeprefix("Bearer ")]
+        return super().websocket_connect(url, subprotocols=subprotocols, **kwargs)
+
+
 @pytest.fixture
 def client(bundle, storage):
-    """The app `python -m loom.api` serves, over the shared store."""
-    with TestClient(create_app(bundle, storage), base_url="http://127.0.0.1") as c:
+    """The app `python -m loom.api` serves, over the shared store, signed in as `SIGNIN_CALLER`."""
+    with SignedInClient(signed_app(bundle, storage), base_url="http://127.0.0.1") as c:
         yield c
 
 
@@ -223,13 +297,12 @@ def reader_client(bundle, read_only_storage):
     reader closes at teardown."""
     _writer, folder = read_only_storage
     readers = []
-
     def make() -> TestClient:
         reader = SqliteStorageBackend(
             bundle, base_dir=folder, read_only=True, shared_across_threads=True
         )
         readers.append(reader)
-        client = TestClient(create_app(bundle, reader), base_url="http://127.0.0.1")
+        client = SignedInClient(signed_app(bundle, reader), base_url="http://127.0.0.1")
         client.reader = reader
         return client
 

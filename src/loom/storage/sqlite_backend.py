@@ -51,12 +51,15 @@ from .backend import (
     ObservationQueryError,
     ObservationTally,
     StorageBackend,
+    SessionOwner,
     StorageFull,
     session_after,
 )
 from . import add_lock, cycle_lock
 from .margin import compute_margin
 from .records import (
+    CONVERSATION_STATES,
+    ConversationState,
     ChildExit,
     CycleCommandRecord,
     CycleRecord,
@@ -73,6 +76,7 @@ from .records import (
     StatsRow,
     StatusRecord,
     TerminalState,
+    TurnRecord,
 )
 from .rollup import RollupPlan, RollupState, compact_observations, compile_row_predicate, describe_rollup, row_matches
 
@@ -118,7 +122,14 @@ _TOMBSTONE_MIN_FLOOR = timedelta(days=1)
 # last changed), and the `kept_session` table: the session a bundle's model calls keep.
 # 12 = observations gain `unextracted_reason` (the closed reason beside each held field's text), and
 # `cycle_commands` gain `error_kind`/`error_type`/`summary` (how a command ended, kept for a resend).
-_STORE_VERSION = 12
+# 13 = the `conversations` and `turns` tables (`core.chat`) -- brand-new tables, so no step of their
+# own (`bootstrap` creates them on every store); this records the version bump.
+# 14 = the `turn_journal` table: one row per turn appended, in append order, the store-wide cursor
+# the stream tails turns by (`turns` alone has no such order). Brand-new too, so no step of its own.
+# 15 = the `conversation_session` table, one kept session per conversation -- brand-new, so no step of its own.
+# 16 = `conversations` gain channel/customer/state/operator/last_turn_at/closed_at/deleted_at (ALTERs), and
+# `turns.role` also admits `operator`: a CHECK cannot be altered, so the table is rebuilt (the migration's one DROP).
+_STORE_VERSION = 16
 
 # The closed `select` vocabulary: the envelope's own
 # columns (including the raw `fields` JSON blob, selectable whole) plus any
@@ -366,6 +377,71 @@ CREATE TABLE IF NOT EXISTS objective_state (
 );
 """
 
+# A conversation a customer and the agent hold (`core.chat`), append-only: a row opened once, by the
+# actor that opened it. The turns are its own table, below.
+_CONVERSATIONS_DDL = """
+CREATE TABLE IF NOT EXISTS conversations (
+    id TEXT PRIMARY KEY,
+    opened_at TEXT NOT NULL,
+    opened_by TEXT NOT NULL,
+    channel TEXT,
+    customer TEXT,
+    state TEXT NOT NULL DEFAULT 'agent' CHECK (state IN ('agent', 'waiting', 'operator')),
+    operator TEXT,
+    last_turn_at TEXT,
+    closed_at TEXT,
+    deleted_at TEXT
+);
+"""
+
+# The columns version 16 adds to a `conversations` table an older store already has, as `ALTER` text.
+_CONVERSATION_COLUMNS_V16 = (
+    ("channel", "TEXT"),
+    ("customer", "TEXT"),
+    ("state", "TEXT NOT NULL DEFAULT 'agent' CHECK (state IN ('agent', 'waiting', 'operator'))"),
+    ("operator", "TEXT"),
+    ("last_turn_at", "TEXT"),
+    ("closed_at", "TEXT"),
+    ("deleted_at", "TEXT"),
+)
+
+# The index on those columns, created on every open after `_migrate` (an old store has no such column until
+# its step has run): a customer's open conversation and their turn count are a SEARCH, not a SCAN. It is the
+# only one: the idle sweep and an erasure read the small `conversations` and a journal once, and each index
+# adds a page-sized step to a fresh store against the retention fixture's byte cap.
+_CONVERSATION_INDEXES_DDL = """
+CREATE INDEX IF NOT EXISTS idx_conversations_customer ON conversations(channel, customer, opened_at);
+"""
+
+# Every turn appended, in append order: `id` is the store-wide cursor (AUTOINCREMENT, never reused), and
+# the row names the turn it journals by `(conversation_id, seq)`. Written in the turn's own transaction.
+_TURN_JOURNAL_DDL = """
+CREATE TABLE IF NOT EXISTS turn_journal (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id TEXT NOT NULL,
+    seq INTEGER NOT NULL
+);
+"""
+
+# One turn of a conversation, `seq` counting from 1 per conversation (the primary key makes
+# "one seq per conversation" unspellable to break). `role` is a closed vocabulary; `error` is set
+# only on an agent turn that gave no reply (the CHECK-free kind string, `ErrorKind`). Written by
+# `append_turn`'s single INSERT ... SELECT, so the seq and the row commit together.
+_TURNS_DDL = """
+CREATE TABLE IF NOT EXISTS turns (
+    conversation_id TEXT NOT NULL REFERENCES conversations(id),
+    seq INTEGER NOT NULL CHECK (seq >= 1),
+    turn_id TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('customer', 'agent', 'event', 'operator')),
+    text TEXT NOT NULL,
+    output TEXT,
+    actions TEXT,
+    error TEXT,
+    ts TEXT NOT NULL,
+    PRIMARY KEY (conversation_id, seq)
+) WITHOUT ROWID;
+"""
+
 # The session a bundle's model calls keep (`inference.session: keep`): one row, kept up to date in
 # the transaction of each `inferred` ledger row that names a session (`session_after`); a NULL `id`
 # says the last one was found gone. It is a row of its own, not read off the ledger, because
@@ -379,6 +455,21 @@ CREATE TABLE IF NOT EXISTS kept_session (
     cycle TEXT,
     failures INTEGER NOT NULL DEFAULT 0 CHECK (failures >= 0)
 );
+"""
+
+# The session one conversation's turns keep (`core.chat`): one row per conversation, folded in the
+# transaction of each ledger row a turn writes under it (`SessionOwner`), with the bundle revision it
+# began under. A NULL `id` says the last one was found gone, as in `kept_session`.
+_CONVERSATION_SESSION_DDL = """
+CREATE TABLE IF NOT EXISTS conversation_session (
+    conversation_id TEXT PRIMARY KEY,
+    id TEXT,
+    replied_at TEXT,
+    replied_cycle TEXT,
+    cycle TEXT,
+    failures INTEGER NOT NULL DEFAULT 0 CHECK (failures >= 0),
+    revision TEXT
+) WITHOUT ROWID;
 """
 
 # The children a parent spawned (`core.children`), one row per spawn, in the parent's own
@@ -562,6 +653,26 @@ def _same_content(stored: sqlite3.Row, new: Envelope, timestamp: str, fields: st
     )
 
 
+def _turn_of(r: sqlite3.Row) -> TurnRecord:
+    """One `turns` row as its record: the JSON columns decoded, the timestamp read back."""
+    return TurnRecord(
+        conversation_id=r["conversation_id"], seq=r["seq"], turn_id=r["turn_id"], role=r["role"],
+        text=r["text"],
+        output=json.loads(r["output"]) if r["output"] is not None else None,
+        actions=json.loads(r["actions"]) if r["actions"] is not None else None,
+        error=r["error"], ts=from_utc_iso(r["ts"]),
+    )
+
+
+def _kept_from_row(row: sqlite3.Row | None) -> KeptSession | None:
+    """A kept-session row as `KeptSession`; a row with no id (its session found gone) is no session."""
+    if row is None or row["id"] is None:
+        return None
+    replied_at = from_utc_iso(row["replied_at"]) if row["replied_at"] is not None else None
+    revision = row["revision"] if "revision" in row.keys() else None
+    return KeptSession(row["id"], replied_at, row["replied_cycle"], row["cycle"], row["failures"], revision)
+
+
 class SqliteStorageBackend(StorageBackend):
     """stdlib-``sqlite3`` reference implementation — one file per bundle."""
 
@@ -677,6 +788,10 @@ class SqliteStorageBackend(StorageBackend):
         self._conn.executescript(_CYCLE_COMMANDS_DDL)
         self._conn.executescript(_OBJECTIVE_STATE_DDL)
         self._conn.executescript(_KEPT_SESSION_DDL)
+        self._conn.executescript(_CONVERSATION_SESSION_DDL)
+        self._conn.executescript(_CONVERSATIONS_DDL)
+        self._conn.executescript(_TURNS_DDL)
+        self._conn.executescript(_TURN_JOURNAL_DDL)
         self._conn.executescript(_CHILD_LINEAGE_DDL)
         self._conn.executescript(_GENERATED_COLUMNS_META_DDL)
         self._conn.executescript(_ROLLUP_STATE_DDL)
@@ -707,6 +822,7 @@ class SqliteStorageBackend(StorageBackend):
             "CREATE INDEX IF NOT EXISTS idx_observations_cycle ON observations(cycle_id);"
             "CREATE INDEX IF NOT EXISTS idx_status_history_cycle ON status_history(cycle_id);"
             f"{audit_ledger.CYCLE_INDEX_DDL};"
+            f"{_CONVERSATION_INDEXES_DDL}"
         )
         self._conn.commit()
         self._reconcile_generated_columns(bundle.measures)
@@ -792,12 +908,38 @@ class SqliteStorageBackend(StorageBackend):
                 self._add_column_if_absent("observations", "unextracted_reason", "TEXT NOT NULL DEFAULT '{}'")
                 for column in ("error_kind", "error_type", "summary"):
                     self._add_column_if_absent("cycle_commands", column, "TEXT")
+            if version < 16:
+                for column, sql_type in _CONVERSATION_COLUMNS_V16:
+                    self._add_column_if_absent("conversations", column, sql_type)
+                self._rebuild_turns_for_operator()
+                # a conversation with turns is as idle as its newest turn, never as old as its opening
+                self._conn.execute(
+                    "UPDATE conversations SET last_turn_at = "
+                    "(SELECT MAX(ts) FROM turns WHERE turns.conversation_id = conversations.id) "
+                    "WHERE last_turn_at IS NULL"
+                )
             if version < _STORE_VERSION:
                 self._conn.execute(f"PRAGMA user_version = {_STORE_VERSION}")
             self._conn.commit()
         except BaseException:
             self._conn.rollback()
             raise
+
+    def _rebuild_turns_for_operator(self) -> None:
+        """Widen `turns.role` to admit `operator`: create the new table, copy every row, drop the old one,
+        rename. Runs inside `_migrate`'s transaction, so a failure leaves the old table whole. Skipped
+        when the stored DDL already admits the role (a store `bootstrap` just made)."""
+        (ddl,) = self._conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'turns'").fetchone()
+        if "'operator'" in ddl:
+            return
+        self._conn.execute("DROP TABLE IF EXISTS turns_v16")
+        self._conn.execute(_TURNS_DDL.replace("CREATE TABLE IF NOT EXISTS turns", "CREATE TABLE turns_v16"))
+        self._conn.execute(
+            "INSERT INTO turns_v16 (conversation_id, seq, turn_id, role, text, output, actions, error, ts) "
+            "SELECT conversation_id, seq, turn_id, role, text, output, actions, error, ts FROM turns"
+        )
+        self._conn.execute("DROP TABLE turns")
+        self._conn.execute("ALTER TABLE turns_v16 RENAME TO turns")
 
     def _add_column_if_absent(self, table: str, column: str, sql_type: str) -> None:
         """A nullable ``ALTER TABLE ADD COLUMN``, skipped when ``column``
@@ -1448,42 +1590,250 @@ class SqliteStorageBackend(StorageBackend):
 
     # --- audit ledger (append-only) -----------------------------------------------
 
-    def _insert_audit(self, entry: audit_ledger.AuditEntry) -> int:
+    def _insert_audit(self, entry: audit_ledger.AuditEntry, owner: SessionOwner | None = None) -> int:
         """The ``audit_ledger`` INSERT alone, uncommitted -- shared by
         `write_audit` (commits immediately) and `write_model_call` (commits
         once, together with its transcript insert, ADR 0013 §8)."""
         cur = self._conn.execute(audit_ledger.INSERT_SQL, audit_ledger.entry_params(entry))
         assert cur.lastrowid is not None
         if entry.gen_ai_conversation_id is not None:
-            self._keep_session(entry)
+            self._keep_session(entry, owner)
         return cur.lastrowid
+
+    def open_conversation(
+        self,
+        conversation_id: str,
+        *,
+        opened_at: datetime,
+        opened_by: str,
+        channel: str | None = None,
+        customer: str | None = None,
+    ) -> None:
+        try:
+            self._conn.execute(
+                "INSERT INTO conversations (id, opened_at, opened_by, channel, customer) VALUES (?, ?, ?, ?, ?)",
+                (conversation_id, to_utc_iso(opened_at), opened_by, channel, customer),
+            )
+        except sqlite3.IntegrityError as exc:
+            self._conn.rollback()
+            raise ValueError(f"conversation {conversation_id!r} is already open") from exc
+        self._conn.commit()
+
+    def find_open_conversation(self, channel: str, customer: str) -> str | None:
+        row = self._conn.execute(
+            "SELECT id FROM conversations WHERE channel = ? AND customer = ? "
+            "AND closed_at IS NULL AND deleted_at IS NULL ORDER BY opened_at DESC, rowid DESC LIMIT 1",
+            (channel, customer),
+        ).fetchone()
+        return str(row[0]) if row is not None else None
+
+    def close_conversation(self, conversation_id: str, at: datetime) -> None:
+        cur = self._conn.execute(
+            "UPDATE conversations SET closed_at = COALESCE(closed_at, ?) WHERE id = ?",
+            (to_utc_iso(at), conversation_id),
+        )
+        if cur.rowcount == 0:
+            self._conn.rollback()
+            raise ValueError(f"conversation {conversation_id!r} is not open")
+        self._conn.commit()
+
+    def conversation_state(self, conversation_id: str) -> ConversationState | None:
+        row = self._conn.execute(
+            "SELECT state, operator, closed_at, deleted_at FROM conversations WHERE id = ?", (conversation_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        return ConversationState(
+            state=row["state"], operator=row["operator"],
+            closed_at=from_utc_iso(row["closed_at"]) if row["closed_at"] is not None else None,
+            deleted_at=from_utc_iso(row["deleted_at"]) if row["deleted_at"] is not None else None,
+        )
+
+    def set_conversation_state(
+        self, conversation_id: str, *, expect: str, state: str, operator: str | None,
+        expect_operator: str | None = None,
+    ) -> bool:
+        # One UPDATE guarded by the state read in its own WHERE: SQLite serialises writers, so of two
+        # callers that expect the same state exactly one matches a row.
+        if state not in CONVERSATION_STATES:
+            raise ValueError(f"unknown conversation state {state!r}")
+        guard, held_by = ("", ()) if expect_operator is None else (" AND operator = ?", (expect_operator,))
+        cur = self._conn.execute(
+            f"UPDATE conversations SET state = ?, operator = ? WHERE id = ? AND state = ?{guard}",
+            (state, operator, conversation_id, expect, *held_by),
+        )
+        self._conn.commit()
+        return cur.rowcount == 1
+
+    def count_customer_turns(self, channel: str, customer: str, since: datetime) -> int:
+        (n,) = self._conn.execute(
+            "SELECT COUNT(*) FROM conversations c JOIN turns t ON t.conversation_id = c.id "
+            "WHERE c.channel = ? AND c.customer = ? AND t.role = 'customer' AND t.ts >= ?",
+            (channel, customer, to_utc_iso(since)),
+        ).fetchone()
+        return int(n)
+
+    def idle_conversations(self, before: datetime, *, limit: int = 500) -> list[str]:
+        rows = self._conn.execute(
+            "SELECT id FROM conversations WHERE closed_at IS NULL AND deleted_at IS NULL "
+            "AND COALESCE(last_turn_at, opened_at) < ? ORDER BY COALESCE(last_turn_at, opened_at), rowid LIMIT ?",
+            (to_utc_iso(before), limit),
+        ).fetchall()
+        return [str(r[0]) for r in rows]
+
+    def closed_conversations(self, before: datetime, *, limit: int = 500) -> list[str]:
+        rows = self._conn.execute(
+            "SELECT id FROM conversations WHERE closed_at IS NOT NULL AND deleted_at IS NULL "
+            "AND COALESCE(last_turn_at, opened_at) < ? ORDER BY COALESCE(last_turn_at, opened_at), rowid LIMIT ?",
+            (to_utc_iso(before), limit),
+        ).fetchall()
+        return [str(r[0]) for r in rows]
+
+    def delete_conversation_text(self, conversation_id: str, at: datetime) -> None:
+        # One transaction: the text, its journal and the kept session go together; `audit_ledger` is
+        # never touched (the ledger outlives a conversation's text), but its transcripts go with the text.
+        cur = self._conn.execute(
+            "UPDATE conversations SET deleted_at = COALESCE(deleted_at, ?) WHERE id = ?",
+            (to_utc_iso(at), conversation_id),
+        )
+        if cur.rowcount == 0:
+            self._conn.rollback()
+            raise ValueError(f"conversation {conversation_id!r} is not open")
+        # A turn's model calls are ledgered under its turn id as `cycle_id` (indexed); their transcripts
+        # (keyed by `ledger_id`, indexed) hold the customer's words. Found before the turns go.
+        self._conn.execute(
+            "DELETE FROM model_call_transcripts WHERE ledger_id IN (SELECT id FROM audit_ledger WHERE cycle_id IN "
+            "(SELECT turn_id FROM turns WHERE conversation_id = ?))",
+            (conversation_id,),
+        )
+        self._conn.execute("DELETE FROM turns WHERE conversation_id = ?", (conversation_id,))
+        self._conn.execute("DELETE FROM turn_journal WHERE conversation_id = ?", (conversation_id,))
+        self._conn.execute("DELETE FROM conversation_session WHERE conversation_id = ?", (conversation_id,))
+        self._conn.commit()
+
+    def conversation_exists(self, conversation_id: str) -> bool:
+        return self._conn.execute(
+            "SELECT 1 FROM conversations WHERE id = ?", (conversation_id,)
+        ).fetchone() is not None
+
+    def append_turn(
+        self,
+        conversation_id: str,
+        *,
+        turn_id: str,
+        role: str,
+        text: str,
+        ts: datetime,
+        output: dict[str, Any] | None = None,
+        actions: list[dict[str, Any]] | None = None,
+        error: str | None = None,
+    ) -> int:
+        # One statement: the seq is the conversation's next, read and written in the same
+        # transaction, and a missing conversation selects no row (the rowcount says so).
+        cur = self._conn.execute(
+            "INSERT INTO turns (conversation_id, seq, turn_id, role, text, output, actions, error, ts) "
+            "SELECT c.id, COALESCE((SELECT MAX(seq) FROM turns WHERE conversation_id = c.id), 0) + 1, "
+            "?, ?, ?, ?, ?, ?, ? FROM conversations c WHERE c.id = ? "
+            "RETURNING seq",
+            (
+                turn_id, role, text,
+                json.dumps(output, sort_keys=True) if output is not None else None,
+                json.dumps(actions, sort_keys=True) if actions is not None else None,
+                error, to_utc_iso(ts), conversation_id,
+            ),
+        )
+        row = cur.fetchone()
+        if row is None:
+            self._conn.rollback()
+            raise ValueError(f"conversation {conversation_id!r} is not open")
+        seq = int(row[0])
+        self._conn.execute(
+            "INSERT INTO turn_journal (conversation_id, seq) VALUES (?, ?)", (conversation_id, seq)
+        )
+        self._conn.execute(
+            "UPDATE conversations SET last_turn_at = ? WHERE id = ?", (to_utc_iso(ts), conversation_id)
+        )
+        self._conn.commit()
+        return seq
+
+    def conversation_of_turn(self, turn_id: str) -> str | None:
+        row = self._conn.execute(
+            "SELECT conversation_id FROM turns WHERE turn_id = ? LIMIT 1", (turn_id,)
+        ).fetchone()
+        return str(row[0]) if row is not None else None
+
+    def read_turns(self, conversation_id: str, *, after_seq: int = 0, limit: int | None = None) -> list[TurnRecord]:
+        sql = (
+            "SELECT conversation_id, seq, turn_id, role, text, output, actions, error, ts FROM turns "
+            "WHERE conversation_id = ? AND seq > ? ORDER BY seq"
+        )
+        params: list[Any] = [conversation_id, after_seq]
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
+        rows = self._conn.execute(sql, params).fetchall()
+        return [_turn_of(r) for r in rows]
+
+    def latest_turn_cursor(self) -> int | None:
+        (max_id,) = self._conn.execute("SELECT MAX(id) FROM turn_journal").fetchone()
+        return max_id
+
+    def turns_after(self, cursor: int, *, limit: int) -> list[tuple[int, TurnRecord]]:
+        rows = self._conn.execute(
+            "SELECT j.id, t.conversation_id, t.seq, t.turn_id, t.role, t.text, t.output, t.actions, t.error, t.ts "
+            "FROM turn_journal j JOIN turns t ON t.conversation_id = j.conversation_id AND t.seq = j.seq "
+            "WHERE j.id > ? ORDER BY j.id LIMIT ?",
+            (cursor, limit),
+        ).fetchall()
+        return [(r["id"], _turn_of(r)) for r in rows]
 
     def kept_session(self) -> KeptSession | None:
         row = self._conn.execute(
             "SELECT id, replied_at, replied_cycle, cycle, failures FROM kept_session"
         ).fetchone()
-        if row is None or row["id"] is None:
-            return None
-        replied_at = from_utc_iso(row["replied_at"]) if row["replied_at"] is not None else None
-        return KeptSession(row["id"], replied_at, row["replied_cycle"], row["cycle"], row["failures"])
+        return _kept_from_row(row)
 
-    def _keep_session(self, entry: audit_ledger.AuditEntry) -> None:
-        """Fold `entry` into the `kept_session` row, uncommitted: it commits or rolls back with the
-        ledger row that carries it (`write_audit`, `write_model_call`). A session found gone leaves
-        the row without an id, never deletes it."""
-        before = self.kept_session()
-        after = session_after(before, entry)
+    def conversation_session(self, conversation_id: str) -> KeptSession | None:
+        row = self._conn.execute(
+            "SELECT id, replied_at, replied_cycle, cycle, failures, revision FROM conversation_session "
+            "WHERE conversation_id = ?",
+            (conversation_id,),
+        ).fetchone()
+        return _kept_from_row(row)
+
+    def _keep_session(self, entry: audit_ledger.AuditEntry, owner: SessionOwner | None) -> None:
+        """Fold `entry` into the session it belongs to, uncommitted: the bundle's own `kept_session`
+        row, or, for a turn's call (`owner`), that conversation's `conversation_session` row. It
+        commits or rolls back with the ledger row that carries it (`write_audit`, `write_model_call`).
+        A session found gone leaves the row without an id, never deletes it."""
+        if owner is None:
+            before = self.kept_session()
+            after = session_after(before, entry)
+        else:
+            before = self.conversation_session(owner.conversation_id)
+            after = session_after(before, entry, revision=owner.revision)
         if after == before:
             return
-        values = (None, None, None, None, 0) if after is None else (
-            after.id, to_utc_iso(after.replied_at) if after.replied_at else None, after.replied_cycle, after.cycle, after.failures,
+        values = (None, None, None, None, 0, None) if after is None else (
+            after.id, to_utc_iso(after.replied_at) if after.replied_at else None, after.replied_cycle,
+            after.cycle, after.failures, after.revision,
         )
-        self._conn.execute(
-            "INSERT INTO kept_session (slot, id, replied_at, replied_cycle, cycle, failures) VALUES (1, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(slot) DO UPDATE SET id=excluded.id, replied_at=excluded.replied_at, "
-            "replied_cycle=excluded.replied_cycle, cycle=excluded.cycle, failures=excluded.failures",
-            values,
-        )
+        if owner is None:
+            self._conn.execute(
+                "INSERT INTO kept_session (slot, id, replied_at, replied_cycle, cycle, failures) VALUES (1, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(slot) DO UPDATE SET id=excluded.id, replied_at=excluded.replied_at, "
+                "replied_cycle=excluded.replied_cycle, cycle=excluded.cycle, failures=excluded.failures",
+                values[:5],
+            )
+        else:
+            self._conn.execute(
+                "INSERT INTO conversation_session (conversation_id, id, replied_at, replied_cycle, cycle, failures, revision) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(conversation_id) DO UPDATE SET id=excluded.id, replied_at=excluded.replied_at, "
+                "replied_cycle=excluded.replied_cycle, cycle=excluded.cycle, failures=excluded.failures, "
+                "revision=excluded.revision",
+                (owner.conversation_id, *values),
+            )
 
     def write_audit(self, entry: audit_ledger.AuditEntry) -> int:
         # `entry.cycle_id` is written verbatim (ADR 0013 §6), exactly like
@@ -1626,6 +1976,7 @@ class SqliteStorageBackend(StorageBackend):
         *,
         prompt: list[dict[str, Any]] | None = None,
         answer: str | None = None,
+        conversation: SessionOwner | None = None,
     ) -> int:
         # ADR 0013 §8: an `inferred` row and its transcript are one
         # fact -- a `/stream` reader tails by row id and never revisits one it
@@ -1642,7 +1993,7 @@ class SqliteStorageBackend(StorageBackend):
         # `inferred` row needs -- `gen_ai_client_operation_duration`
         # included -- so this method needs no separate duration parameter.
         assert entry.checkpoint_stage is audit_ledger.CheckpointStage.inferred
-        ledger_id = self._insert_audit(entry)
+        ledger_id = self._insert_audit(entry, conversation)
         try:
             if prompt is not None:
                 self._insert_transcript(ledger_id, prompt, answer, entry.timestamp)
@@ -1914,7 +2265,7 @@ class SqliteStorageBackend(StorageBackend):
         `records.MeasureSample`); `objective_status` is
         this cycle's own `evaluate_objectives()` result, never recomputed.
         Each objective's margin comes from `storage.margin.compute_margin`
-        over its own `condition` (`bundle.goal.resolved()`) and the concrete
+        over its own `condition` (`bundle.goal.resolved()`, none for a goal-less bundle) and the concrete
         (non-`no_data`) measures only. `definition` is stored verbatim, not
         recomputed here -- see `StorageBackend.write_cycle_record`'s own
         docstring (this layer never calls `bundle.model_dump()`). `error`
@@ -1922,7 +2273,7 @@ class SqliteStorageBackend(StorageBackend):
         docstring for who sets it and when. Returns the new `cycle_records`
         row's id.
         """
-        resolved = bundle.goal.resolved()
+        resolved = bundle.goal.resolved() if bundle.goal is not None else {}
         concrete = {name: sample.value for name, sample in measures.items() if not sample.no_data}
         objectives = {
             label: ObjectiveOutcome(

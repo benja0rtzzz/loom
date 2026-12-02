@@ -22,7 +22,6 @@ from pathlib import Path
 
 import pytest
 
-from loom.api import create_app
 from loom.audit import CheckpointStage
 from loom.contracts import Bundle, Principal, PrincipalKind
 from loom.core import Commands
@@ -38,6 +37,8 @@ from .children_support import CRASH, REPORT, child_bundle, model_app, parent_bun
 from .test_core_loop import _ScriptedTransport
 from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 from .one_certificate import one_certificate  # noqa: F401  (a fixture)
+
+from .support import signed_app
 
 ACTOR = Principal(id="test", kind=PrincipalKind.service)
 T0 = datetime(2026, 3, 1, 9, 0, tzinfo=timezone.utc)
@@ -74,11 +75,14 @@ class Parent:
         self.bundle = Bundle.model_validate(data)
         self.storage = SqliteStorageBackend(self.bundle, shared_across_threads=True)
         self.runner, self.api = runner, api
+        self.secrets = None  # the store its served API checks callers in, once one serves it (`supervise`)
         self.supervisor = self.supervise(runner)
         self.pids: set[int] = set()
 
     def supervise(self, runner: ProcessRunner) -> Supervisor:
-        return Supervisor(self.bundle, self.storage, Supervision(base_dir=self.folder, runner=runner, self_api=self.api, cycle_wait=30.0))
+        return Supervisor(self.bundle, self.storage, Supervision(
+            base_dir=self.folder, runner=runner, self_api=self.api, cycle_wait=30.0, secrets=self.secrets,
+        ))
 
     def results(self) -> list[dict]:
         return self.storage.query_observations(select=["source", "fields"], filter="type == 'result'", limit=50).rows
@@ -154,10 +158,10 @@ async def test_a_restart_finds_its_children(parents, tmp_path):
     with serving(model_app([REPORT])) as model_url:
         parent = parents(model_url, runner=watched)
         plain = Registry(parent.bundle)
-        app = create_app(parent.bundle, parent.storage, commands=Commands(
+        app = signed_app(parent.bundle, parent.storage, commands=Commands(
             parent.bundle, parent.storage, plain, Executor(plain, parent.storage, workspace_for=partial(workspace_dir, parent.bundle))))
         with serving(app) as api:
-            parent.api = api
+            parent.api, parent.secrets = api, app.state.test_secrets
             parent.supervisor = parent.supervise(watched)
             result = await parent.supervisor.request_spawn("worker", task=[{"job": "t1"}])
             assert result["cycle"]["finished"] and result["cycle"]["error"] is None

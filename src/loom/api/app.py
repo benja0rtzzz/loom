@@ -17,25 +17,30 @@ cycle now, and ``POST /observations``, add observations (`api/commands.py`).
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import asyncio
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.staticfiles import StaticFiles
 
 from ..contracts.bundle import Bundle
 from ..contracts.runtime import AgentStatus, Liveness, ObjectiveStatusView
+from ..core.chat import TurnLocks
 from ..core.commands import Commands, CommandsUnavailable, LazyCommands
 from ..core.definition import fetch_transport
 from ..safety.executor import Executor
 from ..safety.registry import Registry
+from ..secrets import SecretBackend
 from ..storage.backend import StorageBackend
 from ..storage.workspace import workspace_dir
 from ..util.time import now_utc
 from . import observations
+from .chat import build_router as build_chat_router, sweep_forever, sweeps
 from .commands import build_router as build_commands_router
 from .cycles import build_router as build_cycles_router
 from .definition import build_router as build_definition_router
@@ -44,12 +49,14 @@ from .lifecycle import build_router as build_lifecycle_router
 from .reports import create_reports_router
 from .signals import build_router as build_signals_router
 from .stream import build_router as build_stream_router
+from .tokens import TokenCheck, bearer_caller
 
 __all__ = ["LOOPBACK_HOSTS", "create_app"]
 
 # Host-header allow-list (ADR 0008): a DNS-rebound page reaches a
 # loopback-bound server under its own domain name, so refusing every other
-# Host closes that browser path. Not authentication -- authn is later work.
+# Host closes that browser path. Host is not authentication: every route but
+# liveness and the viewer's static files also needs a bearer token (`tokens.py`).
 LOOPBACK_HOSTS: tuple[str, ...] = ("127.0.0.1", "localhost")
 
 
@@ -105,9 +112,11 @@ def create_app(
     bundle: Bundle,
     storage: StorageBackend,
     *,
+    signin: TokenCheck,
     allowed_hosts: Sequence[str] = LOOPBACK_HOSTS,
     viewer_dir: Path | None = None,
     commands: Commands | LazyCommands | None = None,
+    secrets: SecretBackend | None = None,
 ) -> FastAPI:
     """One agent, one app: `bundle` + the `storage` its loop already writes to.
     `storage`'s lifecycle (including `close()`) stays caller-owned, never this
@@ -120,19 +129,43 @@ def create_app(
     accident under some runners and raise `sqlite3.ProgrammingError` under
     others.
 
+    `signin` is the bearer-token check (`api/tokens.py`), required so no app is built without one:
+    every route but ``GET /health`` and the static ``/viewer`` files refuses a request whose token
+    is missing, malformed, unknown or revoked (401), and the caller it names is the actor.
     `allowed_hosts` is the Host-header allow-list every route (HTTP and
     WebSocket) enforces; anything else gets 400 (`LOOPBACK_HOSTS` note).
     `commands` is opt-in the same way: the model transport and adapters a cycle
     needs are the caller's, so ``POST /cycles`` and ``POST /observations`` exist only
     when it hands them in.
+    `secrets` is the store a released handler's `secret_ref` resolves through (ADR 0008 §2);
+    a bundle with such a capability and no store is refused at build.
     `viewer_dir` is opt-in: the API is
     headless by default (lane goal "UIs stay clients"), so `/viewer` exists
     only when a caller names a directory -- never inferred from where this
     file happens to sit on disk, which would serve from a source checkout
     and silently 404 from an installed wheel with nothing declaring why."""
-    app = FastAPI(title=f"loom agent: {bundle.name}")
+    # FastAPI's default docs and schema URLs answer without a token and would list every route to an
+    # unsigned caller, so they are off; `app.openapi()` still builds the schema for in-process tests.
+    locks = TurnLocks()  # one per app: two turns at once on one conversation are refused (`core.chat`)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        # A chat bundle's idle conversations are closed and deleted on a timer, on the event loop (`api.chat`).
+        timer = asyncio.create_task(sweep_forever(bundle, storage, locks)) if sweeps(bundle) else None
+        try:
+            yield
+        finally:
+            if timer is not None:
+                timer.cancel()
+                await asyncio.gather(timer, return_exceptions=True)
+
+    app = FastAPI(
+        title=f"loom agent: {bundle.name}", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan,
+    )
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(allowed_hosts))
     app.state.started_at = now_utc()
+    caller = bearer_caller(signin)
+    guard = [Depends(caller)]
 
     @app.get("/health")
     def health() -> dict[str, str]:
@@ -142,7 +175,7 @@ def create_app(
         reason = storage.not_ready_reason() if isinstance(storage, PendingStorage) else None
         return {"status": "ok"} if reason is None else {"status": "ok", "storage": reason}
 
-    @app.get("/info")
+    @app.get("/info", dependencies=guard)
     def info() -> dict[str, Any]:
         return {
             "name": bundle.name,
@@ -154,7 +187,7 @@ def create_app(
             ],
         }
 
-    @app.get("/status", response_model=AgentStatus)
+    @app.get("/status", response_model=AgentStatus, dependencies=guard)
     def status() -> AgentStatus:
         return _read_status(bundle, storage)
 
@@ -165,20 +198,22 @@ def create_app(
     # A release runs the handler here, in this process, not the cycle's: the same
     # `workspace_dir` resolver over the same bundle is what makes both processes
     # hand a `workspace: true` handler the same folder (ADR 0008 §1).
-    executor = Executor(registry, storage, workspace_for=partial(workspace_dir, bundle))
+    executor = Executor(registry, storage, workspace_for=partial(workspace_dir, bundle), secrets=secrets)
 
     if commands is not None and bundle.agents.children:
         registry, executor = _FromCommands(commands, "registry"), _FromCommands(commands, "executor")  # type: ignore[assignment]
 
-    app.include_router(build_definition_router(bundle))
-    app.include_router(observations.build_router(storage))
-    app.include_router(create_reports_router(bundle, storage))
-    app.include_router(build_signals_router(storage))
-    app.include_router(build_stream_router(storage))
-    app.include_router(build_cycles_router(storage))
-    app.include_router(build_lifecycle_router(bundle, storage, registry, executor))
+    app.include_router(build_definition_router(bundle), dependencies=guard)
+    app.include_router(observations.build_router(storage), dependencies=guard)
+    app.include_router(create_reports_router(bundle, storage), dependencies=guard)
+    app.include_router(build_signals_router(storage), dependencies=guard)
+    # The stream checks its own token: a WebSocket carries it as a subprotocol, and refuses before accepting.
+    app.include_router(build_stream_router(storage, signin))
+    app.include_router(build_cycles_router(storage), dependencies=guard)
+    app.include_router(build_lifecycle_router(bundle, storage, registry, executor, caller), dependencies=guard)
     if commands is not None:
-        app.include_router(build_commands_router(bundle, storage, commands))
+        app.include_router(build_commands_router(bundle, storage, commands, caller), dependencies=guard)
+        app.include_router(build_chat_router(bundle, storage, commands, locks, caller), dependencies=guard)
 
     if viewer_dir is not None:
         # The live viewer (`clients/viewer/`): plain HTML/JS/CSS,

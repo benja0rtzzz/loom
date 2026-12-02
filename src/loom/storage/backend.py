@@ -41,6 +41,8 @@ from .records import (
     StatsFidelity,
     StatsRow,
     StatusRecord,
+    ConversationState,
+    TurnRecord,
 )
 from .rollup import RollupPlan, RollupState
 
@@ -191,21 +193,37 @@ class KeptSession:
     replied_cycle: str | None
     cycle: str | None
     failures: int
+    #: The bundle revision a conversation's session began under (``None`` for the bundle's own
+    #: cycle session, whose revision its cycle records vouch for).
+    revision: str | None = None
 
 
-def session_after(current: KeptSession | None, entry: AuditEntry) -> KeptSession | None:
+@dataclass(frozen=True)
+class SessionOwner:
+    """Whose kept session a model call's ledger row folds into: a conversation's own session
+    (`core.chat`), keyed by ``conversation_id``, begun under ``revision``. A call with no owner
+    folds into the bundle's own session (`core.loop`)."""
+
+    conversation_id: str
+    revision: str
+
+
+def session_after(
+    current: KeptSession | None, entry: AuditEntry, *, revision: str | None = None,
+) -> KeptSession | None:
     """The kept session once `entry` joins the ledger: what `StorageBackend.kept_session`
     answers is this fold over every `inferred` row that named a session, kept as a row of its
     own so that archiving the ledger (ADR 0013 §9) cannot lose it. A call the agent found
     gone ends its session; a row naming another session begins that one, and the session it
-    replaced is not kept."""
+    replaced is not kept. ``revision`` is the bundle revision a session begun here runs under
+    (a conversation's, `SessionOwner`); the bundle's own session passes none."""
     named = entry.gen_ai_conversation_id
     if entry.checkpoint_stage is not CheckpointStage.inferred or named is None:
         return current
     if (entry.validation_result or {}).get(SESSION_LOST):
         return None if current is not None and current.id == named else current
     if current is None or current.id != named:
-        current = KeptSession(named, None, None, None, 0)
+        current = KeptSession(named, None, None, None, 0, revision=revision)
     answered = entry.outcome in (LedgerOutcome.success, LedgerOutcome.invalid)
     return KeptSession(
         named,
@@ -213,6 +231,7 @@ def session_after(current: KeptSession | None, entry: AuditEntry) -> KeptSession
         replied_cycle=entry.cycle_id if answered else current.replied_cycle,
         cycle=entry.cycle_id,
         failures=0 if entry.outcome is LedgerOutcome.success else current.failures + 1,
+        revision=current.revision,
     )
 
 
@@ -338,10 +357,10 @@ class StorageBackend(ABC):
     def query_cycles(self, *, before: CycleCursor | None = None, limit: int) -> CyclePage:
         """Every distinct ``cycle_id`` that ever wrote a ``status_history``
         row, newest first by each cycle's own
-        representative timestamp — see `CycleCursor`. ``bundle.goal``
-        requires at least one objective, so every ``run_cycle`` turn writes
-        at least one ``status_history`` row (`write_status`); a quiet cycle
-        is listed exactly like a reasoning one. ``before`` resumes a prior
+        representative timestamp — see `CycleCursor`. A bundle with a goal
+        writes at least one ``status_history`` row per ``run_cycle`` turn
+        (`write_status`), so a quiet cycle is listed exactly like a reasoning
+        one; a goal-less bundle writes none, so its cycles are not listed. ``before`` resumes a prior
         page — keyset, never offset. ``limit`` is
         required and must be positive."""
 
@@ -470,6 +489,12 @@ class StorageBackend(ABC):
         reused handle, finds the same answer. One row of its own (`session_after` writes it with
         each ledger row), so it is not found by reading the ledger, and survives its archival."""
 
+    @abstractmethod
+    def conversation_session(self, conversation_id: str) -> KeptSession | None:
+        """The session one conversation's turns keep, or ``None`` when it has none yet (or its
+        last was found gone). A row per conversation, folded with its own ledger rows
+        (`SessionOwner`); read on every turn, never held, like `kept_session`."""
+
     # --- limit trips (append-only) -----------------------------------------------
     @abstractmethod
     def write_limit_trip(self, record: LimitTripRecord) -> int:
@@ -513,6 +538,7 @@ class StorageBackend(ABC):
         *,
         prompt: list[dict[str, Any]] | None = None,
         answer: str | None = None,
+        conversation: SessionOwner | None = None,
     ) -> int:
         """Append one ``inferred`` ledger row and, when ``prompt`` is not
         ``None``, its transcript — in one transaction, committed once
@@ -667,6 +693,104 @@ class StorageBackend(ABC):
         """What ``cycle_id`` skipped, one `SkipRecord` per
         `(adapter, stream)` ordered by adapter then stream; empty for a cycle
         that skipped nothing, or one with no `write_cycle_record` row at all."""
+
+    # --- conversations (`core.chat`, append-only) --------------------------------------
+    @abstractmethod
+    def open_conversation(
+        self,
+        conversation_id: str,
+        *,
+        opened_at: datetime,
+        opened_by: str,
+        channel: str | None = None,
+        customer: str | None = None,
+    ) -> None:
+        """Open ``conversation_id``, naming the actor that opened it and, for a customer's, the
+        ``channel`` and ``customer`` it belongs to. A conversation already open raises ``ValueError``:
+        an id is opened once, never reopened or merged."""
+
+    @abstractmethod
+    def find_open_conversation(self, channel: str, customer: str) -> str | None:
+        """The id of that customer's newest conversation on ``channel`` not closed or deleted, else ``None``."""
+
+    @abstractmethod
+    def close_conversation(self, conversation_id: str, at: datetime) -> None:
+        """Mark the conversation closed at ``at`` (the first close stands). Unknown id: ``ValueError``."""
+
+    @abstractmethod
+    def conversation_state(self, conversation_id: str) -> ConversationState | None:
+        """Who holds the conversation and whether it ended, or ``None`` for an unknown id."""
+
+    @abstractmethod
+    def set_conversation_state(
+        self, conversation_id: str, *, expect: str, state: str, operator: str | None,
+        expect_operator: str | None = None,
+    ) -> bool:
+        """Compare-and-set: move the conversation from ``expect`` to ``state`` (holding ``operator``)
+        only if it is still in ``expect``; return whether it applied. Of two callers expecting the same
+        state exactly one wins; ``expect_operator``, when given, also requires that operator to be the holder.
+        An unknown ``state`` raises ``ValueError``."""
+
+    @abstractmethod
+    def count_customer_turns(self, channel: str, customer: str, since: datetime) -> int:
+        """How many ``customer``-role turns that customer wrote on ``channel`` at or after ``since``,
+        across all their conversations."""
+
+    @abstractmethod
+    def idle_conversations(self, before: datetime, *, limit: int = 500) -> list[str]:
+        """Ids of at most ``limit`` open conversations (not closed or deleted) whose last turn (its
+        opening, when it has none) is older than ``before``, oldest first."""
+
+    @abstractmethod
+    def closed_conversations(self, before: datetime, *, limit: int = 500) -> list[str]:
+        """Ids of at most ``limit`` conversations closed and not yet deleted whose last turn (its opening,
+        when it has none) is older than ``before``, oldest first."""
+
+    @abstractmethod
+    def delete_conversation_text(self, conversation_id: str, at: datetime) -> None:
+        """Delete the conversation's turns, turn journal, kept-session rows and the model-call transcripts of its turns' ledger rows, and set its ``deleted_at``,
+        in one transaction. The audit ledger is never touched. Unknown id: ``ValueError``."""
+
+    @abstractmethod
+    def conversation_exists(self, conversation_id: str) -> bool:
+        """Whether ``conversation_id`` has been opened."""
+
+    @abstractmethod
+    def append_turn(
+        self,
+        conversation_id: str,
+        *,
+        turn_id: str,
+        role: str,
+        text: str,
+        ts: datetime,
+        output: dict[str, Any] | None = None,
+        actions: list[dict[str, Any]] | None = None,
+        error: str | None = None,
+    ) -> int:
+        """Append one turn to an open conversation and return its ``seq``. The seq is assigned in the
+        same transaction that writes the row, so two appends never share one. An unopened conversation
+        raises ``ValueError`` and writes nothing."""
+
+    @abstractmethod
+    def read_turns(self, conversation_id: str, *, after_seq: int = 0, limit: int | None = None) -> list[TurnRecord]:
+        """The turns of ``conversation_id`` with ``seq`` above ``after_seq``, in seq order, at most
+        ``limit`` of them when given (a page: the caller names its bound, never an unbounded read)."""
+
+    @abstractmethod
+    def latest_turn_cursor(self) -> int | None:
+        """The highest turn-journal id stored, or ``None`` if no turn was ever appended: the watermark
+        `api.stream` takes at connect time, as `latest_audit_id` is for the ledger."""
+
+    @abstractmethod
+    def turns_after(self, cursor: int, *, limit: int) -> list[tuple[int, TurnRecord]]:
+        """Up to ``limit`` turns appended after journal id ``cursor``, in append order across every
+        conversation, each with its journal id: the store-wide tail `api.stream` drains."""
+
+    @abstractmethod
+    def conversation_of_turn(self, turn_id: str) -> str | None:
+        """The conversation whose turn carries ``turn_id``, or ``None``: a cycle's id names no turn, so a
+        released cycle proposal finds no conversation."""
 
     # --- the cycle lock ----------------------------------------------------------------
     @abstractmethod

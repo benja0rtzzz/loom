@@ -389,3 +389,36 @@ class CycleCommandRecord(BaseModel):
     @classmethod
     def _require_utc(cls, dt: datetime | None) -> datetime | None:
         return require_utc(dt)
+
+
+class TurnRecord(BaseModel):
+    """One turn of a conversation (`core.chat`), in the order the conversation holds it: `seq`
+    counts from 1 per conversation and is assigned by the store inside the append's own transaction.
+    `role` is `customer`, `agent`, `event` or `operator` (a human who took the conversation over). `text` is what the turn says (an agent turn's reply,
+    or its whole validated output as JSON when the output carries no reply); `output` and `actions`
+    are the agent turn's validated output and its proposals, `None` otherwise; `error` is set on an agent
+    turn that gave no reply, as `"<kind>: <cause>"`: the closed kind of a failed turn (`core.commands.ErrorKind`),
+    then the cause `core.loop.failure_text` states."""
+
+    conversation_id: str
+    seq: int
+    turn_id: str
+    role: str
+    text: str
+    output: dict[str, Any] | None = None
+    actions: list[dict[str, Any]] | None = None
+    error: str | None = None
+    ts: datetime
+
+
+CONVERSATION_STATES = ("agent", "waiting", "operator")
+
+
+class ConversationState(BaseModel):
+    """Who holds a conversation (`core.chat`): `state` is `agent`, `waiting` or `operator`, and
+    `operator` the caller id holding a takeover (else `None`); `closed_at` and `deleted_at` say it ended."""
+
+    state: str
+    operator: str | None = None
+    closed_at: datetime | None = None
+    deleted_at: datetime | None = None

@@ -23,9 +23,10 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from ..contracts.bundle import Bundle
+from ..secrets import FileSecretBackend
 from ..storage import SqliteStorageBackend, StorageBackend
 from ..tools.children import Parent
-from .children import Supervision
+from .children import Supervision, child_secrets
 from .runner import Launch, Runner
 
 if TYPE_CHECKING:
@@ -41,21 +42,28 @@ def build_child_app(launch: Launch, *, runner: Runner, self_api: str) -> tuple[F
     they reply to. The child reports to the parent `launch` names through `runner`."""
     # Lazy: the server libraries are absent on an iOS host (ADR 0012 §1), which never serves a child.
     from ..api.app import LOOPBACK_HOSTS, create_app
+    from ..api.tokens import TokenCheck, namespace_for
     from .__main__ import build_commands
 
     bundle = Bundle.model_validate(launch.bundle)
-    Path(bundle.storage.options["path"]).parent.mkdir(parents=True, exist_ok=True)
+    folder = Path(bundle.storage.options["path"]).parent
+    folder.mkdir(parents=True, exist_ok=True)
     storage = SqliteStorageBackend(bundle, shared_across_threads=True)
     try:
         supervision = Supervision(
             base_dir=Path(launch.source_dir), handed_depth=launch.depth_remaining, self_api=self_api, runner=runner,
+            secrets=child_secrets(folder),
         )
         link = launch.parent
-        parent = Parent(link.api, link.adapter, partial(runner.parent_client, link.api)) if link is not None else None
+        parent = (
+            Parent(link.api, link.adapter, partial(runner.parent_client, link.api, link.token)) if link is not None else None
+        )
         commands = build_commands(bundle, storage, supervision=supervision, parent=parent)
         # (the app admits the name it is served at, as `--host` does for the API server: ADR 0008)
         allowed = list(dict.fromkeys([*LOOPBACK_HOSTS, urlsplit(self_api).hostname]))
-        return create_app(bundle, storage, commands=commands, allowed_hosts=allowed), storage
+        # The callers this child checks are the ones its parent issued into its own folder (`core.children`).
+        signin = TokenCheck(child_secrets(folder), namespace_for(bundle.name))
+        return create_app(bundle, storage, signin=signin, commands=commands, allowed_hosts=allowed, secrets=FileSecretBackend()), storage
     except BaseException:
         storage.close()
         raise

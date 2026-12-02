@@ -38,8 +38,12 @@ def outlived(bundle: Bundle, storage: StorageBackend, kept: KeptSession) -> bool
     """Whether `kept` is not resumed: its last calls failed `FAILURES_BEFORE_REPLACING` times in a
     row, or its newest call was made under another bundle revision (or one no cycle record vouches
     for): the agent never sees a directive that changed since, a codex thread sends only the turns
-    it has not seen. The caller begins a new session and notes the one it replaced."""
+    it has not seen. A conversation's session (`core.chat`) carries the revision it began under
+    (`KeptSession.revision`), which is compared directly: its turns write no cycle record. The
+    caller begins a new session and notes the one it replaced."""
     if kept.failures >= FAILURES_BEFORE_REPLACING:
         return True
+    if kept.revision is not None:
+        return kept.revision != bundle.revision
     records = storage.query_cycle_records(cycle_id=kept.cycle) if kept.cycle is not None else []
     return not records or records[0].revision != bundle.revision

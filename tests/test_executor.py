@@ -16,6 +16,8 @@ posture (ADR 0008 §3 — `erasure_key_id` NULL always) is asserted, not assumed
 
 from __future__ import annotations
 
+import asyncio
+import time
 
 import pytest
 
@@ -459,3 +461,62 @@ async def test_default_audit_full_unaffected(tmp_path):
     rows = _rows(storage, "p-default")
     assert rows[0].model_output is not None
     assert rows[0].context_ref == "ctx-default"
+
+
+# --- handler bounds: unbounded by default, bounded per call, a handler's own TimeoutError is its error ---
+
+
+async def _slow_async_handler(**kwargs):
+    await asyncio.sleep(0.3)
+    return {"late": True}
+
+
+def _slow_sync_handler(**kwargs):
+    time.sleep(0.3)
+    return {"late": True}
+
+
+async def _own_timeout_handler(**kwargs):
+    raise TimeoutError("upstream")
+
+
+def _slow_cap(method: str, handler: str) -> Capability:
+    return Capability(
+        method=method, risk=RiskTier.mutating, approval=ApprovalMode.auto,
+        params_schema={"type": "object", "properties": {}, "additionalProperties": False},
+        handler=f"tests.test_executor:{handler}",
+    )
+
+
+@pytest.mark.parametrize("handler", ["_slow_async_handler", "_slow_sync_handler"])
+async def test_handler_unbounded_by_default(tmp_path, handler):
+    # A cycle's handler outlives a 0.1 s bound and succeeds: no bound applies unless a call names one.
+    executor, _storage = _executor(tmp_path, [_slow_cap("slow", handler)])
+    result = await executor.run(
+        ActionProposal(method="slow", params={}, rationale="r"), "p-slow", GateDecision(mode=ApprovalMode.auto),
+    )
+    assert result.outcome == "success" and result.result == {"late": True}
+
+
+@pytest.mark.parametrize("handler", ["_slow_async_handler", "_slow_sync_handler"])
+async def test_per_call_bound_fails_handler(tmp_path, handler):
+    # A turn's own bound (`handler_timeout`) fails the same handler, async or run in a thread, as a timeout.
+    executor, storage = _executor(tmp_path, [_slow_cap("slow", handler)])
+    result = await executor.run(
+        ActionProposal(method="slow", params={}, rationale="r"), "p-bound",
+        GateDecision(mode=ApprovalMode.auto), handler_timeout=0.05,
+    )
+    assert result.outcome == "handler_error"
+    assert "did not return within 0.05 s" in result.errors[0]
+    assert _rows(storage, "p-bound")[-1].outcome == "handler_error"
+
+
+async def test_handler_own_timeout_is_error(tmp_path):
+    # A TimeoutError the handler raises itself is a handler error naming that error, not a bound that fired.
+    executor, _storage = _executor(tmp_path, [_slow_cap("own", "_own_timeout_handler")])
+    result = await executor.run(
+        ActionProposal(method="own", params={}, rationale="r"), "p-own",
+        GateDecision(mode=ApprovalMode.auto), handler_timeout=5.0,
+    )
+    assert result.outcome == "handler_error"
+    assert result.errors == ["TimeoutError: upstream"]

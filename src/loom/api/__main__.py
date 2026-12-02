@@ -25,6 +25,7 @@ from ..config import load_bundle
 from ..core.__main__ import build_commands
 from ..core.children import Supervision
 from ..core.commands import LazyCommands
+from ..secrets import FileSecretBackend
 from .lazy_storage import PendingStorage
 
 _SERVER_LIBS = ("uvicorn", "fastapi", "starlette")
@@ -33,6 +34,7 @@ try:
     import uvicorn
 
     from .app import LOOPBACK_HOSTS, create_app
+    from .tokens import TokenCheck, namespace_for
 
     _SERVER_IMPORT_ERROR: ModuleNotFoundError | None = None
 except ModuleNotFoundError as _exc:
@@ -46,12 +48,14 @@ except ModuleNotFoundError as _exc:
     uvicorn = None  # type: ignore[assignment]
     LOOPBACK_HOSTS = None  # type: ignore[assignment]
     create_app = None  # type: ignore[assignment]
+    TokenCheck = namespace_for = None  # type: ignore[assignment,misc]
     _SERVER_IMPORT_ERROR = _exc
 
 
-def _supervision(bundle, bundle_path: str, host: str, port: int) -> Supervision | None:
+def _supervision(bundle, bundle_path: str, host: str, port: int, secrets: FileSecretBackend) -> Supervision | None:
     """What a parent served from here needs to supervise its children: where their bundles sit
-    (beside its own file) and the address they report back to, which only a fixed port names.
+    (beside its own file), the address they report back to, which only a fixed port names, and the
+    secret store its own API checks callers in, where it issues the token each child reports with.
     Built with the first command, like the rest of the wiring, so a bundle that cannot be wired is
     a 503 saying why, and the server still starts."""
     if not bundle.agents.children:
@@ -59,7 +63,9 @@ def _supervision(bundle, bundle_path: str, host: str, port: int) -> Supervision 
     if port == 0:
         raise ValueError("a bundle that declares agents.children needs a fixed --port: its children report back to it there")
     reply_host = "127.0.0.1" if host == "0.0.0.0" else host  # children reach this server from the machine it runs on
-    return Supervision(base_dir=Path(bundle_path).resolve().parent, self_api=f"http://{reply_host}:{port}")
+    return Supervision(
+        base_dir=Path(bundle_path).resolve().parent, self_api=f"http://{reply_host}:{port}", secrets=secrets,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -125,10 +131,21 @@ def main(argv: list[str] | None = None) -> int:
     # `POST /cycles` and `POST /observations` run with the dependencies `python -m loom.core`
     # builds (shared), built on the first command: the server starts as it always did, however
     # they turn out.
+    # Every route but liveness refuses a request without a token this agent issued (`python -m loom.api.tokens`).
+    secrets = FileSecretBackend()
     commands = LazyCommands(
-        lambda: build_commands(bundle, storage, supervision=_supervision(bundle, args.bundle_path, args.host, args.port))
+        lambda: build_commands(
+            bundle, storage, supervision=_supervision(bundle, args.bundle_path, args.host, args.port, secrets),
+        )
     )
-    app =create_app(bundle, storage, allowed_hosts=allowed, viewer_dir=viewer_dir, commands=commands)
+    signin = TokenCheck(secrets, namespace_for(bundle.name))
+    if not signin.callers():
+        print(
+            "python -m loom.api: no caller holds a token for this agent yet; issue one with "
+            f"`python -m loom.api.tokens issue {args.bundle_path} <caller-id>`",
+            file=sys.stderr,
+        )
+    app = create_app(bundle, storage, signin=signin, allowed_hosts=allowed, viewer_dir=viewer_dir, commands=commands, secrets=secrets)
     uvicorn.run(app, host=args.host, port=args.port)
     return 0
 

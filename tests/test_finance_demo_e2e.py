@@ -23,10 +23,8 @@ from functools import partial
 from pathlib import Path
 
 import pytest
-from fastapi.testclient import TestClient
 
 from loom.adapters import FilesystemPollAdapter
-from loom.api import create_app
 from loom.audit import CheckpointStage, LedgerOutcome
 from loom.config import load_bundle
 from loom.contracts.action import Principal, PrincipalKind
@@ -37,7 +35,7 @@ from loom.safety.executor import Executor
 from loom.safety.registry import Registry
 from loom.storage import ObjectiveStatus, SqliteStorageBackend, workspace_dir
 
-from .support import mlx_lm_importable
+from .support import mlx_lm_importable, signed_app, SignedInClient
 from .test_core_loop import _ScriptedTransport
 from .parse_cache import parsed_once  # noqa: F401  (a fixture)
 from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
@@ -176,8 +174,8 @@ async def test_finance_demo_full_loop(tmp_path):
         assert not workspace.exists(), "gate held -- write_alert must never actually run"
 
         # --- the read surface: same sqlite file, in-process ---
-        app = create_app(bundle, storage)
-        with TestClient(app, base_url="http://127.0.0.1") as client:
+        app = signed_app(bundle, storage)
+        with SignedInClient(app, base_url="http://127.0.0.1") as client:
             status_resp = client.get("/status")
             assert status_resp.status_code == 200
             objectives = {o["objective"]: o["status"] for o in status_resp.json()["objectives"]}
@@ -254,12 +252,11 @@ async def test_finance_alert_gate_then_land(
         assert "write_budget_alert" in shown  # offered ...
         assert "alert_file" not in shown and "workspace" not in shown.lower()  # ... as `message` only
 
-        with TestClient(create_app(bundle, storage), base_url="http://127.0.0.1") as client:
+        with SignedInClient(signed_app(bundle, storage), base_url="http://127.0.0.1") as client:
             (waiting,) = client.get("/proposals").json()
             assert set(waiting["params"]) == {"message"}
             approved = client.post(
                 f"/proposals/{waiting['proposal_id']}/approve",
-                json={"actor": {"id": "operator-1", "kind": "human", "authenticated": True}},
             )
         assert approved.status_code == 200 and approved.json()["outcome"] == "success", approved.text
         assert (workspace / _ALERT_FILENAME).read_text() == _SCRIPTED_EMISSION["proposals"][0]["params"]["message"]

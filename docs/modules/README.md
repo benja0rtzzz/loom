@@ -9,7 +9,7 @@ A milestone's description on GitHub holds its theme; this is only the index. One
 name, state, goal issues as `#N (open)` or `#N (done)`. The open caps are the routine's (Goals and units).
 
 - **Loom builds Loom** — open — #2 (done), #4 (done), #6 (done)
-- **Release, Loom for a few people** — open — #1 (done), #9 (done)
+- **Release, Loom for a few people** — open — #1 (done), #9 (done), #12 (done)
 
 ## Lanes
 
@@ -24,4 +24,4 @@ name, state, goal issues as `#N (open)` or `#N (done)`. The open caps are the ro
 | [connectors](connectors.md) | `connectors/` |
 | [gates](gates.md) | how we work: `scripts/danger.py`'s class table |
 
-What a unit needs, review or question, is step 4 of "The unit flow" in the routine.
+What a unit needs is step 4 of "The unit flow" in the routine.

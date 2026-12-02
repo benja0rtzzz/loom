@@ -76,7 +76,7 @@ def test_the_manifest_names_what_exists():
     declared = json.loads((PLUGIN / "hooks" / "hooks.json").read_text())["hooks"]
 
     assert manifest["name"] == "loom"
-    assert server["env"] == {"LOOM_URL": "${LOOM_URL:-}"}  # the address is the session's, passed on by name
+    assert server["env"] == {"LOOM_URL": "${LOOM_URL:-}", "LOOM_TOKEN": "${LOOM_TOKEN:-}"}  # the address and the token are the session's, passed on by name
     [script] = server["args"]
     assert (PLUGIN / script.removeprefix("${CLAUDE_PLUGIN_ROOT}/")).is_file()
     assert set(declared) == EVENTS

@@ -1489,8 +1489,10 @@ def test_bundle_gets_its_own_sqlite_file(tmp_path):
 # growth-per-commit is a real-environment number, not a designed constant) and
 # without papering over the next schema addition's need to retune. The
 # `objective_state` and `child_lineage` tables were that addition (469_496 fresh), so
-# the cap moves to 490_000, the same ~20KB of room.
-_SMALL_MAX_BYTES = 490_000
+# the cap moves to 490_000, the same ~20KB of room. The `conversations` and `turns` tables
+# (store version 13, `core.chat`) took a fresh store to 518_936, so the cap moves to 540_000. The
+# turn order and per-conversation session tables (versions 14 and 15) took it to 543_656: 565_000.
+_SMALL_MAX_BYTES = 565_000
 
 
 def test_effective_raw_window_explicit(tmp_path):
@@ -2193,7 +2195,7 @@ def test_write_cycle_record_no_secret_ref(tmp_path):
         auth=AuthSpec(type=AuthType.api_token, secret_ref="vault://fixture/token"),
         options={"command": ["true"]},
     )
-    bundle = _cycle_bundle(adapters=[adapter])
+    bundle = _cycle_bundle(adapters=[adapter], secrets={"namespaces": ["fixture"]})
     assert bundle.adapters[0].auth.secret_ref == "vault://fixture/token"  # fixture still has it
 
     backend = SqliteStorageBackend(bundle, base_dir=tmp_path)
