@@ -17,7 +17,7 @@ you have before you serve the API.
   the actor it named.
 - The model never chooses where a handler writes. A capability that declares
   `workspace: true` gets a folder Loom made, and neither the declaration nor the
-  app supplies a path (ADR 0008 §1; DESIGN.md §6 has the pointers).
+  app supplies a path.
 - A wrong param is retried, never executed: it goes back to the model with the
   errors (DESIGN.md §6), and the gate re-runs the same check before anything
   executes.
@@ -29,8 +29,7 @@ you have before you serve the API.
 - So the gate is no boundary between processes that hold a token: one holding a token Loom issued can release a parked `dangerous` proposal while the API runs, and the ledger names that token's caller as approver.
 - The workspace is where Loom tells a handler to write, not a sandbox. A
   handler is code you bind: it can open any path its process can, Loom's own
-  store included. The import-boundary test
-  ([ADR 0008](../decisions/0008-security-posture.md)) scans only Loom's packaged
+  store included. Loom's import-boundary check covers only its own packaged
   handlers, and only their imports.
 
 **Operate accordingly.**
@@ -45,6 +44,6 @@ you have before you serve the API.
   `--host 0.0.0.0 --allow-host 192.168.1.20`. IPv6 hosts are refused.
 - Serve the API only on a machine whose local processes you trust, and only
   while you need it.
-- Loom's security posture (least privilege, tenancy, secrets as vault refs)
-  lives in [ADR 0008](../decisions/0008-security-posture.md); it does not cover
-  access to the API.
+- Loom's wider posture is least privilege, touching only what it created, and
+  secrets held as vault references, never in the bundle. None of it covers
+  access to the API: that is the token and the loopback bind above.
