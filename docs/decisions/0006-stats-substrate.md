@@ -1,4 +1,4 @@
-# 0006 — Stats: the LeJEPA representation-geometry substrate
+# 0006 — Stats: a representation-geometry research substrate
 
 **Decision.** The `stats` table samples the reasoning model's representation geometry as a research
 substrate, not an operational metric: one schema whatever the source, tagged so samples of different
@@ -8,8 +8,8 @@ fidelity or condition are never pooled.
    a sample with a missing or wrong tag cannot be fixed later; it must be discarded.
 2. **Two fidelities, one table.** `proxy` embeds the agent's validated output text
    (`recommendation`, `rationale` and declared `out.*`) with a fixed, local, pinned
-   sentence-transformers model (float32 out): reproducible, with no cloud-API drift. `faithful` is
-   the reasoning model's own hidden state captured in process (for example an MLX final-layer
+   embedding model (float32 out): reproducible, with no cloud-API drift. `faithful` is
+   the reasoning model's own hidden state captured in process (for example a final-layer
    residual stream), with no server round-trip and no fork. A faithful writer is additive, never a
    migration.
 3. **The two piles are never pooled.** The proxy's chain is hidden state, then English, then an

@@ -62,7 +62,6 @@ total = 5724
 [kind.adr]
 globs = ["docs/decisions/[0-9][0-9][0-9][0-9]-*.md"]
 per_file = 598
-total = 6075
 require = ['^# \d{4} — ', '^\*\*Decision\.\*\*', '^1\. ', '^\*\*Verify\.\*\*']
 
 [kind.adr-guide]

@@ -1,11 +1,10 @@
 # 0012 — Embedding hosts: narrow Loom on their platform, never regress the desktop
 
-**Decision.** When Loom runs embedded in a host application on a constrained platform (the first: an
-iPhone app on Python 3.14 via BeeWare's Python-Apple-support), every accommodation is keyed to that
+**Decision.** When Loom runs embedded in a host application on a constrained platform, every accommodation is keyed to that
 platform and leaves the desktop exactly as it was: same install, same behavior, same speed.
 
 1. **Skip by platform marker.** A dependency the platform cannot install, and the core never
-   imports, is skipped there with an environment marker (`sys_platform != "ios"`), never dropped or
+   imports, is skipped there with a platform environment marker, never dropped or
    weakened everywhere: a lowest-common-denominator change costs the desktop something real, and the
    platform that asked never notices.
 2. **Refuse where a capability is missing.** A feature whose dependency the platform lacks is

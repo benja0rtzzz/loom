@@ -1,7 +1,7 @@
 # 0005 — Persistence: the per-bundle store
 
-**Decision.** Each bundle persists to one SQLite file of its own behind a swappable
-`StorageBackend`, in two retention classes: the observation log rolls up, and nothing else ever
+**Decision.** Each bundle persists to one store file of its own behind a swappable
+`StorageBackend` (SQLite is the reference backend), in two retention classes: the observation log rolls up, and nothing else ever
 does.
 
 1. **One file per bundle,** confined to Loom's own namespace: the tenant boundary stays trivial
@@ -35,7 +35,7 @@ does.
    holds across processes (ADR 0010).
 8. **A bundle revision is stored as the redacted definition view,** never a wholesale bundle dump,
    so no `secret_ref` reaches the store (ADR 0008).
-9. **The store carries its own version,** `PRAGMA user_version` (ADR 0002's storage axis). A store
+9. **The store carries its own version** (ADR 0002's storage axis). A store
    behind the code migrates once, at bootstrap, in one transaction. A table whose `CHECK` must widen
    is rebuilt keeping every row and its AUTOINCREMENT mark; a new column is an
    `ALTER TABLE ADD COLUMN` where old rows read NULL, or a `NOT NULL` default where NULL would

@@ -20,8 +20,8 @@ bounded by a budget, a required shape or a generator, so nothing an agent writes
 5. **The checkout is clean.** Untracked or ignored paths outside `[tree]`'s allowlist block ending
    a turn (the Stop hook, once per stop, never in a loop) and block landing from the main
    checkout. Tracked edits are not this rule's business.
-6. **Agent memory carries caps.** `scripts/agent_hooks.py` denies a write under
-   `~/.claude/projects/*/memory/` that leaves the index over `[memory]`'s lines or line length, or
+6. **Agent memory carries caps.** `scripts/agent_hooks.py` denies a write to
+   agent memory that leaves the index over `[memory]`'s lines or line length, or
    a memory over its words or without its frontmatter, so memory cannot become the unbounded
    store the repo no longer allows.
 7. **Staleness is flagged, never deleted.** At session start each memory naming a repo path,

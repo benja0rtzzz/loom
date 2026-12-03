@@ -1,32 +1,26 @@
-# Cold-start deploy
+# Installation
 
-Walking a fresh machine from `git clone` to a Loom agent turning its
-heartbeat and serving its API. This is the *sequence* and its
-verification steps only — command flags live in `CLAUDE.md`'s Commands
-section, plist mechanics live in `deploy/launchd/README.md`; neither is
-restated here.
+From a fresh machine to a Loom agent turning its cycle and serving its API.
 
-**What this is not.** Not an installer: Loom is a tenant, not an admin
-(`CLAUDE.md`). Every step below runs a command documented
-elsewhere, or is the human's own manual action.
+## Before you start
 
-## Prerequisites — the human's job, not Loom's
+Loom never installs anything for you. Install these yourself:
 
-Ratified decision text (maintainer 2026-07-26): **declare + probe,
-never install**. Loom's own code never shells out to an installer or package
-manager for its own dependencies — you install these yourself, however you
-normally would on your machine:
+- **Python 3.11+** and **[uv](https://docs.astral.sh/uv/)**.
+- **A model** for the bundle you run, named in its `inference.provider`:
 
-- **`uv`** — this repo's package/venv manager. `which uv` to confirm it's on
-  `PATH`.
-- **`codex-cli`**, if the bundle you're deploying uses
-  `inference.provider: codex-cli` (the subprocess transport,
-  `src/loom/inference/codex.py`) — or whatever else your bundle's
-  `inference.provider` needs (a local HTTP server, a cloud API key in the
-  environment, etc.). Loom checks none of this until step 4,
-  where the *probe* is the check.
+  | Provider | What you need |
+  |---|---|
+  | `anthropic`, `openai`, `openrouter` | An API key |
+  | any other name | An OpenAI-compatible server at the bundle's `endpoint` |
+  | `mlx` | Apple silicon, and `uv sync --extra mlx` |
+  | `claude-cli` | The `claude` CLI, 2.1.229 or later |
+  | `codex-cli` | The `codex` CLI, 0.144.1 or later |
 
-## 1. Clone and install dependencies
+Loom checks the provider when a cycle starts (step 3), so a missing one
+fails fast with a clear message.
+
+## 1. Install
 
 ```sh
 git clone https://github.com/benja0rtzzz/loom.git
@@ -34,85 +28,60 @@ cd loom
 uv sync
 ```
 
-`uv sync` installs the locked dependency set (`pyproject.toml` / `uv.lock`),
-the only use of the network. Every command after this point uses
-`uv run --offline` (`CLAUDE.md`, Commands).
+`uv sync` is the only step that uses the network.
 
-## 2. Wire the git hooks (once per clone)
+## 2. Pick a bundle
 
-```sh
-bash scripts/setup-hooks.sh
-```
+A bundle is one YAML file that declares an agent: its goal, data sources,
+measures, capabilities and model. The examples in `tests/bundles/` cover each
+shape: `bundle.finance.yaml` is the smallest.
 
-Points `core.hooksPath` at `.githooks/` so the `pre-commit` (`kinds.toml`) and
-`commit-msg` gates run for every commit from this checkout; git never tracks
-`.git/config`, so a fresh clone starts without it.
-
-## 3. Have a bundle ready
-
-A deployment is one bundle YAML (`src/loom/contracts/bundle.py` is the
-authoritative field set; `tests/bundles/*.yaml` are worked examples of the
-shape). Point every subsequent command at its absolute path. Two things
-worth knowing before step 4:
-
-- Which adapter transports and triggers `python -m loom.core` can construct is
-  `src/loom/core/__main__.py`'s; a bundle declaring one it cannot is refused
-  at load, so it never reaches the cycle.
-- `tests/bundles/bundle.reference.yaml` shows the bundle shape and a real
-  `codex-cli` provider, but is not turnable as-is (its header comment says why).
-
-## 4. Turn one heartbeat cycle — this is also your provider check
+Check that a bundle loads, and see what it declares:
 
 ```sh
-uv run --offline python -m loom.core <bundle.yaml>
+uv run python -m loom.config tests/bundles/bundle.finance.yaml
 ```
 
-This single command *is* the "is my inference provider installed and
-working" check — there is no separate manual verification step, by design
-(prerequisites, above). Order of operations
-(`src/loom/core/__main__.py::_run`, exercised end-to-end by
-`tests/test_core_main.py`):
+A bundle with an unknown field or an unsupported option is refused here, with
+the reason, before anything runs.
 
-1. The bundle's capability registry is built.
-2. If `inference` is configured, the transport is constructed and
-   **`probe()`**'d before anything else touches it. For `codex-cli` this
-   runs `codex --version` (read-only subprocess) and checks it against
-   `MIN_CODEX_VERSION` in `src/loom/inference/codex.py` — **0.144.1**, the
-   version this repo's transport is verified against. On failure the command
-   exits **1** with the probe's own message (there are three, in the same
-   file) — quote it, don't re-diagnose.
-3. The cycle reasons, and spends an inference call, only when an objective
-   is `failed` (not `no_data`): `off_target` in
-   `src/loom/core/loop.py::run_cycle`. A brand-new deployment with no
-   observations yet evaluates its objectives `no_data`, so the *first* cold
-   cycle typically probes your provider without spending a real inference
-   call. That depends on your bundle's objectives: one already
-   failed on cycle one reasons for real.
-
-Expect one line per objective plus a `reasoned: True/False` line
-(`_report` in `__main__.py`) — `reasoned: False` on a quiet cycle confirms
-step 3's default without you needing to read logs.
-
-## 5. Serve the agent API
+## 3. Turn one cycle
 
 ```sh
-uv run --offline python -m loom.api <bundle.yaml> [--host H] [--port P]
+uv run python -m loom.core path/to/bundle.yaml
 ```
 
-Reads the same SQLite file step 4 writes (`SqliteStorageBackend`'s default
-`./.loom/data/<bundle-name>.sqlite3`, from the current working directory — run
-steps 4 and 5 from one directory, or set `storage.options.path` in the bundle).
-It serves the agent API (DESIGN.md §12, `src/loom/api/app.py`): reads never
-recompute a cycle, and `POST /cycles` starts one on demand once step 4 has
-created the store. `/health`, `/info` and `/status` are the first reads to try;
-`tests/test_api.py` holds their shapes.
+A cycle reads new data, refreshes the measures and evaluates the goal. It
+first checks that the model provider is reachable; if not, it exits with the
+reason.
 
-## 6. Optional (macOS): install as launchd services
+The model is called only when an objective has failed. A new agent with no
+data yet reports `no_data` and `reasoned: False`, which is expected.
 
-Two sample `launchd` plists ship at `deploy/launchd/`
-(`com.loom.api.plist`, `com.loom.core.plist`) — **samples you copy, edit,
-and load by hand**; nothing in this repo writes to
-`~/Library/LaunchAgents` or calls `launchctl` for you. Placeholders, the
-`sed` one-liner, rendering the heartbeat plist from your bundle's
-`goal.evaluate_every`, and the install/uninstall commands are all in
-`deploy/launchd/README.md` — follow it directly rather than here.
+Data lives in `./.loom/data/<bundle-name>.sqlite3`, relative to where you run
+the command. Run every step from the same folder, or set
+`storage.options.path` in the bundle.
+
+## 4. Serve the agent API
+
+Issue a token for each caller, then start the server:
+
+```sh
+uv run python -m loom.api.tokens issue path/to/bundle.yaml my-app
+uv run python -m loom.api path/to/bundle.yaml
+```
+
+The server listens on `127.0.0.1` and reads the store the cycle wrote. Try
+`GET /health` first; every other route needs the token as a bearer header.
+`POST /cycles` turns a cycle on demand. Add `--viewer clients/viewer` for a
+live page in the browser.
+
+Read the [security model](instructions/security-model.md) before exposing the
+API beyond your own machine.
+
+## 5. Keep it running (macOS)
+
+Loom schedules nothing itself. On macOS, `launchd` turns the cycle on the
+bundle's interval and keeps the API up. Two sample plists and their setup are
+in [`deploy/launchd/`](../deploy/launchd/README.md): copy them, fill in your
+paths and load them yourself.

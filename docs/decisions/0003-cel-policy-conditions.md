@@ -1,4 +1,4 @@
-# 0003 — CEL for policy conditions (no homegrown rule DSL)
+# 0003 — Policy conditions: a standard expression language, never a homegrown DSL
 
 **Decision.** A conditional rule that gates an action is a CEL expression, the sandboxed,
 non-Turing-complete language Kubernetes and Cloud IAM use for conditions, never a rule language of
