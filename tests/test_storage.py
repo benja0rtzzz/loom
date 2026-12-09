@@ -1492,7 +1492,8 @@ def test_bundle_gets_its_own_sqlite_file(tmp_path):
 # the cap moves to 490_000, the same ~20KB of room. The `conversations` and `turns` tables
 # (store version 13, `core.chat`) took a fresh store to 518_936, so the cap moves to 540_000. The
 # turn order and per-conversation session tables (versions 14 and 15) took it to 543_656: 565_000.
-_SMALL_MAX_BYTES = 565_000
+# The `delegated_leases` table (goal #17, no version bump) took a fresh store to 580_736: 600_000.
+_SMALL_MAX_BYTES = 600_000
 
 
 def test_effective_raw_window_explicit(tmp_path):

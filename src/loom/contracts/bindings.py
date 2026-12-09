@@ -97,6 +97,10 @@ def template_root(field: str) -> str:
 # `method`, `params`, `rationale`). No `state`, no `now`.
 CAPABILITY_CONDITION = Binding("capability condition", frozenset({"m", "actor", "action"}))
 
+# A capability's tool rule `when` (the delegated coding capability, goal #17): the tool being
+# called, its input, the calling agent (`name`, `depth`) and the workspace it works in.
+TOOL_RULE_WHEN = Binding("tool rule `when`", frozenset({"tool", "input", "agent", "workspace"}))
+
 # An objective condition: the measures alone. No `state`, no `now` (ADR 0003 §9).
 OBJECTIVE_CONDITION = Binding("objective condition", frozenset({"m"}))
 

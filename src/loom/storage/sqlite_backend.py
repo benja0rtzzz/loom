@@ -475,6 +475,20 @@ CREATE TABLE IF NOT EXISTS conversation_session (
 ) WITHOUT ROWID;
 """
 
+# The delegated-execution leases (`loom.delegated.leases`): one row per lease Loom issued to a delegated
+# agent. `epoch` starts at 1 and a revoke bumps it, so a policy IR stamped with an older epoch is refused;
+# `revoked` says the lease was taken back. Written by its own short transactions, never inside a turn.
+_DELEGATED_LEASES_DDL = """
+CREATE TABLE IF NOT EXISTS delegated_leases (
+    id TEXT PRIMARY KEY,
+    capability TEXT NOT NULL,
+    epoch INTEGER NOT NULL CHECK (epoch >= 1),
+    issued_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0, 1))
+);
+"""
+
 # The children a parent spawned (`core.children`), one row per spawn, in the parent's own
 # store. `instance` is the per-spawn identity and `alias` the one restrictions attach to.
 # A row is open until `reaped_at` and `exit_state` are set together (the CHECK), once;
@@ -796,6 +810,7 @@ class SqliteStorageBackend(StorageBackend):
         self._conn.executescript(_TURNS_DDL)
         self._conn.executescript(_TURN_JOURNAL_DDL)
         self._conn.executescript(_CHILD_LINEAGE_DDL)
+        self._conn.executescript(_DELEGATED_LEASES_DDL)
         self._conn.executescript(_GENERATED_COLUMNS_META_DDL)
         self._conn.executescript(_ROLLUP_STATE_DDL)
         self._conn.executescript(_ROLLED_UP_KEYS_DDL)

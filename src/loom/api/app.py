@@ -33,13 +33,16 @@ from ..contracts.runtime import AgentStatus, Liveness, ObjectiveStatusView
 from ..core.chat import TurnLocks
 from ..core.commands import Commands, CommandsUnavailable, LazyCommands
 from ..core.definition import fetch_transport
+from ..delegated.leases import LeaseStore
 from ..safety.executor import Executor
 from ..safety.registry import Registry
 from ..secrets import SecretBackend
 from ..storage.backend import StorageBackend
+from ..storage.sqlite_backend import SqliteStorageBackend
 from ..storage.workspace import workspace_dir
 from ..util.time import now_utc
 from . import observations
+from .delegated import build_router as build_delegated_router
 from .chat import build_router as build_chat_router, sweep_forever, sweeps
 from .commands import build_router as build_commands_router
 from .cycles import build_router as build_cycles_router
@@ -211,6 +214,13 @@ def create_app(
     app.include_router(build_stream_router(storage, signin))
     app.include_router(build_cycles_router(storage), dependencies=guard)
     app.include_router(build_lifecycle_router(bundle, storage, registry, executor, caller), dependencies=guard)
+    # The delegated wire (goal #17): leases live in the store's own file, so the router needs its path; a
+    # storage with no SQLite file answers its lease routes 503 rather than guessing one.
+    store_path = storage.path if isinstance(storage, (SqliteStorageBackend, PendingStorage)) else None
+    app.include_router(
+        build_delegated_router(storage, LeaseStore(store_path) if store_path is not None else None, registry, executor),
+        dependencies=guard,
+    )
     if commands is not None:
         app.include_router(build_commands_router(bundle, storage, commands, caller), dependencies=guard)
         app.include_router(build_chat_router(bundle, storage, commands, locks, caller), dependencies=guard)

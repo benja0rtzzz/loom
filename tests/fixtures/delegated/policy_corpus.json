@@ -1,0 +1,1030 @@
+[
+  {
+    "name": "lease expired before the call",
+    "ir": {
+      "ir_version": 1,
+      "lease": {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "epoch": 2,
+        "expires_at": "2026-12-09T00:00:00Z"
+      },
+      "tools": {}
+    },
+    "call": {
+      "tool": "bash",
+      "input": {},
+      "agent": {
+        "name": "coder",
+        "depth": 0
+      },
+      "workspace": "/work/tree"
+    },
+    "now": "2026-12-09T00:00:01Z",
+    "current_epoch": 2,
+    "expect": {
+      "verdict": "deny"
+    }
+  },
+  {
+    "name": "lease expiry is exclusive: now equal to expires_at",
+    "ir": {
+      "ir_version": 1,
+      "lease": {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "epoch": 2,
+        "expires_at": "2026-12-09T00:00:00Z"
+      },
+      "tools": {}
+    },
+    "call": {
+      "tool": "bash",
+      "input": {},
+      "agent": {
+        "name": "coder",
+        "depth": 0
+      },
+      "workspace": "/work/tree"
+    },
+    "now": "2026-12-09T00:00:00Z",
+    "current_epoch": 2,
+    "expect": {
+      "verdict": "deny"
+    }
+  },
+  {
+    "name": "lease still valid, no rules",
+    "ir": {
+      "ir_version": 1,
+      "lease": {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "epoch": 2,
+        "expires_at": "2026-12-09T00:00:00Z"
+      },
+      "tools": {}
+    },
+    "call": {
+      "tool": "bash",
+      "input": {},
+      "agent": {
+        "name": "coder",
+        "depth": 0
+      },
+      "workspace": "/work/tree"
+    },
+    "now": "2026-12-08T12:00:00Z",
+    "current_epoch": 2,
+    "expect": {
+      "verdict": "auto"
+    }
+  },
+  {
+    "name": "epoch revoked: lease epoch below current",
+    "ir": {
+      "ir_version": 1,
+      "lease": {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "epoch": 1,
+        "expires_at": "2026-12-09T00:00:00Z"
+      },
+      "tools": {}
+    },
+    "call": {
+      "tool": "bash",
+      "input": {},
+      "agent": {
+        "name": "coder",
+        "depth": 0
+      },
+      "workspace": "/work/tree"
+    },
+    "now": "2026-12-08T12:00:00Z",
+    "current_epoch": 2,
+    "expect": {
+      "verdict": "deny"
+    }
+  },
+  {
+    "name": "epoch equal to current is not revoked",
+    "ir": {
+      "ir_version": 1,
+      "lease": {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "epoch": 2,
+        "expires_at": "2026-12-09T00:00:00Z"
+      },
+      "tools": {}
+    },
+    "call": {
+      "tool": "bash",
+      "input": {},
+      "agent": {
+        "name": "coder",
+        "depth": 0
+      },
+      "workspace": "/work/tree"
+    },
+    "now": "2026-12-08T12:00:00Z",
+    "current_epoch": 2,
+    "expect": {
+      "verdict": "auto"
+    }
+  },
+  {
+    "name": "expired lease denies even when a rule would park",
+    "ir": {
+      "ir_version": 1,
+      "lease": {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "epoch": 2,
+        "expires_at": "2026-12-09T00:00:00Z"
+      },
+      "tools": {
+        "bash": [
+          {
+            "when": "true",
+            "then": "parent",
+            "reason": "why"
+          }
+        ]
+      }
+    },
+    "call": {
+      "tool": "bash",
+      "input": {},
+      "agent": {
+        "name": "coder",
+        "depth": 0
+      },
+      "workspace": "/work/tree"
+    },
+    "now": "2026-12-10T00:00:00Z",
+    "current_epoch": 2,
+    "expect": {
+      "verdict": "deny"
+    }
+  },
+  {
+    "name": "epoch revoked denies even when a rule would park",
+    "ir": {
+      "ir_version": 1,
+      "lease": {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "epoch": 1,
+        "expires_at": "2026-12-09T00:00:00Z"
+      },
+      "tools": {
+        "bash": [
+          {
+            "when": "true",
+            "then": "human",
+            "reason": "why"
+          }
+        ]
+      }
+    },
+    "call": {
+      "tool": "bash",
+      "input": {},
+      "agent": {
+        "name": "coder",
+        "depth": 0
+      },
+      "workspace": "/work/tree"
+    },
+    "now": "2026-12-08T12:00:00Z",
+    "current_epoch": 2,
+    "expect": {
+      "verdict": "deny"
+    }
+  },
+  {
+    "name": "unlisted tool follows the capability",
+    "ir": {
+      "ir_version": 1,
+      "lease": {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "epoch": 2,
+        "expires_at": "2026-12-09T00:00:00Z"
+      },
+      "tools": {
+        "bash": [
+          {
+            "when": "true",
+            "then": "deny",
+            "reason": "why"
+          }
+        ]
+      }
+    },
+    "call": {
+      "tool": "read_file",
+      "input": {},
+      "agent": {
+        "name": "coder",
+        "depth": 0
+      },
+      "workspace": "/work/tree"
+    },
+    "now": "2026-12-08T12:00:00Z",
+    "current_epoch": 2,
+    "expect": {
+      "verdict": "auto"
+    }
+  },
+  {
+    "name": "listed tool, rule false",
+    "ir": {
+      "ir_version": 1,
+      "lease": {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "epoch": 2,
+        "expires_at": "2026-12-09T00:00:00Z"
+      },
+      "tools": {
+        "bash": [
+          {
+            "when": "false",
+            "then": "deny",
+            "reason": "why"
+          }
+        ]
+      }
+    },
+    "call": {
+      "tool": "bash",
+      "input": {},
+      "agent": {
+        "name": "coder",
+        "depth": 0
+      },
+      "workspace": "/work/tree"
+    },
+    "now": "2026-12-08T12:00:00Z",
+    "current_epoch": 2,
+    "expect": {
+      "verdict": "auto"
+    }
+  },
+  {
+    "name": "deny fires",
+    "ir": {
+      "ir_version": 1,
+      "lease": {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "epoch": 2,
+        "expires_at": "2026-12-09T00:00:00Z"
+      },
+      "tools": {
+        "bash": [
+          {
+            "when": "matches(input.command, \"^git (commit|push)\")",
+            "then": "deny",
+            "reason": "why"
+          }
+        ]
+      }
+    },
+    "call": {
+      "tool": "bash",
+      "input": {
+        "command": "git push origin main"
+      },
+      "agent": {
+        "name": "coder",
+        "depth": 0
+      },
+      "workspace": "/work/tree"
+    },
+    "now": "2026-12-08T12:00:00Z",
+    "current_epoch": 2,
+    "expect": {
+      "verdict": "deny"
+    }
+  },
+  {
+    "name": "human fires",
+    "ir": {
+      "ir_version": 1,
+      "lease": {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "epoch": 2,
+        "expires_at": "2026-12-09T00:00:00Z"
+      },
+      "tools": {
+        "bash": [
+          {
+            "when": "matches(input.command, \"^git (commit|push)\")",
+            "then": "human",
+            "reason": "why"
+          }
+        ]
+      }
+    },
+    "call": {
+      "tool": "bash",
+      "input": {
+        "command": "git commit -m x"
+      },
+      "agent": {
+        "name": "coder",
+        "depth": 0
+      },
+      "workspace": "/work/tree"
+    },
+    "now": "2026-12-08T12:00:00Z",
+    "current_epoch": 2,
+    "expect": {
+      "verdict": "human"
+    }
+  },
+  {
+    "name": "parent fires",
+    "ir": {
+      "ir_version": 1,
+      "lease": {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "epoch": 2,
+        "expires_at": "2026-12-09T00:00:00Z"
+      },
+      "tools": {
+        "bash": [
+          {
+            "when": "matches(input.command, \"^git (commit|push)\")",
+            "then": "parent",
+            "reason": "why"
+          }
+        ]
+      }
+    },
+    "call": {
+      "tool": "bash",
+      "input": {
+        "command": "git push"
+      },
+      "agent": {
+        "name": "coder",
+        "depth": 0
+      },
+      "workspace": "/work/tree"
+    },
+    "now": "2026-12-08T12:00:00Z",
+    "current_epoch": 2,
+    "expect": {
+      "verdict": "parent"
+    }
+  },
+  {
+    "name": "rule does not match a different command",
+    "ir": {
+      "ir_version": 1,
+      "lease": {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "epoch": 2,
+        "expires_at": "2026-12-09T00:00:00Z"
+      },
+      "tools": {
+        "bash": [
+          {
+            "when": "matches(input.command, \"^git (commit|push)\")",
+            "then": "deny",
+            "reason": "why"
+          }
+        ]
+      }
+    },
+    "call": {
+      "tool": "bash",
+      "input": {
+        "command": "git status"
+      },
+      "agent": {
+        "name": "coder",
+        "depth": 0
+      },
+      "workspace": "/work/tree"
+    },
+    "now": "2026-12-08T12:00:00Z",
+    "current_epoch": 2,
+    "expect": {
+      "verdict": "auto"
+    }
+  },
+  {
+    "name": "deny outranks parent when both fire",
+    "ir": {
+      "ir_version": 1,
+      "lease": {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "epoch": 2,
+        "expires_at": "2026-12-09T00:00:00Z"
+      },
+      "tools": {
+        "bash": [
+          {
+            "when": "true",
+            "then": "parent",
+            "reason": "why"
+          },
+          {
+            "when": "true",
+            "then": "deny",
+            "reason": "why"
+          }
+        ]
+      }
+    },
+    "call": {
+      "tool": "bash",
+      "input": {},
+      "agent": {
+        "name": "coder",
+        "depth": 0
+      },
+      "workspace": "/work/tree"
+    },
+    "now": "2026-12-08T12:00:00Z",
+    "current_epoch": 2,
+    "expect": {
+      "verdict": "deny"
+    }
+  },
+  {
+    "name": "human outranks parent",
+    "ir": {
+      "ir_version": 1,
+      "lease": {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "epoch": 2,
+        "expires_at": "2026-12-09T00:00:00Z"
+      },
+      "tools": {
+        "bash": [
+          {
+            "when": "true",
+            "then": "parent",
+            "reason": "why"
+          },
+          {
+            "when": "true",
+            "then": "human",
+            "reason": "why"
+          }
+        ]
+      }
+    },
+    "call": {
+      "tool": "bash",
+      "input": {},
+      "agent": {
+        "name": "coder",
+        "depth": 0
+      },
+      "workspace": "/work/tree"
+    },
+    "now": "2026-12-08T12:00:00Z",
+    "current_epoch": 2,
+    "expect": {
+      "verdict": "human"
+    }
+  },
+  {
+    "name": "deny outranks human",
+    "ir": {
+      "ir_version": 1,
+      "lease": {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "epoch": 2,
+        "expires_at": "2026-12-09T00:00:00Z"
+      },
+      "tools": {
+        "bash": [
+          {
+            "when": "true",
+            "then": "human",
+            "reason": "why"
+          },
+          {
+            "when": "true",
+            "then": "deny",
+            "reason": "why"
+          }
+        ]
+      }
+    },
+    "call": {
+      "tool": "bash",
+      "input": {},
+      "agent": {
+        "name": "coder",
+        "depth": 0
+      },
+      "workspace": "/work/tree"
+    },
+    "now": "2026-12-08T12:00:00Z",
+    "current_epoch": 2,
+    "expect": {
+      "verdict": "deny"
+    }
+  },
+  {
+    "name": "tie of equal severity keeps the verdict",
+    "ir": {
+      "ir_version": 1,
+      "lease": {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "epoch": 2,
+        "expires_at": "2026-12-09T00:00:00Z"
+      },
+      "tools": {
+        "bash": [
+          {
+            "when": "true",
+            "then": "human",
+            "reason": "why"
+          },
+          {
+            "when": "true",
+            "then": "human",
+            "reason": "why"
+          }
+        ]
+      }
+    },
+    "call": {
+      "tool": "bash",
+      "input": {},
+      "agent": {
+        "name": "coder",
+        "depth": 0
+      },
+      "workspace": "/work/tree"
+    },
+    "now": "2026-12-08T12:00:00Z",
+    "current_epoch": 2,
+    "expect": {
+      "verdict": "human"
+    }
+  },
+  {
+    "name": "a parent rule and a rule that does not fire",
+    "ir": {
+      "ir_version": 1,
+      "lease": {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "epoch": 2,
+        "expires_at": "2026-12-09T00:00:00Z"
+      },
+      "tools": {
+        "bash": [
+          {
+            "when": "false",
+            "then": "deny",
+            "reason": "why"
+          },
+          {
+            "when": "true",
+            "then": "parent",
+            "reason": "why"
+          }
+        ]
+      }
+    },
+    "call": {
+      "tool": "bash",
+      "input": {},
+      "agent": {
+        "name": "coder",
+        "depth": 0
+      },
+      "workspace": "/work/tree"
+    },
+    "now": "2026-12-08T12:00:00Z",
+    "current_epoch": 2,
+    "expect": {
+      "verdict": "parent"
+    }
+  },
+  {
+    "name": "input field read",
+    "ir": {
+      "ir_version": 1,
+      "lease": {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "epoch": 2,
+        "expires_at": "2026-12-09T00:00:00Z"
+      },
+      "tools": {
+        "bash": [
+          {
+            "when": "input.path == \"/etc/passwd\"",
+            "then": "deny",
+            "reason": "why"
+          }
+        ]
+      }
+    },
+    "call": {
+      "tool": "bash",
+      "input": {
+        "path": "/etc/passwd"
+      },
+      "agent": {
+        "name": "coder",
+        "depth": 0
+      },
+      "workspace": "/work/tree"
+    },
+    "now": "2026-12-08T12:00:00Z",
+    "current_epoch": 2,
+    "expect": {
+      "verdict": "deny"
+    }
+  },
+  {
+    "name": "tool variable names a different tool",
+    "ir": {
+      "ir_version": 1,
+      "lease": {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "epoch": 2,
+        "expires_at": "2026-12-09T00:00:00Z"
+      },
+      "tools": {
+        "*": [
+          {
+            "when": "tool == \"bash\"",
+            "then": "human",
+            "reason": "why"
+          }
+        ]
+      }
+    },
+    "call": {
+      "tool": "bash",
+      "input": {},
+      "agent": {
+        "name": "coder",
+        "depth": 0
+      },
+      "workspace": "/work/tree"
+    },
+    "now": "2026-12-08T12:00:00Z",
+    "current_epoch": 2,
+    "expect": {
+      "verdict": "auto"
+    }
+  },
+  {
+    "name": "agent depth above zero parks",
+    "ir": {
+      "ir_version": 1,
+      "lease": {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "epoch": 2,
+        "expires_at": "2026-12-09T00:00:00Z"
+      },
+      "tools": {
+        "bash": [
+          {
+            "when": "agent.depth > 0",
+            "then": "parent",
+            "reason": "why"
+          }
+        ]
+      }
+    },
+    "call": {
+      "tool": "bash",
+      "input": {},
+      "agent": {
+        "name": "helper",
+        "depth": 1
+      },
+      "workspace": "/work/tree"
+    },
+    "now": "2026-12-08T12:00:00Z",
+    "current_epoch": 2,
+    "expect": {
+      "verdict": "parent"
+    }
+  },
+  {
+    "name": "agent depth zero does not park",
+    "ir": {
+      "ir_version": 1,
+      "lease": {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "epoch": 2,
+        "expires_at": "2026-12-09T00:00:00Z"
+      },
+      "tools": {
+        "bash": [
+          {
+            "when": "agent.depth > 0",
+            "then": "parent",
+            "reason": "why"
+          }
+        ]
+      }
+    },
+    "call": {
+      "tool": "bash",
+      "input": {},
+      "agent": {
+        "name": "coder",
+        "depth": 0
+      },
+      "workspace": "/work/tree"
+    },
+    "now": "2026-12-08T12:00:00Z",
+    "current_epoch": 2,
+    "expect": {
+      "verdict": "auto"
+    }
+  },
+  {
+    "name": "workspace prefix",
+    "ir": {
+      "ir_version": 1,
+      "lease": {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "epoch": 2,
+        "expires_at": "2026-12-09T00:00:00Z"
+      },
+      "tools": {
+        "write_file": [
+          {
+            "when": "workspace.startsWith(\"/work\")",
+            "then": "human",
+            "reason": "why"
+          }
+        ]
+      }
+    },
+    "call": {
+      "tool": "write_file",
+      "input": {},
+      "agent": {
+        "name": "coder",
+        "depth": 0
+      },
+      "workspace": "/work/tree"
+    },
+    "now": "2026-12-08T12:00:00Z",
+    "current_epoch": 2,
+    "expect": {
+      "verdict": "human"
+    }
+  },
+  {
+    "name": "RE2 matches, true",
+    "ir": {
+      "ir_version": 1,
+      "lease": {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "epoch": 2,
+        "expires_at": "2026-12-09T00:00:00Z"
+      },
+      "tools": {
+        "bash": [
+          {
+            "when": "matches(input.command, \"^git (commit|push)\")",
+            "then": "deny",
+            "reason": "why"
+          }
+        ]
+      }
+    },
+    "call": {
+      "tool": "bash",
+      "input": {
+        "command": "git commit"
+      },
+      "agent": {
+        "name": "coder",
+        "depth": 0
+      },
+      "workspace": "/work/tree"
+    },
+    "now": "2026-12-08T12:00:00Z",
+    "current_epoch": 2,
+    "expect": {
+      "verdict": "deny"
+    }
+  },
+  {
+    "name": "RE2 matches, false",
+    "ir": {
+      "ir_version": 1,
+      "lease": {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "epoch": 2,
+        "expires_at": "2026-12-09T00:00:00Z"
+      },
+      "tools": {
+        "bash": [
+          {
+            "when": "matches(input.command, \"^git (commit|push)\")",
+            "then": "deny",
+            "reason": "why"
+          }
+        ]
+      }
+    },
+    "call": {
+      "tool": "bash",
+      "input": {
+        "command": "echo git commit"
+      },
+      "agent": {
+        "name": "coder",
+        "depth": 0
+      },
+      "workspace": "/work/tree"
+    },
+    "now": "2026-12-08T12:00:00Z",
+    "current_epoch": 2,
+    "expect": {
+      "verdict": "auto"
+    }
+  },
+  {
+    "name": "missing input key is a rule error",
+    "ir": {
+      "ir_version": 1,
+      "lease": {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "epoch": 2,
+        "expires_at": "2026-12-09T00:00:00Z"
+      },
+      "tools": {
+        "bash": [
+          {
+            "when": "input.command == \"ls\"",
+            "then": "parent",
+            "reason": "why"
+          }
+        ]
+      }
+    },
+    "call": {
+      "tool": "bash",
+      "input": {},
+      "agent": {
+        "name": "coder",
+        "depth": 0
+      },
+      "workspace": "/work/tree"
+    },
+    "now": "2026-12-08T12:00:00Z",
+    "current_epoch": 2,
+    "expect": {
+      "verdict": "deny"
+    }
+  },
+  {
+    "name": "non-bool when is a rule error",
+    "ir": {
+      "ir_version": 1,
+      "lease": {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "epoch": 2,
+        "expires_at": "2026-12-09T00:00:00Z"
+      },
+      "tools": {
+        "bash": [
+          {
+            "when": "input.n + 1",
+            "then": "parent",
+            "reason": "why"
+          }
+        ]
+      }
+    },
+    "call": {
+      "tool": "bash",
+      "input": {
+        "n": 1
+      },
+      "agent": {
+        "name": "coder",
+        "depth": 0
+      },
+      "workspace": "/work/tree"
+    },
+    "now": "2026-12-08T12:00:00Z",
+    "current_epoch": 2,
+    "expect": {
+      "verdict": "deny"
+    }
+  },
+  {
+    "name": "malformed CEL is a rule error",
+    "ir": {
+      "ir_version": 1,
+      "lease": {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "epoch": 2,
+        "expires_at": "2026-12-09T00:00:00Z"
+      },
+      "tools": {
+        "bash": [
+          {
+            "when": "input.command ==",
+            "then": "parent",
+            "reason": "why"
+          }
+        ]
+      }
+    },
+    "call": {
+      "tool": "bash",
+      "input": {
+        "command": "ls"
+      },
+      "agent": {
+        "name": "coder",
+        "depth": 0
+      },
+      "workspace": "/work/tree"
+    },
+    "now": "2026-12-08T12:00:00Z",
+    "current_epoch": 2,
+    "expect": {
+      "verdict": "deny"
+    }
+  },
+  {
+    "name": "a rule error outranks a parent that fires",
+    "ir": {
+      "ir_version": 1,
+      "lease": {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "epoch": 2,
+        "expires_at": "2026-12-09T00:00:00Z"
+      },
+      "tools": {
+        "bash": [
+          {
+            "when": "true",
+            "then": "parent",
+            "reason": "why"
+          },
+          {
+            "when": "input.missing",
+            "then": "human",
+            "reason": "why"
+          }
+        ]
+      }
+    },
+    "call": {
+      "tool": "bash",
+      "input": {},
+      "agent": {
+        "name": "coder",
+        "depth": 0
+      },
+      "workspace": "/work/tree"
+    },
+    "now": "2026-12-08T12:00:00Z",
+    "current_epoch": 2,
+    "expect": {
+      "verdict": "deny"
+    }
+  },
+  {
+    "name": "then auto in the IR is a rule error",
+    "ir": {
+      "ir_version": 1,
+      "lease": {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "epoch": 2,
+        "expires_at": "2026-12-09T00:00:00Z"
+      },
+      "tools": {
+        "bash": [
+          {
+            "when": "true",
+            "then": "auto",
+            "reason": "why"
+          }
+        ]
+      }
+    },
+    "call": {
+      "tool": "bash",
+      "input": {},
+      "agent": {
+        "name": "coder",
+        "depth": 0
+      },
+      "workspace": "/work/tree"
+    },
+    "now": "2026-12-08T12:00:00Z",
+    "current_epoch": 2,
+    "expect": {
+      "verdict": "deny"
+    }
+  }
+]

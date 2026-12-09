@@ -50,6 +50,7 @@ from .bindings import (
     NOTIFICATION_MESSAGE,
     NOTIFICATION_WHEN,
     OBJECTIVE_CONDITION,
+    TOOL_RULE_WHEN,
 )
 from .cel import compile_cel, measure_refs, path_refs
 from .duration import Duration, parse_duration
@@ -1318,6 +1319,55 @@ class ExportProjection(BaseModel):
     )
 
 
+class ToolThen(str, Enum):
+    """What a tool rule does when its `when` is true. Each value tightens: there is no
+    `auto`, so a rule cannot loosen the capability it sits in (goal #17)."""
+
+    deny = "deny"  # refuses the call
+    parent = "parent"  # parks the call for the parent agent to release
+    human = "human"  # parks the call for a person to release
+
+
+class ToolRule(BaseModel):
+    """One tightening rule on a runtime tool of a delegated coding capability. The verdict
+    over a call is the most severe rule that fires (deny, then human, then parent); a rule
+    that cannot be evaluated denies the call (fail closed)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    when: str = Field(
+        description="CEL over `tool` (the tool's name), `input` (the call's arguments), "
+        "`agent` (`name`, `depth`) and `workspace` (the folder the agent works in). `matches(s, re)` "
+        "uses RE2 syntax. Checked at load: a malformed expression, a name outside those four, or "
+        "`matches()` on a host without `re2` refuses the bundle."
+    )
+    then: ToolThen = Field(
+        description="`deny` refuses the call, `parent` parks it for the parent agent and `human` "
+        "for a person. `auto` is refused at load: a rule tightens and never loosens."
+    )
+    reason: Annotated[str, StringConstraints(min_length=1)] = Field(
+        description="Why the rule fires, shown to the agent and in the audit record. Required and "
+        "non-empty."
+    )
+
+    @field_validator("then", mode="before")
+    @classmethod
+    def _never_auto(cls, v: object) -> object:
+        if v == "auto":
+            raise ValueError(
+                "`then: auto` is refused: a tool rule only tightens the capability (it may say "
+                "deny, parent or human)"
+            )
+        return v
+
+    @field_validator("when")
+    @classmethod
+    def _when_is_checked_cel(cls, v: str) -> str:
+        compile_cel(v)
+        TOOL_RULE_WHEN.refuse_unbound(v)
+        return v
+
+
 class Capability(BaseModel):
     """A registered action — the agent-specific method surface. The model may
     *propose* it and a consumer may *invoke* it on-demand; either way it goes
@@ -1422,6 +1472,14 @@ class Capability(BaseModel):
         description="The roles that may approve a proposal of this method that is held. "
         "Empty keeps the rule without it. Refused at load unless `approval` is 'human', "
         "since no other mode holds a proposal for a person.",
+    )
+
+    tools: dict[str, list[ToolRule]] | None = Field(
+        default=None,
+        description="Tightening rules for the runtime tools a delegated coding capability runs "
+        "through: tool name -> rules. List only the tools a rule tightens: an unlisted tool "
+        "follows the capability. Absent changes nothing. A child's rules are the parent's plus "
+        "its own, and it may drop none.",
     )
 
     @field_validator("params_schema", "returns")

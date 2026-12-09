@@ -296,6 +296,7 @@ through validate -> approve -> execute (see DESIGN.md §6). Capabilities are
 | `returns` | `dict[str, Any] \| None` | `null` | Optional JSON Schema (Draft 2020-12; an invalid one is refused at load) for the handler's result. The executor checks the result against it after the handler has run, so its effect has happened: a result that fails is recorded as `invalid_result`, not `success`. Shown in the definition view. |
 | `risk` | `RiskTier` | required | A load-time classification (ADR 0003 §1): `dangerous` may only be `human`- or `deny`-approved. No gate or executor reads it, and `read_only` and `mutating` differ in nothing but the label the definition view shows. |
 | `secret_ref` | `str \| None` | `null` | Vault pointer for the handler's OWN outbound credential; never inline. Resolved on every call and given to the handler as the keyword `secret`; the handler must accept it, and `secret` is not a param. |
+| `tools` | `dict[str, list[ToolRule]] \| None` | `null` | Tightening rules for the runtime tools a delegated coding capability runs through: tool name -> rules. List only the tools a rule tightens: an unlisted tool follows the capability. Absent changes nothing. A child's rules are the parent's plus its own, and it may drop none. |
 | `workspace` | `bool` | `false` | True: Loom calls the handler with `workspace=<Path>`, a folder it creates for this method inside the store's own data folder (`<store folder>/workspaces/<bundle name>/<method>/`). The bundle names no path and the model never sees it, so it is not a param: a `workspace` key in `params_schema` is refused, and so is a method name that is not a plain name (the bundle's own name must always be one). The handler must accept `workspace=`, checked when the registry is built (ADR 0008 §1). In a run a harness drives over a folder it was given (the native harness over a worker's worktree), every workspace method gets that one folder instead, and the model, which works in it, may see its path. |
 
 ## ChatChannel
@@ -1252,6 +1253,31 @@ No warm (summarized) tier: summarization is `summary_buffer`'s. Cold embeddings
 | `hot` | `int` | `20` | How many of the most recent observations the memory block shows verbatim, newest first, within `token_budget`. Zero shows none and the cold tier still renders; a negative value is refused at load. |
 | `policy` | `Literal` | `"tiered"` | Selects this policy: the recent observations verbatim, then the compacted aggregates. The default when `memory:` is left out. |
 | `token_budget` | `int` | `8000` | Cap, in estimated tokens (characters / 4), on the memory block of a cycle's prompt: the recent observations first, then for `tiered` the compacted aggregates in what is left. The system prompt, goal and measures are outside it. With `inference.session: keep` the same cap bounds the observations that arrived since the session's last reply. Zero leaves the block empty; a negative value is refused at load. |
+
+## ToolRule
+
+One tightening rule on a runtime tool of a delegated coding capability. The verdict
+over a call is the most severe rule that fires (deny, then human, then parent); a rule
+that cannot be evaluated denies the call (fail closed).
+
+**Fields:** (named as a bundle spells them)
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `reason` | `str` | required | Why the rule fires, shown to the agent and in the audit record. Required and non-empty. |
+| `then` | `ToolThen` | required | `deny` refuses the call, `parent` parks it for the parent agent and `human` for a person. `auto` is refused at load: a rule tightens and never loosens. |
+| `when` | `str` | required | CEL over `tool` (the tool's name), `input` (the call's arguments), `agent` (`name`, `depth`) and `workspace` (the folder the agent works in). `matches(s, re)` uses RE2 syntax. Checked at load: a malformed expression, a name outside those four, or `matches()` on a host without `re2` refuses the bundle. |
+
+## ToolThen
+
+**Enum:** What a tool rule does when its `when` is true. Each value tightens: there is no
+`auto`, so a rule cannot loosen the capability it sits in (goal #17).
+
+**Values:**
+
+- `deny` = `deny` — refuses the call
+- `human` = `human` — parks the call for a person to release
+- `parent` = `parent` — parks the call for the parent agent to release
 
 ## Transport
 

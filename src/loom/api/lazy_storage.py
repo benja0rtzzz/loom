@@ -99,6 +99,11 @@ class PendingStorage(StorageBackend):
         # returns None. Reentrant: `_read` holds it across `_ready` and the call.
         self._reader_lock = threading.RLock()
 
+    @property
+    def path(self) -> Path:
+        """The store file this wrapper reads and writes: the same one `SqliteStorageBackend.path` names."""
+        return self._path
+
     def _ready(self) -> SqliteStorageBackend | None:
         """The read-only connection once the store is readable, else `None`:
         before `loom.core` has ever created the file, or while the store is
