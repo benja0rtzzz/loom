@@ -3,30 +3,13 @@
 **Decision.** Every tracked path belongs to exactly one kind in `kinds.toml`, and every kind is
 bounded by a budget, a required shape or a generator, so nothing an agent writes grows unchecked.
 
-1. **One kind per path.** A tracked path matches exactly one kind's globs; none, or two, refuses
-   the commit, so no content sits outside a bound and no two bounds disagree about it.
-2. **Every kind is bounded.** A kind sets a per-file and total budget, a required shape
-   (patterns, frontmatter, a docstring cap, a test-name cap) or a generator whose output is
-   compared with the file. The manifest loader refuses a kind that checks nothing: an unbounded
-   kind is a sink.
-3. **Budgets only ratchet.** Each starts at the measured size; a file may shrink freely; a limit
-   is never raised to make room: it grows by a `kinds.toml` edit in that commit, held for the
-   maintainer by `scripts/danger.py`. Numbers live in the manifest, never in an ADR or a script:
-   one place to read, one to argue with.
-4. **One checker reads the manifest.** `scripts/kinds.py` serves pre-commit (the staged blobs
-   against the manifest the commit carries, so a budget and its file move together), the suite
-   (the whole tree) and the landing door. A commit holds staged files to their kind; legacy
-   content over budget waits until it is next staged.
-5. **The checkout is clean.** Untracked or ignored paths outside `[tree]`'s allowlist block ending
-   a turn (the Stop hook, once per stop, never in a loop) and block landing from the main
-   checkout. Tracked edits are not this rule's business.
-6. **Agent memory carries caps.** `scripts/agent_hooks.py` denies a write to
-   agent memory that leaves the index over `[memory]`'s lines or line length, or
-   a memory over its words or without its frontmatter, so memory cannot become the unbounded
-   store the repo no longer allows.
-7. **Staleness is flagged, never deleted.** At session start each memory naming a repo path,
-   script or flag the checkout lacks is reported to the agent, which decides: a memory may name
-   another repo, and only its owner knows.
+1. **One kind per path.** A path matching no kind, or two, refuses the commit, so no two bounds disagree about it.
+2. **Every kind is bounded.** A kind sets a budget, a required shape or a generator whose output is compared with the file. A kind that checks nothing is refused: an unbounded kind is a sink.
+3. **Budgets only ratchet.** A file may shrink freely; a limit is never raised to make room. It grows only by a `kinds.toml` edit held for the maintainer (`scripts/danger.py`). Numbers live in the manifest, never in an ADR or a script.
+4. **One checker reads the manifest** (`scripts/kinds.py`), at pre-commit, in the suite and at landing, so a budget and its file move together.
+5. **The checkout is clean.** Untracked or ignored paths outside the allowlist block ending a turn and landing. Tracked edits are not this rule's business.
+6. **Agent memory carries caps** (`scripts/agent_hooks.py`): a memory write that breaks the index or per-memory caps is denied, so memory cannot become an unbounded store.
+7. **Staleness is flagged, never deleted.** A memory naming a path the checkout lacks is reported to the agent, and only its owner decides.
 
 **Verify.** `tests/test_kinds.py::test_a_path_with_no_kind_is_refused`,
 `tests/test_kinds.py::test_a_path_in_two_kinds_is_refused`,
