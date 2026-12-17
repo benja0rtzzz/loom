@@ -9,7 +9,6 @@ Domain logic stays out of the core (CLAUDE.md "Core or bundle?"), so the handler
 - `worker.work` runs a Claude Code harness in a worktree and reports to the parent; a bounce is a fresh worker;
 - `reviewer.judge` is the goal's one review, over its critical units, in a scratch copy of the goal branch's tree;
 - `publish.publish` and `hold.hold` run the doors from the checkout Loom was started in (`hold` lands the goal);
-- `native.files` and `native.run_tests` are the native worker's tools (`bundle.native-coder.yaml`).
 
 `records` is the one definition of what the loop keeps in the parent's log.
 """

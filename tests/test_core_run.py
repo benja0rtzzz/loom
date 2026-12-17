@@ -2,11 +2,12 @@
 
 Each test drives a real bundle (real store, registry, gate, executor, observations) with replies scripted through the
 `ChatTransport` seam; `HttpChatTransport` over `httpx.MockTransport` stands in for a provider that errors, times out or is
-revoked. What the harness makes of a stop is `tests/test_harness_native.py`'s.
+revoked.
 """
 
 from __future__ import annotations
 
+import ast
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -462,3 +463,14 @@ async def test_the_actor_reaches_the_gate(folders):
     await go(b, (folders[0].parent / "other", folders[1]), Script(reply(call("gated"))), max_cycles=1)
     assert [r["outcome"] for r in seen(b, folders[0])] == ["success"]
     assert [r["outcome"] for r in seen(b, folders[0].parent / "other")] == ["rejected"]
+
+
+def test_run_never_imports_devloop() -> None:
+    """The driver is the core's and the dev loop is a bundle's: no import of it in `core/run.py`, lazy ones included."""
+    named: set[str] = set()
+    for node in ast.walk(ast.parse(Path(run_module.__file__).read_text())):
+        if isinstance(node, ast.Import):
+            named.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            named.add(node.module)
+    assert not [name for name in named if name.split(".")[0] == "loom_devloop"]

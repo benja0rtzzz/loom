@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import threading
 from pathlib import Path
 
 from ..config import load_bundle
@@ -33,7 +34,7 @@ _SERVER_LIBS = ("uvicorn", "fastapi", "starlette")
 try:
     import uvicorn
 
-    from .app import LOOPBACK_HOSTS, create_app
+    from .app import LOOPBACK_HOSTS, create_app, delegation_for_api
     from .tokens import TokenCheck, namespace_for
 
     _SERVER_IMPORT_ERROR: ModuleNotFoundError | None = None
@@ -49,6 +50,7 @@ except ModuleNotFoundError as _exc:
     LOOPBACK_HOSTS = None  # type: ignore[assignment]
     create_app = None  # type: ignore[assignment]
     TokenCheck = namespace_for = None  # type: ignore[assignment,misc]
+    delegation_for_api = None  # type: ignore[assignment]
     _SERVER_IMPORT_ERROR = _exc
 
 
@@ -66,6 +68,21 @@ def _supervision(bundle, bundle_path: str, host: str, port: int, secrets: FileSe
     return Supervision(
         base_dir=Path(bundle_path).resolve().parent, self_api=f"http://{reply_host}:{port}", secrets=secrets,
     )
+
+
+def _serve(app, *, host: str, port: int, stopping: threading.Event) -> None:
+    """Serve `app` until SIGINT or SIGTERM. uvicorn's own handler for either signal also sets `stopping` at once, before
+    uvicorn waits for in-flight requests, so a delegated run those requests wait on is stopped too (ADR 0016 rule 5)."""
+
+    class StoppingServer(uvicorn.Server):
+        def handle_exit(self, sig, frame) -> None:
+            stopping.set()
+            super().handle_exit(sig, frame)
+
+    server = StoppingServer(uvicorn.Config(app, host=host, port=port))
+    server.run()
+    if not server.started:  # what `uvicorn.run` does on a failed start: exit 1, with uvicorn's own message
+        sys.exit(1)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -90,6 +107,13 @@ def main(argv: list[str] | None = None) -> int:
         help="also admit this Host header (repeatable), e.g. a LAN IP behind --host 0.0.0.0",
     )
     parser.add_argument(
+        "--workspace",
+        default=None,
+        metavar="FOLDER",
+        help="hand every workspace: true capability this one folder (a git worktree the coding runtime works in), "
+        "as `loom.core.run.drive` does; omit for each capability its own folder",
+    )
+    parser.add_argument(
         "--viewer",
         default=None,
         metavar="DIR",
@@ -106,6 +130,11 @@ def main(argv: list[str] | None = None) -> int:
         # Starlette reads "*" as allow-any and "*.x" as a domain wildcard; the
         # flag names concrete hosts only, or it reopens DNS rebinding (ADR 0008).
         parser.error("--allow-host takes a concrete host name, not a wildcard")
+    workspace: Path | None = None
+    if args.workspace is not None:
+        workspace = Path(args.workspace)
+        if not workspace.is_dir():
+            parser.error(f"--workspace is not a directory: {workspace}")
     viewer_dir: Path | None = None
     if args.viewer is not None:
         viewer_dir = Path(args.viewer)
@@ -133,20 +162,34 @@ def main(argv: list[str] | None = None) -> int:
     # they turn out.
     # Every route but liveness refuses a request without a token this agent issued (`python -m loom.api.tokens`).
     secrets = FileSecretBackend()
+    stopping = threading.Event()  # set when a SIGINT or SIGTERM arrives (`_serve`); every delegation factory shares it
     commands = LazyCommands(
         lambda: build_commands(
             bundle, storage, supervision=_supervision(bundle, args.bundle_path, args.host, args.port, secrets),
+            workspace=workspace,
+            delegation_for=delegation_for_api(
+                bundle, storage=storage, store_path=storage.path, public_url=public_url, secrets=secrets, commands=commands,
+                stopping=stopping,
+            ),
         )
     )
     signin = TokenCheck(secrets, namespace_for(bundle.name))
+    # The URL a delegated run calls back to: this server on the machine it runs on, and none without a fixed port.
+    public_url = f"http://{'127.0.0.1' if args.host == '0.0.0.0' else args.host}:{args.port}" if args.port else None
+    if workspace is not None and storage.path is not None and Path(storage.path).resolve().is_relative_to(workspace.resolve()):
+        # The store holds the ledger: inside the workspace, `git add --all` would stage it with the change (as `drive` refuses).
+        parser.error(f"the store ({storage.path}) is inside --workspace ({workspace}), so the ledger would land in the change")
     if not signin.callers():
         print(
             "python -m loom.api: no caller holds a token for this agent yet; issue one with "
             f"`python -m loom.api.tokens issue {args.bundle_path} <caller-id>`",
             file=sys.stderr,
         )
-    app = create_app(bundle, storage, signin=signin, allowed_hosts=allowed, viewer_dir=viewer_dir, commands=commands, secrets=secrets)
-    uvicorn.run(app, host=args.host, port=args.port)
+    app = create_app(
+        bundle, storage, signin=signin, allowed_hosts=allowed, viewer_dir=viewer_dir, commands=commands, secrets=secrets,
+        public_url=public_url, workspace=workspace, stopping=stopping, base_dir=Path(args.bundle_path).resolve().parent,
+    )
+    _serve(app, host=args.host, port=args.port, stopping=stopping)
     return 0
 
 

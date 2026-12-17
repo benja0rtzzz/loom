@@ -147,6 +147,21 @@ async def test_approve_executes_records_actor(tmp_path):
     assert approved_row.validation_result["release_action"] == "approve"
 
 
+async def test_run_actor_releases_nothing(tmp_path):
+    """Regression: a run's token could release an ordinary proposal, since only its own escalations were guarded.
+    A run releases nothing: neither approve nor reject takes its token, and the proposal stays parked."""
+    bundle, storage, registry, executor = _rig(tmp_path)
+    await park(executor, "p-run", amount=42)
+    run = Principal(id="run-00000000-0000", kind=PrincipalKind.service, authenticated=True)
+
+    with pytest.raises(release.NotAnApprover):
+        await release.approve(bundle, storage, registry, executor, proposal_id="p-run", actor=run)
+    with pytest.raises(release.NotAnApprover):
+        await release.reject(storage, executor, proposal_id="p-run", actor=run)
+
+    assert [p.proposal_id for p in release.list_pending(storage)] == ["p-run"]
+
+
 # --- approve: condition no longer holds -> fails, never executes -------------------
 
 

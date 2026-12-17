@@ -159,20 +159,13 @@ class Ran(NamedTuple):
     skipped: int
 
 
-async def run_suites(
-    root: Path | None, worktree: Path, name: str, runs: list[Suite], scratch: Path, *, timeout: float | None = None, sealed: bool = False,
-) -> Ran:
+async def run_suites(root: Path, worktree: Path, name: str, runs: list[Suite], scratch: Path) -> Ran:
     """Run each suite confined and copy what pytest wrote to `RESULTS` of the checkout `root` (stale files of this unit gone first,
-    so an earlier result is never read as this run's). A `root` of None copies nothing: a check no one publishes from (a native
-    worker's own, `loom_devloop.native`) must not write where the suite-results tap reads. `timeout` bounds each suite, `TESTS_TIMEOUT`
-    by default. `sealed` is for tests a model wrote itself: an environment of what a test run needs (`proc.sealed_env`), the worktree's
-    git read-only, Loom's secret store and the user's login files unreadable (`sandbox.credential_places`) and no other process
-    inspectable (its environment would hold Loom's keys)."""
-    results = root / RESULTS if root is not None else None
-    if results is not None:
-        results.mkdir(parents=True, exist_ok=True)
-        for stale in (*results.glob(f"{name}.xml"), *results.glob(f"{name}--*.xml")):
-            stale.unlink()
+    so an earlier result is never read as this run's)."""
+    results = root / RESULTS
+    results.mkdir(parents=True, exist_ok=True)
+    for stale in (*results.glob(f"{name}.xml"), *results.glob(f"{name}--*.xml")):
+        stale.unlink()
     tmp, junit = scratch / "tmp", scratch / "junit"
     tmp.mkdir()
     junit.mkdir()
@@ -183,12 +176,10 @@ async def run_suites(
         xml = junit / run.file
         pytest = ["pytest", "-q", "-p", "no:cacheprovider", *run.files, f"--junitxml={xml}"]
         argv = ["uv", "run", "--offline", *(["--package", run.package] if run.package else []), *pytest]
-        bound = {"read_only": [worktree / ".git"], "unreadable": sandbox.credential_places(), "private_processes": True} if sealed else {}
-        confined = await sandbox.confine(argv, writable=writable, **bound)
-        env = proc.sealed_env(tmp) if sealed else proc.tests_env(tmp)
-        ran = await proc.run(confined, cwd=worktree, env=env, timeout=timeout or TESTS_TIMEOUT)
+        confined = await sandbox.confine(argv, writable=writable)
+        ran = await proc.run(confined, cwd=worktree, env=proc.tests_env(tmp), timeout=TESTS_TIMEOUT)
         counts = read_suite(xml)
-        if counts is not None and results is not None:
+        if counts is not None:
             shutil.copyfile(xml, results / run.file)  # Loom's copy lands where the tests cannot write
         if not passed(counts, ran.code):
             what = f"member suite {run.package}" if run.package else "covering tests"

@@ -178,7 +178,7 @@ def _served(monkeypatch, tmp_path, transport):
     monkeypatch.setattr("loom.api.__main__.load_bundle", lambda path: bundle)
     monkeypatch.setattr("loom.api.__main__.PendingStorage", lambda b: PendingStorage(b, folder))
     monkeypatch.setattr("loom.core.__main__.build_transport", lambda cfg, **_: transport)
-    monkeypatch.setattr("loom.api.__main__.uvicorn.run", lambda app, host, port: served.update(app=app))
+    monkeypatch.setattr("loom.api.__main__._serve", lambda app, *, host, port, stopping: served.update(app=app))
     headers = issue_on_disk(bundle, tmp_path)
     assert api_main(["bundle.yaml"]) == 0
     served["app"].state.test_headers = headers

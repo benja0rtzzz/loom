@@ -30,6 +30,7 @@ import jsonschema
 from ..audit.ledger import AuditEntry, CheckpointStage, LedgerOutcome
 from ..contracts.action import ActionProposal, ApprovalMode
 from ..contracts.bundle import AuditColumn, AuditConfig, AuditPayloads
+from ..delegated.context import Delegation
 from ..secrets import SecretBackend
 from ..storage.backend import StorageBackend
 from .gate import GateDecision
@@ -71,9 +72,14 @@ class Executor:
         workspace_for: Callable[[str], Path] | None = None,
         handler_timeout: float | None = None,
         secrets: SecretBackend | None = None,
+        delegation_for: Callable[[str], Delegation] | None = None,
     ) -> None:
         """`secrets` resolves a `secret_ref` capability's material on every call (ADR 0008);
         a registry with one and no `secrets` is refused here, at build, as `workspace_for` is.
+
+        `delegation_for` maps a method to the context its delegating capability's handler is handed
+        (`delegated/context.py`). Without it a delegating capability's proposal fails as a `handler_error`
+        naming Loom's API, not at build: a plain cycle has no API to call back to.
 
         `workspace_for` maps a method to its workspace folder: production passes
         `partial(loom.storage.workspace_dir, bundle)`, the same resolver in every process
@@ -105,6 +111,7 @@ class Executor:
                 "but this Executor was built without `secrets`, so none could be resolved"
             )
         self._secrets = secrets
+        self._delegation_for = delegation_for
         # Computed once: which payload columns this policy keeps. `full` reads
         # off every current `AuditColumn` member rather than naming the pair,
         # so it floats with the vocabulary the way `AuditConfig.payloads`'
@@ -126,6 +133,7 @@ class Executor:
         context_ref: str | None = None,
         cycle_id: str | None = None,
         handler_timeout: float | None = None,
+        escalation: dict[str, Any] | None = None,
     ) -> ExecutionResult:
         """Run one proposal through validate -> approve -> execute, given the
         `GateDecision` already computed for it (stage 3 — see module
@@ -135,7 +143,9 @@ class Executor:
         (`human`). `cycle_id` is the proposing cycle's own id,
         passed straight through to every row this call writes, ungated.
         `handler_timeout` bounds this call's handler alone; a turn passes its own bound here
-        (`core.chat`), and `None` falls back to the executor's."""
+        (`core.chat`), and `None` falls back to the executor's. `escalation` is the origin of a
+        delegated verdict (`delegated.escalation`), kept on the parked row so its release can refuse
+        the run that parked it (ADR 0016)."""
         self._write(
             proposal_id,
             CheckpointStage.proposed,
@@ -183,6 +193,9 @@ class Executor:
             )
 
         if decision.mode is not ApprovalMode.auto:
+            parked: dict[str, Any] = {"gate_reason": decision.reason} if decision.reason else {}
+            if escalation is not None:
+                parked["escalation"] = escalation
             # Fail-closed by construction: `auto`
             # is the only mode that proceeds past this point. `human` pends here
             # today; `parent` (engine-side routing — lineage, escalation — stays
@@ -195,7 +208,7 @@ class Executor:
                 context_ref=context_ref,
                 cycle_id=cycle_id,
                 outcome=LedgerOutcome.pending,
-                validation_result={"gate_reason": decision.reason} if decision.reason else None,
+                validation_result=parked or None,
             )
             return ExecutionResult(proposal_id, CheckpointStage.validated, LedgerOutcome.pending)
 
@@ -254,6 +267,16 @@ class Executor:
                 workspace = self._workspace_for(proposal.method)
                 workspace.mkdir(parents=True, exist_ok=True)
                 extra["workspace"] = workspace
+            if capability.tools is not None:
+                # A delegating capability runs in a runtime that calls back to this API: without one it cannot run.
+                if self._delegation_for is None:
+                    raise RuntimeError(
+                        f"delegated capability {proposal.method!r} needs Loom's API to run "
+                        "(serve the bundle with `python -m loom.api`); this process has none"
+                    )
+                extra["delegation"] = self._delegation_for(proposal.method)
+                if "proposal_id" in inspect.signature(handler).parameters:  # a delegating handler that closes its run's proposal
+                    extra["proposal_id"] = proposal_id
             if capability.secret_ref is not None:
                 assert self._secrets is not None  # `__init__` refused otherwise
                 # Per call: a revoked secret fails this call, the handler never reached.
@@ -278,14 +301,7 @@ class Executor:
             message = f"{type(e).__name__}: {e}"
             if secret:  # a handler's own words may echo its credential; the ledger never keeps it
                 message = _scrub_text(message, secret)
-            self._write(
-                proposal_id,
-                CheckpointStage.failed,
-                context_ref=context_ref,
-                cycle_id=cycle_id,
-                outcome=LedgerOutcome.handler_error,
-                validation_result={"error": message},
-            )
+            self._terminal(proposal_id, context_ref=context_ref, cycle_id=cycle_id, error=message)
             return ExecutionResult(
                 proposal_id, CheckpointStage.failed, LedgerOutcome.handler_error, errors=[message]
             )
@@ -310,17 +326,53 @@ class Executor:
         if secret:  # a result may carry the credential back; neither the ledger nor the caller keeps it
             result = _scrubbed(result, secret)
 
-        self._write(
-            proposal_id,
-            CheckpointStage.executed,
-            context_ref=context_ref,
-            cycle_id=cycle_id,
-            outcome=LedgerOutcome.success,
-            validation_result={"result": result} if result is not None else None,
-        )
+        self._terminal(proposal_id, context_ref=context_ref, cycle_id=cycle_id, result=result)
         return ExecutionResult(
             proposal_id, CheckpointStage.executed, LedgerOutcome.success, result=result
         )
+
+    def _terminal(
+        self, proposal_id: str, *, context_ref: str | None, cycle_id: str | None,
+        result: Any = None, error: str | None = None,
+    ) -> None:
+        """The terminal row of one call: `executed` with the handler's result, or `failed` as `handler_error` with its
+        error. `_invoke` writes it, and `close_adopted` writes the same row for a run an earlier Loom left (ADR 0016)."""
+        if error is None:
+            self._write(
+                proposal_id, CheckpointStage.executed, context_ref=context_ref, cycle_id=cycle_id,
+                outcome=LedgerOutcome.success, validation_result={"result": result} if result is not None else None,
+            )
+        else:
+            self._write(
+                proposal_id, CheckpointStage.failed, context_ref=context_ref, cycle_id=cycle_id,
+                outcome=LedgerOutcome.handler_error, validation_result={"error": error},
+            )
+
+    def close_adopted(
+        self, proposal_id: str, method: str, *, result: Any = None, error: str | None = None
+    ) -> bool:
+        """Write the terminal row of a delegated proposal whose run an earlier Loom left going (ADR 0016 rule 5), but
+        only when the proposal has none yet. The result is checked against `method`'s `returns` as `_invoke` checks it;
+        `method` comes from the lease, since a lean audit policy drops the proposal's own record of it. Returns whether
+        a row was written."""
+        if any(
+            row.checkpoint_stage in (CheckpointStage.executed, CheckpointStage.failed)
+            for row in self._storage.query_audit(proposal_id=proposal_id)
+        ):
+            return False
+        capability = self._registry.capability(method)
+        if error is None and capability is not None and capability.returns is not None:
+            errors = _validate_returns(capability.returns, result)
+            if errors:
+                self._write(
+                    proposal_id,
+                    CheckpointStage.failed,
+                    outcome=LedgerOutcome.invalid_result,
+                    validation_result={"errors": errors},
+                )
+                return True
+        self._terminal(proposal_id, context_ref=None, cycle_id=None, result=result, error=error)
+        return True
 
     def _write(
         self,

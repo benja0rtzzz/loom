@@ -31,7 +31,7 @@ def test_api_binds_page_loopback(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(api_main, "load_bundle", lambda path: SimpleNamespace(name="agent"))
     monkeypatch.setattr(api_main, "PendingStorage", lambda bundle, **kw: _Closable())
     monkeypatch.setattr(api_main, "create_app", lambda bundle, storage, **kw: object())
-    monkeypatch.setattr(api_main.uvicorn, "run", lambda app, **kw: served.update(kw))
+    monkeypatch.setattr(api_main, "_serve", lambda app, **kw: served.update(kw))
 
     assert api_main.main(["bundle.yaml"]) == 0
     assert served["host"] == "127.0.0.1"

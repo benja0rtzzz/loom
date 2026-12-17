@@ -69,7 +69,7 @@ def test_loopback_hosts_pass(bundle, storage, host):
 
 
 def _serve_via_main(monkeypatch, bundle, tmp_path, argv):
-    """Run `python -m loom.api` up to `uvicorn.run`, returning the app it built."""
+    """Run `python -m loom.api` up to the server's start, returning the app it built."""
     SqliteStorageBackend(bundle, base_dir=tmp_path).close()  # the loop "has run"
     served = {}
     monkeypatch.setattr("loom.api.__main__.load_bundle", lambda path: bundle)
@@ -80,7 +80,7 @@ def _serve_via_main(monkeypatch, bundle, tmp_path, argv):
         "loom.api.__main__.PendingStorage",
         lambda b: PendingStorage(b, base_dir=tmp_path),
     )
-    monkeypatch.setattr("loom.api.__main__.uvicorn.run", lambda app, host, port: served.update(app=app))
+    monkeypatch.setattr("loom.api.__main__._serve", lambda app, *, host, port, stopping: served.update(app=app))
     monkeypatch.chdir(tmp_path)
     headers = issue_on_disk(bundle, tmp_path)
     assert api_main(["ignored-bundle-path", *argv]) == 0
@@ -102,7 +102,7 @@ def test_main_default_refuses_foreign(bundle, tmp_path, monkeypatch):
 
 def test_main_refuses_ipv6_host(monkeypatch):
     run_calls = []
-    monkeypatch.setattr("loom.api.__main__.uvicorn.run", lambda *a, **k: run_calls.append(1))
+    monkeypatch.setattr("loom.api.__main__._serve", lambda *a, **k: run_calls.append(1))
     with pytest.raises(SystemExit):
         api_main(["ignored-bundle-path", "--host", "::1"])
     assert run_calls == []
@@ -127,7 +127,7 @@ def test_main_wildcard_no_allow_host(bundle, tmp_path, monkeypatch):
 @pytest.mark.parametrize("bad", ["*", "*.example.com", "::1", "fe80::1"])
 def test_main_refuses_wild_allow_host(monkeypatch, bad):
     run_calls = []
-    monkeypatch.setattr("loom.api.__main__.uvicorn.run", lambda *a, **k: run_calls.append(1))
+    monkeypatch.setattr("loom.api.__main__._serve", lambda *a, **k: run_calls.append(1))
     with pytest.raises(SystemExit):
         api_main(["ignored-bundle-path", "--allow-host", bad])
     assert run_calls == []
@@ -138,7 +138,7 @@ def test_main_viewer_path_not_dir(tmp_path, monkeypatch):
     # startup with a reason, never silently skipped (which would serve a
     # headless API with no indication the flag was even noticed).
     run_calls = []
-    monkeypatch.setattr("loom.api.__main__.uvicorn.run", lambda *a, **k: run_calls.append(1))
+    monkeypatch.setattr("loom.api.__main__._serve", lambda *a, **k: run_calls.append(1))
     with pytest.raises(SystemExit):
         api_main(["ignored-bundle-path", "--viewer", str(tmp_path / "does-not-exist")])
     assert run_calls == []

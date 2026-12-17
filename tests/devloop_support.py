@@ -404,7 +404,7 @@ class World:
         patch.setattr(core_main_module, "_build_adapters", self._taps_of(core_main_module._build_adapters))
         patch.setattr(api_main_module, "build_commands", build)
         patch.setattr(api_main_module, "PendingStorage", pending)
-        patch.setattr(api_main_module.uvicorn, "run", lambda app, host, port: served.update(app=app))
+        patch.setattr(api_main_module, "_serve", lambda app, *, host, port, stopping: served.update(app=app))
         assert api_main([str(PARENT), "--port", str(self.host.port)]) == 0
         self.host.use(served["app"])
         return self

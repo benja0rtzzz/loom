@@ -23,8 +23,9 @@ from datetime import datetime
 from typing import Any
 
 from ..audit.ledger import CheckpointStage, LedgerOutcome
-from ..contracts.action import ActionProposal, ApprovalMode, Principal
+from ..contracts.action import ActionProposal, ApprovalMode, Principal, PrincipalKind
 from ..contracts.bundle import Bundle
+from ..delegated.caller import is_run_caller
 from ..errors import LoomError
 from ..storage.backend import StorageBackend
 from ..util.time import now_utc
@@ -39,6 +40,7 @@ __all__ = [
     "UnknownProposal",
     "NotAnApprover",
     "require_approver",
+    "require_not_a_run",
     "ProposalNotReleasable",
     "list_pending",
     "approve",
@@ -89,6 +91,13 @@ class NotAnApprover(LoomError):
     """The caller holds none of the roles the held capability's `approvers` names: nothing was released."""
 
 
+def require_not_a_run(actor: Principal) -> None:
+    """Refuse a release by a run's token, for any proposal: a run releases nothing (ADR 0016 rule 4). Its own escalations
+    are refused by `require_escalation_releaser` too; this one covers every other proposal and every other run's."""
+    if is_run_caller(actor.id):
+        raise NotAnApprover(f"{actor.id!r} is a run: a run releases nothing")
+
+
 def require_approver(registry: Registry, model_output: dict[str, Any] | None, *, actor: Principal) -> None:
     """Refuse a release by a caller outside the capability's `approvers`; an empty `approvers` keeps today's
     rule (any signed-in caller). A proposal whose recorded `model_output` is missing names no capability to
@@ -100,6 +109,26 @@ def require_approver(registry: Registry, model_output: dict[str, Any] | None, *,
         raise NotAnApprover(
             f"{actor.id!r} holds none of the roles {capability.approvers} that may release {capability.method!r}"
         )
+
+
+def _escalation_origin(storage: StorageBackend, proposal_id: str) -> dict[str, Any] | None:
+    """The origin a delegated escalation parked with (ADR 0016), read off the parked row; `None` for an
+    ordinary proposal, which parks with none."""
+    parked = storage.query_audit(proposal_id=proposal_id)[-1].validation_result or {}
+    return parked.get("escalation")
+
+
+def require_escalation_releaser(storage: StorageBackend, proposal_id: str, *, actor: Principal) -> None:
+    """Refuse a release of a delegated escalation (ADR 0016) by the run that parked it, and a `human` one by
+    anything but a person. A proposal with no origin is no escalation and passes. Called inside
+    `_RELEASE_LOCK`, after `_require_parked`."""
+    origin = _escalation_origin(storage, proposal_id)
+    if origin is None:
+        return
+    if actor.id == origin["run_caller"]:
+        raise NotAnApprover(f"{actor.id!r} is the run that parked this escalation: a run never releases its own")
+    if origin["verdict"] == "human" and actor.kind is not PrincipalKind.human:
+        raise NotAnApprover(f"{actor.id!r} is a {actor.kind.value}: a human escalation is released by a person")
 
 
 @dataclass(frozen=True)
@@ -205,7 +234,9 @@ async def reject(
     proposal id, after which it never executes)."""
     async with _RELEASE_LOCK:
         context_ref, cycle_id, model_output = _require_parked(storage, proposal_id)
+        require_not_a_run(actor)
         require_approver(executor._registry, model_output, actor=actor)  # the registry the executor runs against
+        require_escalation_releaser(storage, proposal_id, actor=actor)
         executor._write(
             proposal_id,
             CheckpointStage.failed,
@@ -218,6 +249,35 @@ async def reject(
             },
         )
         return ReleaseResult(proposal_id, CheckpointStage.failed, LedgerOutcome.rejected)
+
+
+def _release_escalation(
+    executor: Executor,
+    proposal_id: str,
+    context_ref: str | None,
+    cycle_id: str | None,
+    released_by: dict[str, Any],
+) -> ReleaseResult:
+    """Record the release of a delegated escalation and nothing more (ADR 0016 rule 4). Its params are the
+    verdict's, not the capability's: they are neither re-validated nor handed to the handler, which would
+    start a new run for `code`. The waiting runtime reads the release (`escalation_status`) and runs the tool
+    itself. The `executed` row means the release executed; no tool ran here."""
+    executor._write(
+        proposal_id,
+        CheckpointStage.approved,
+        context_ref=context_ref,
+        cycle_id=cycle_id,
+        validation_result=released_by,
+    )
+    executor._write(
+        proposal_id,
+        CheckpointStage.executed,
+        context_ref=context_ref,
+        cycle_id=cycle_id,
+        outcome=LedgerOutcome.success,
+        validation_result=released_by,
+    )
+    return ReleaseResult(proposal_id, CheckpointStage.executed, LedgerOutcome.success)
 
 
 async def approve(
@@ -235,7 +295,8 @@ async def approve(
     and `evaluate_gate` (both UNCHANGED, reused exactly as
     the propose-time pipeline calls them), then execute unless the re-run gate
     now denies (its condition no longer holds — reported by name, never a
-    silent no-op).
+    silent no-op). A delegated escalation is the exception: its release only
+    records (`_release_escalation`), since its params are not the capability's.
 
     `timezone` is the host's IANA zone name, exactly as `run_cycle` takes it: required
     when the bundle declares `timezone: host`, refused otherwise, checked by the same
@@ -247,9 +308,13 @@ async def approve(
         raise ValueError("now must be timezone-aware (measure windows anchor on UTC)")
     async with _RELEASE_LOCK:
         context_ref, cycle_id, model_output = _require_parked(storage, proposal_id)
+        require_not_a_run(actor)
         require_approver(registry, model_output, actor=actor)
-        proposal = ActionProposal.model_validate(model_output)
+        require_escalation_releaser(storage, proposal_id, actor=actor)
         released_by = {"released_by": actor.model_dump(mode="json"), "release_action": "approve"}
+        if _escalation_origin(storage, proposal_id) is not None:
+            return _release_escalation(executor, proposal_id, context_ref, cycle_id, released_by)
+        proposal = ActionProposal.model_validate(model_output)
 
         if host_zone is not None:  # the same instant, seen in the host's zone (as `run_cycle` does)
             now = (now if now is not None else now_utc()).astimezone(host_zone)

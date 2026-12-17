@@ -200,7 +200,7 @@ def test_main_opens_read_only(tmp_path, monkeypatch):
     monkeypatch.setattr("loom.api.__main__.load_bundle", lambda path: bundle)
     monkeypatch.setattr("loom.api.lazy_storage.SqliteStorageBackend", _SpyBackend)
     served = {}
-    monkeypatch.setattr("loom.api.__main__.uvicorn.run", lambda app, host, port: served.update(app=app))
+    monkeypatch.setattr("loom.api.__main__._serve", lambda app, *, host, port, stopping: served.update(app=app))
     monkeypatch.chdir(tmp_path)
     headers = issue_on_disk(bundle, tmp_path)
 
@@ -208,7 +208,7 @@ def test_main_opens_read_only(tmp_path, monkeypatch):
     served["app"].state.test_headers = headers
 
     assert code == 0
-    assert calls == []  # nothing touches storage before `uvicorn.run` any more
+    assert calls == []  # nothing touches storage before the server starts any more
 
     with SignedInClient(served["app"], base_url="http://127.0.0.1:8000") as client:
         resp = client.get("/status")
@@ -228,7 +228,7 @@ def test_main_missing_db_reads_empty(tmp_path, monkeypatch):
 
     monkeypatch.setattr("loom.api.__main__.load_bundle", lambda path: bundle)
     served = {}
-    monkeypatch.setattr("loom.api.__main__.uvicorn.run", lambda app, host, port: served.update(app=app))
+    monkeypatch.setattr("loom.api.__main__._serve", lambda app, *, host, port, stopping: served.update(app=app))
     monkeypatch.chdir(tmp_path)
     headers = issue_on_disk(bundle, tmp_path)
 

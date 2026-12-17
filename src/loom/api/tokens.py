@@ -27,6 +27,7 @@ from fastapi import Header, HTTPException
 
 from ..config import load_bundle
 from ..contracts.action import Principal, PrincipalKind
+from ..delegated.caller import is_run_caller
 from ..secrets import FileSecretBackend, SecretResolutionError, namespace_for
 
 __all__ = [
@@ -156,9 +157,10 @@ def websocket_token(offered: Sequence[str]) -> str | None:
     return offered[1] if len(offered) == 2 and offered[0] == SUBPROTOCOL else None
 
 
-def bearer_caller(check: TokenCheck) -> Callable[..., Principal]:
+def bearer_caller(check: TokenCheck, *, runs: bool = False) -> Callable[..., Principal]:
     """A FastAPI dependency: the caller a request's ``Authorization: Bearer`` names, else 401.
-    The 401 never echoes the token it refused."""
+    The 401 never echoes the token it refused. A run's token (`delegated.caller.is_run_caller`) is refused
+    with 403 unless the route admits runs (`runs`): a run opens only the routes it needs, and releases nothing."""
 
     # (a credential is no argument of any call: the public listing leaves the header out, so no tool takes it as one)
     def caller(authorization: Annotated[str | None, Header(include_in_schema=False)] = None) -> Principal:
@@ -169,6 +171,8 @@ def bearer_caller(check: TokenCheck) -> Callable[..., Principal]:
                 detail="a valid bearer token is required",
                 headers={"WWW-Authenticate": "Bearer"},
             )
+        if not runs and is_run_caller(principal.id):
+            raise HTTPException(status_code=403, detail="a run's token opens only the routes its run needs")
         return principal
 
     return caller
@@ -186,6 +190,10 @@ def main(argv: list[str] | None = None) -> int:
     revoke_cmd.add_argument("bundle_path")
     revoke_cmd.add_argument("caller_id")
     args = parser.parse_args(argv)
+    if args.command == "issue" and is_run_caller(args.caller_id):
+        # `run-` names a delegated run's own token, minted by the run itself (`issue` is shared, so the check is here)
+        print(f"python -m loom.api.tokens: caller id {args.caller_id!r} is reserved for a run's own token", file=sys.stderr)
+        return 1
 
     namespace = namespace_for(load_bundle(args.bundle_path).name)
     backend = FileSecretBackend()

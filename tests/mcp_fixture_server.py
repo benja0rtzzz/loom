@@ -3,8 +3,8 @@
 `python mcp_fixture_server.py [mode] [arguments...]`: the `where` tool reports its directory, arguments, environment and
 pid, so a test sees what the bridge gave the process. A mode other than `normal` breaks the handshake instead: `silent`
 never answers `initialize`, `exit` dies before it, `version` answers with a protocol no client speaks, `notools` declares
-no tools and `paged` lists its tools over two pages; `files` adds the three file tools of the reference file server that a
-native worker's test drives (`read_text_file`, `search_files`, `edit_file`), over the folder it runs in. It logs a banner to stderr
+no tools and `paged` lists its tools over two pages; `files` adds three of the reference file server's tools
+(`read_text_file`, `search_files`, `edit_file`), over the folder it runs in. It logs a banner to stderr
 as the reference file server does: stderr is diagnostics, never protocol.
 """
 

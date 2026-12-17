@@ -236,6 +236,18 @@ def test_issue_then_revoke_through_main(tmp_path, monkeypatch, capsys):
         store.close()
 
 
+def test_cli_refuses_a_run_caller_id(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    bundle = make_bundle("cli-run-agent")
+    monkeypatch.setattr("loom.api.tokens.load_bundle", lambda path: bundle)
+    assert tokens_main(["issue", "bundle.yaml", "run-00000000"]) == 1
+    assert "reserved for a run's own token" in capsys.readouterr().err
+    assert not (tmp_path / DEFAULT_SECRETS_DIR).exists()  # nothing was stored
+    # the delegation mints a run's token through `issue` itself, which keeps working
+    backend = FileSecretBackend(base_dir=tmp_path)
+    assert issue(backend, namespace_for(bundle.name), "run-00000000").startswith("run-00000000.")
+
+
 # --- every route refuses an unsigned caller ---------------------------------------------------------
 
 OPEN_ROUTES = {"/health"}  # liveness; the viewer's files are a mount, skipped below

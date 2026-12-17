@@ -60,11 +60,17 @@ def _require_store(storage: StorageBackend) -> None:
 def build_router(
     bundle: Bundle, storage: StorageBackend, commands: Commands | LazyCommands,
     caller: Callable[..., Principal],
+    *,
+    run_caller: Callable[..., Principal] | None = None,
 ) -> APIRouter:
+    """Every route checks its own caller: `caller` admits no run's token, and `run_caller` (`api.tokens.bearer_caller(runs=True)`)
+    is the check `POST /observations` takes, since a delegated run ships its observations there (ADR 0016 rule 5)."""
     router = APIRouter()
 
     @router.post("/observations")
-    async def add_observations(body: AddObservationsRequest) -> dict[str, Any]:
+    async def add_observations(
+        body: AddObservationsRequest, actor: Principal = Depends(run_caller or caller),
+    ) -> dict[str, Any]:
         _require_store(storage)
         try:
             result = await commands.add_observations(body.adapter, body.records)

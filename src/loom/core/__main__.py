@@ -73,12 +73,15 @@ class Wiring:
 
 
 def build_wiring(
-    bundle, storage: StorageBackend, *, supervision: Supervision | None = None, parent: Parent | None = None
+    bundle, storage: StorageBackend, *, supervision: Supervision | None = None, parent: Parent | None = None,
+    workspace: Path | None = None, delegation_for=None,
 ) -> Wiring:
     """A bundle that declares `agents.children` needs `supervision` (where its children's bundles
     sit, and the rest of `Supervision`): its supervisor dry-spawns them here, so a parent whose
     children could not spawn is refused (`ChildBundleInvalid`) before its first cycle. A child has
-    the `parent` it reports to, which its handlers are passed (`ParentedRegistry`)."""
+    the `parent` it reports to, which its handlers are passed (`ParentedRegistry`). `workspace` is the one folder
+    every `workspace: true` capability is handed (omitted, each gets its own); `delegation_for` is what a delegating
+    capability runs with (`api.app.delegation_for_api`), and without it such a proposal fails as a `handler_error`."""
     supervisor = None
     if bundle.agents.children:
         if supervision is None:
@@ -95,7 +98,9 @@ def build_wiring(
     return Wiring(
         registry=registry,
         executor=Executor(
-            registry, storage, audit=bundle.audit, workspace_for=partial(workspace_dir, bundle), secrets=secrets
+            registry, storage, audit=bundle.audit, secrets=secrets,
+            workspace_for=(lambda _method: workspace) if workspace is not None else partial(workspace_dir, bundle),
+            delegation_for=delegation_for,
         ),
         adapters=_build_adapters(bundle),
         secrets=secrets,
@@ -114,12 +119,15 @@ def _model_transport(bundle, who: str) -> ChatTransport | None:
 
 
 def build_commands(
-    bundle, storage: StorageBackend, *, supervision: Supervision | None = None, parent: Parent | None = None
+    bundle, storage: StorageBackend, *, supervision: Supervision | None = None, parent: Parent | None = None,
+    workspace: Path | None = None, delegation_for=None,
 ) -> Commands:
     """`Commands` over `storage`, wired as this CLI wires a cycle, for the API server.
     The model is not probed here: the server starts without one, as it starts without a
     store, and a cycle that needs a missing model reports it."""
-    wiring = build_wiring(bundle, storage, supervision=supervision, parent=parent)
+    wiring = build_wiring(
+        bundle, storage, supervision=supervision, parent=parent, workspace=workspace, delegation_for=delegation_for,
+    )
     return Commands(
         bundle, storage, wiring.registry, wiring.executor,
         transport=_model_transport(bundle, "loom api"), adapters=wiring.adapters, secrets=wiring.secrets,

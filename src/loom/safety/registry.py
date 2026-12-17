@@ -21,6 +21,8 @@ from typing import Any, Callable, Mapping
 
 from ..contracts.action import ActionProposal, ValidationResult
 from ..contracts.bundle import Bundle, Capability
+from ..delegated.context import push_adapter_for
+from ..delegated.ir import refuse_engine_divergence
 from ..errors import LoomError
 from ..inference.params import capability_params_errors
 
@@ -179,6 +181,21 @@ class Registry:
 
     def __init__(self, bundle: Bundle) -> None:
         self._capabilities: dict[str, Capability] = {c.method: c for c in bundle.capabilities}
+        delegating = sorted(m for m, c in self._capabilities.items() if c.tools is not None)
+        if delegating and push_adapter_for(bundle) is None:
+            # A delegated run's observations are handed to this adapter, keyed so a resend lands once (ADR 0016).
+            raise CapabilityRegistrationError(
+                f"capabilities {delegating} delegate to a runtime, but bundle {bundle.name!r} has no "
+                "`trigger: push` adapter whose `normalize.identity` is natural_key on `$.key`, "
+                "so their observations would have nowhere to go"
+            )
+        for method, cap in self._capabilities.items():
+            for rules in (cap.tools or {}).values():
+                for rule in rules:
+                    try:
+                        refuse_engine_divergence(rule)
+                    except ValueError as exc:
+                        raise CapabilityRegistrationError(f"capability {method!r}: {exc}") from exc
         self._handlers: dict[str, Callable[..., Any]] = {}
         for method, cap in self._capabilities.items():
             if cap.handler is not None:

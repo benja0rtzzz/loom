@@ -36,6 +36,26 @@ def _rows(storage) -> list:
     return storage.query_observations(select=_COLUMNS, limit=100).rows
 
 
+async def test_run_token_ships_observations(tmp_path):
+    """A delegated run ships its observations over `POST /observations` (ADR 0016 rule 5) and opens no other write:
+    its token adds the records, and `POST /cycles` refuses it with 403."""
+    from loom.api.tokens import issue, namespace_for
+    from loom.delegated.escalation import run_caller_id
+
+    over_http, http_store, bundle = _rig(tmp_path)
+    app = signed_app(bundle, http_store, commands=over_http)
+    token = issue(app.state.test_secrets, namespace_for(bundle.name), run_caller_id("00000000-0000-4000-8000-000000000001"))
+    run = {"Authorization": f"Bearer {token}"}
+    async with _client(app) as client:
+
+        shipped = await client.post("/observations", json={"adapter": "hook", "records": [sale("s1")]}, headers=run)
+        refused = await client.post("/cycles", json={"key": "k1"}, headers=run)
+
+    assert shipped.status_code == 200
+    assert refused.status_code == 403
+    assert len(_rows(http_store)) == 1
+
+
 async def test_http_and_host_agree(tmp_path):
     over_http, http_store, bundle = _rig(tmp_path / "http")
     in_process, host_store = commands_over(bundle, tmp_path / "host", None)  # the same bundle, its own store
@@ -213,7 +233,7 @@ def _served(monkeypatch, tmp_path, transport=None):
     monkeypatch.setattr("loom.api.__main__.load_bundle", lambda path: bundle)
     monkeypatch.setattr("loom.api.__main__.PendingStorage", lambda b: PendingStorage(b, folder))
     monkeypatch.setattr("loom.core.__main__.build_transport", lambda cfg, **_: transport)
-    monkeypatch.setattr("loom.api.__main__.uvicorn.run", lambda app, host, port: served.update(app=app))
+    monkeypatch.setattr("loom.api.__main__._serve", lambda app, *, host, port, stopping: served.update(app=app))
     headers = issue_on_disk(bundle, tmp_path)
     assert api_main(["bundle.yaml"]) == 0
     served["app"].state.test_headers = headers

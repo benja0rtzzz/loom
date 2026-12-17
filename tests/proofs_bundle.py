@@ -66,6 +66,7 @@ PROOFS: dict[str, str] = {
     "Capability.reference": "tests/test_refusals.py::test_unhonored_spelling_refused",
     "Capability.returns": "tests/test_executor.py::test_returns_violation_failed_row",
     "Capability.risk": "tests/test_bundle_proofs.py::test_every_risk_tier_sets_its_floor",
+    "Capability.tools": "tests/test_policy_ir.py::test_inner_rules_only_tighten",
     "Capability.secret_ref": "tests/test_secret_refs.py::test_cap_gets_secret_keyword",
     "Capability.workspace": "tests/test_workspace.py::test_handler_receives_workspace",
     "InferenceConfig.endpoint": "tests/test_bundle_proofs.py::test_endpoint_beats_the_default",
@@ -126,4 +127,10 @@ PROOFS: dict[str, str] = {
     "StructuredOutputMode.grammar": "tests/test_refusals.py::test_unhonored_spelling_refused",
     "StructuredOutputMode.native": "tests/test_refusals.py::test_unhonored_spelling_refused",
     "StructuredOutputMode.prompt_fallback": "tests/test_inference.py::test_emission_over_http_transport",
+    "ToolRule.reason": "tests/test_policy_ir.py::test_inner_rules_only_tighten",
+    "ToolRule.then": "tests/test_policy_ir.py::test_inner_rules_only_tighten",
+    "ToolRule.when": "tests/test_policy_ir.py::test_inner_rules_only_tighten",
+    "ToolThen.deny": "tests/test_policy_ir.py::test_compiled_ir_matches_python_verdicts",
+    "ToolThen.human": "tests/test_policy_ir.py::test_inner_rules_only_tighten",
+    "ToolThen.parent": "tests/test_delegated_release.py::test_verdict_parks_an_auto_capability",
 }

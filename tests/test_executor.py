@@ -520,3 +520,45 @@ async def test_handler_own_timeout_is_error(tmp_path):
     )
     assert result.outcome == "handler_error"
     assert result.errors == ["TimeoutError: upstream"]
+
+
+# --- an adopted run's close: checked as `_invoke` checks it, and written once ----
+
+ADOPT_CAP = Capability(
+    method="adopt",
+    risk=RiskTier.mutating,
+    approval=ApprovalMode.human,
+    handler="tests.test_executor:_never_called_handler",
+    returns={"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]},
+)
+
+
+async def _park_adopt(executor, proposal_id: str) -> None:
+    """A proposal parked at the gate with no terminal row: what an earlier Loom left for the next start to close."""
+    proposal = ActionProposal(method="adopt", params={}, rationale="r")
+    result = await executor.run(proposal, proposal_id, GateDecision(mode=ApprovalMode.human))
+    assert result.checkpoint_stage is CheckpointStage.validated
+
+
+async def test_adopted_checked_against_returns(tmp_path):
+    executor, storage = _executor(tmp_path, [ADOPT_CAP])
+    await _park_adopt(executor, "p-adopt")
+
+    assert executor.close_adopted("p-adopt", "adopt", result={"ok": "yes"}) is True
+
+    last = _rows(storage, "p-adopt")[-1]
+    assert last.checkpoint_stage is CheckpointStage.failed
+    assert last.outcome == "invalid_result"
+    assert any("not of type 'boolean'" in e for e in last.validation_result["errors"])
+
+
+async def test_adopted_close_only_once(tmp_path):
+    executor, storage = _executor(tmp_path, [ADOPT_CAP])
+    await _park_adopt(executor, "p-once")
+    assert executor.close_adopted("p-once", "adopt", result={"ok": True}) is True
+    written = len(_rows(storage, "p-once"))
+
+    assert executor.close_adopted("p-once", "adopt", result={"ok": "yes"}) is False  # a resend finds its row
+    assert len(_rows(storage, "p-once")) == written
+    assert _rows(storage, "p-once")[-1].checkpoint_stage is CheckpointStage.executed
+

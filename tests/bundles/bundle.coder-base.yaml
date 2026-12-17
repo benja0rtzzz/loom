@@ -1,0 +1,36 @@
+# A coding worker's bundle as the delegated-execution tests build on: the inbox, the memory, the model and no capability of its own.
+# Each test adds the capability it exercises (`code`, `note`) in code, so the file names no handler and imports nothing.
+name: coder
+schema_version: v1
+
+goal:
+  objectives:
+    tested: "m.green == 1"
+
+measures:
+  green: {aggregation: latest, field: fields.result.passed, filter: "type == 'action' && fields.method == 'run_tests' && fields.outcome == 'success'", default: 0}
+  task: {aggregation: latest, field: fields.task, filter: "type == 'task'"}
+
+behavior:
+  directive: >-
+    You are a coding worker in one git worktree. Do the newest task. You cannot commit or push: the change is staged when you finish.
+  principles:
+    - "Make the smallest change that does the task, with a test that fails without it."
+
+adapters:
+  - name: inbox
+    trigger: {mode: push}
+    normalize: {mode: passthrough, type_from: "$.kind"}
+
+memory: {policy: tiered, token_budget: 24000, hot: 40}
+
+capabilities: []
+
+output_schema:
+  fields:
+    message: {type: string, required: true, description: "What you changed and the test that proves it, in plain sentences."}
+    covers: {type: array, item_type: string, required: true, description: "The checklist lines of the task this change covers, each in the task's own words."}
+    mutation: {type: string, required: true, description: "The one edit that breaks your test, and the test that then fails."}
+
+inference: {provider: openrouter, model: openai/gpt-4o-mini, structured_output: prompt_fallback}
+limits: {max_calls: 60, window: 1d}

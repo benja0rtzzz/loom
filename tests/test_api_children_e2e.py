@@ -48,7 +48,7 @@ def serve(monkeypatch, conf: Path, port: int) -> tuple[object, list]:
         return built[-1]
 
     monkeypatch.setattr(api_main_module, "build_commands", build)
-    monkeypatch.setattr(api_main_module.uvicorn, "run", lambda app, host, port: served.update(app=app))
+    monkeypatch.setattr(api_main_module, "_serve", lambda app, *, host, port, stopping: served.update(app=app))
     assert api_main([str(conf), "--port", str(port)]) == 0
     return served["app"], built
 
@@ -103,7 +103,7 @@ def test_a_bad_child_refuses_the_serve(tmp_path, monkeypatch):
     write_json(conf / "worker.json", child_bundle(None))
     children = {"worker": {"bundle": "worker.json", "deny": ["nuke"]}}
     write_json(conf / "boss.json", parent_bundle(tmp_path / "store", children))
-    monkeypatch.setattr(api_main_module.uvicorn, "run", lambda *a, **k: pytest.fail("the server started although a child could not spawn"))
+    monkeypatch.setattr(api_main_module, "_serve", lambda *a, **k: pytest.fail("the server started although a child could not spawn"))
 
     with pytest.raises(ChildBundleInvalid, match=r"restricts capabilities \['nuke'\]"):
         api_main([str(conf / "boss.json"), "--port", "8765"])  # refused at load, before a server or a store

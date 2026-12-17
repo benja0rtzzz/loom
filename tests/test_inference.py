@@ -36,7 +36,6 @@ from loom.contracts.bundle import (
     OutputSchema,
     StructuredOutputMode,
 )
-from loom.harness.native import _LIMIT
 from loom.inference import (
     DEFAULT_EMBEDDING_MODEL,
     ChatTransport,
@@ -202,45 +201,26 @@ async def test_http_200_error_body_raises(error, said):
     assert said in str(raised.value) and "malformed" not in str(raised.value)
 
 
-@pytest.mark.parametrize("error, limit", [
-    ({"code": 429, "message": "Rate limit exceeded"}, True),
-    ({"code": 429, "message": "Provider returned error"}, True),
-    ("Rate limit exceeded, retry later", True),
-    ({"message": "You exceeded your current quota", "code": "insufficient_quota"}, True),
-    ({"code": 503, "message": "upstream overloaded"}, False),
-    ({"code": 401, "message": "No auth credentials found"}, False),
-    ({"type": "rate_limit_error", "message": "slow down"}, True),  # typed, with no code
-    (429, True),  # a bare code
-    ({"type": "server_error", "message": "try later"}, False),
-    (503, False),
-], ids=["429", "429 any words", "string", "quota", "overloaded", "revoked key", "typed", "bare 429", "typed other", "bare 503"])
-async def test_http_200_limit_reads_as_limit(error, limit):
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"error": error})
-
-    with pytest.raises(TransportError) as raised:
-        await http_transport(handler).complete(MESSAGES)
-    assert bool(_LIMIT.search(str(raised.value))) is limit
-
-
 def choice_ended(error, content="") -> dict:
     return {"choices": [{"error": error, "finish_reason": "error", "message": {"content": content}}]}
 
 
-@pytest.mark.parametrize("body, said, limit", [
-    (choice_ended({"code": 429, "message": "Rate limit exceeded"}), "returned 429: Rate limit exceeded", True),
-    (choice_ended({"code": 503, "message": "upstream overloaded"}), "returned 503: upstream overloaded", False),
-    (choice_ended({"code": 503, "message": "upstream overloaded"}, None), "returned 503: upstream overloaded", False),
-    (choice_ended({"code": 503, "message": "upstream overloaded"}, "half an answ"), "returned 503: upstream overloaded", False),
-    ({"type": "error", "error": {"type": "rate_limit_error", "message": "slow down"}}, "returned rate_limit_error: slow down", True),
-], ids=["choice limit", "choice empty", "choice null", "choice partial", "typed wrapper"])
-async def test_http_200_body_reads_as_error(body, said, limit):
+@pytest.mark.parametrize("body, said", [
+    (choice_ended({"code": 429, "message": "Rate limit exceeded"}), "returned 429: Rate limit exceeded"),
+    (choice_ended({"code": 503, "message": "upstream overloaded"}), "returned 503: upstream overloaded"),
+    (choice_ended({"code": 503, "message": "upstream overloaded"}, None), "returned 503: upstream overloaded"),
+    (choice_ended({"code": 503, "message": "upstream overloaded"}, "half an answ"), "returned 503: upstream overloaded"),
+    ({"type": "error", "error": {"type": "rate_limit_error", "message": "slow down"}}, "returned rate_limit_error: slow down"),
+    ({"error": 429}, "returned 429"),  # a bare number is the code
+    (choice_ended(429), "returned 429"),
+], ids=["choice limit", "choice empty", "choice null", "choice partial", "typed wrapper", "bare code", "choice bare code"])
+async def test_http_200_body_reads_as_error(body, said):
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=body)
 
     with pytest.raises(TransportError) as raised:
         await http_transport(handler).complete(MESSAGES)  # an error in a choice never passes as a completion
-    assert said in str(raised.value) and bool(_LIMIT.search(str(raised.value))) is limit
+    assert said in str(raised.value)
 
 
 async def test_http_200_error_is_cut_to_500():

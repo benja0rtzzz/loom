@@ -7,12 +7,11 @@ else crosses, and a result or run with another field is refused.
 
 Everything a harness produces passes Loom's gate. It writes only inside its
 workspace and never commits or pushes, never held by a prompt: for Claude Code
-and Codex by their CLI's own sandbox and permission settings, for the native
-harness by Loom's gate on each action and the OS sandbox its test run is put
-under (:mod:`loom_devloop.sandbox`). Loom reads the change from git after the
-run, never from the harness's final message. Claude Code
-(:mod:`.claude_code`), Codex (:mod:`.codex`) and the native harness
-(:mod:`.native`) share this type and nothing else of the package.
+and Codex by their CLI's own sandbox and permission settings, for OpenCode by the
+policy its CLI enforces (:mod:`loom.delegated.ir`). Loom reads the change from git
+after the run, never from the harness's final message. Claude Code
+(:mod:`.claude_code`), Codex (:mod:`.codex`) and OpenCode (:mod:`.opencode`)
+share this type and nothing else of the package.
 """
 
 from __future__ import annotations

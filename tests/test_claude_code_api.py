@@ -25,10 +25,14 @@ from .support import signed_app
 
 TOOLS = runpy.run_path(str(PLUGIN / "mcp" / "loom_mcp.py"))["TOOLS"]
 RELEASE = "a headless worker session must never release its parent's human-gated proposals"
+DELEGATED = "the wire of a delegated runtime's own plugin (ADR 0016), never a worker's tool"
 EXCLUDED = {  # route: why it has no tool
     ("POST", "/proposals/{proposal_id}/approve"): RELEASE,
     ("POST", "/proposals/{proposal_id}/reject"): RELEASE,
     ("WS", "/stream"): "a stream is no call with an answer",
+    ("POST", "/delegated/escalations"): DELEGATED,
+    ("GET", "/delegated/escalations/{proposal_id}"): DELEGATED,
+    ("GET", "/delegated/leases/{lease_id}"): DELEGATED,
 }
 DOCS = {"/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc"}
 

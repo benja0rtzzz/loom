@@ -258,12 +258,11 @@ def _loom_imports(path: Path) -> set[str]:
 
 def test_harnesses_share_no_code():
     package = Path(harness_package.__file__).parent
-    assert {p.name for p in package.glob("*.py")} == {"__init__.py", "types.py", "claude_code.py", "codex.py", "native.py"}
-    for name in ("claude_code", "codex", "native"):
+    assert {p.name for p in package.glob("*.py")} == {"__init__.py", "types.py", "claude_code.py", "codex.py", "opencode.py"}
+    for name in ("claude_code", "codex", "opencode"):
         imports = _loom_imports(package / f"{name}.py")
         assert {m for m in imports if m.startswith("loom.harness")} == {"loom.harness.types"}  # neither sibling, nor this one's
-        if name != "native":  # (the native harness drives a bundle's own model: that is its work)
-            assert not {m for m in imports if m.startswith("loom.inference")}, "a CLI harness imports no inference module"
+        assert not {m for m in imports if m.startswith("loom.inference")}, "a CLI harness imports no inference module"
 
 
 # --- the change comes from git --------------------------------------------------------------------

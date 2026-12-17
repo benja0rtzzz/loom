@@ -8,6 +8,7 @@
 # commit (kinds.toml is how we work in scripts/danger.py, so every growth is in front of the
 # maintainer). Code kinds carry shapes, not totals. `code = false` marks what is no executable change.
 kind.mcp-config = { globs = [".mcp.json"], unit = "lines", per_file = 10 }
+kind.corpus = { globs = ["tests/fixtures/delegated/*.json"], unit = "bytes", per_file = 40000, total = 40000 }
 
 [tree]
 # Untracked or ignored paths allowed in a checkout. No `/`: the name matches any

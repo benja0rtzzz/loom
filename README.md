@@ -19,7 +19,8 @@ for judgment, when a goal is off target.
   data sources, the measures and the capabilities. A finance monitor, a
   support bot and a coding worker are different bundles on the same core.
 - **Headless.** An agent is a JSON API over HTTP. Apps are its clients, and
-  an app can embed Loom, on a Mac or inside an iPhone app.
+  an app can embed Loom, on a Mac or inside an iPhone app. The first is an
+  iOS finance app whose agent runs on Apple Foundation Models.
 - **Everything is recorded.** Observations, decisions and every action land
   in SQLite, in an append-only audit ledger.
 
@@ -36,7 +37,7 @@ expose it.
 |---|---|
 | **Goal agents** | A heartbeat cycle refreshes measures, evaluates the goal and, when it is off target, asks the model for a schema-checked proposal. |
 | **Chat agents** | A bundle without a goal serves conversations: many at once over shared data, every action through the same gate. |
-| **Coding workers** | Loom drives Claude Code, Codex, or its own native coder inside a git worktree, and never commits or pushes. |
+| **Coding workers** | Loom drives Claude Code, Codex, or OpenCode inside a git worktree, and never commits or pushes. |
 | **Agent trees** | A parent agent spawns children with narrower capabilities and tighter approval. |
 
 **Models:** Anthropic, OpenAI, OpenRouter or any OpenAI-compatible server;

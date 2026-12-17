@@ -132,9 +132,9 @@ def _main(monkeypatch, served: Served, argv: list[str], *, record: bool = True) 
     got: dict = {}
     monkeypatch.setattr("loom.api.__main__.load_bundle", lambda path: served.bundle)
     monkeypatch.setattr("loom.api.__main__.PendingStorage", lambda bundle: served.pending)
-    monkeypatch.setattr("loom.api.__main__.uvicorn.run", lambda app, host, port: got.update(app=app))
+    monkeypatch.setattr("loom.api.__main__._serve", lambda app, *, host, port, stopping: got.update(app=app))
 
-    def spy(bundle, storage, *, supervision=None):
+    def spy(bundle, storage, *, supervision=None, **_wiring):  # `workspace=`, `delegation_for=` (ADR 0016) are not this test's
         got["supervision"] = supervision
         raise RuntimeError("recorded")
 

@@ -23,6 +23,8 @@ from pydantic import ValidationError
 from ..config import load_bundle
 from ..contracts.action import ApprovalMode
 from ..contracts.bundle import Bundle, ChildRef
+from ..delegated.children import refuse_unhonored
+from ..delegated.ir import tighten_only, tool_rules_of
 from ..errors import BundleInvalid
 
 __all__ = ["MAX_LINEAGE_DEPTH", "ChildBundleInvalid", "Composed", "compose_child", "dry_spawn", "place_store"]
@@ -125,6 +127,7 @@ def dry_spawn(bundle: Bundle, base_dir: Path, remaining: int) -> None:
 def _walk(
     bundle: Bundle, base_dir: Path, remaining: int, *, root: str, generation: int, seen: set[tuple[Path, int]]
 ) -> None:
+    refuse_unhonored(bundle)  # a field the runtime cannot honor is refused at load, not at a run's start (ADR 0016 §7)
     if remaining < 1:
         return
     for alias, ref in bundle.agents.children.items():
@@ -135,6 +138,10 @@ def _walk(
                 "other with a large agents.max_depth reach this): lower agents.max_depth"
             )
         composed = compose_child(alias, ref, base_dir)
+        try:  # a child's tool rules are the parent's plus its own, never fewer (ADR 0016)
+            tighten_only(tool_rules_of(bundle), tool_rules_of(composed.own))
+        except ValueError as exc:
+            raise ChildBundleInvalid(f"child {alias!r} of {bundle.name!r} loosens the parent: {exc}") from exc
         below = min(remaining - 1, composed.bundle.agents.max_depth)
         if (composed.path, below) not in seen:
             seen.add((composed.path, below))

@@ -30,7 +30,7 @@ from ..contracts.adapter import OnConflict
 from ..contracts.bundle import Bundle, MeasureSpec
 from ..contracts.envelope import Envelope
 from ..contracts.runtime import Notification
-from ..safety.measures import NO_DATA, MeasureValue
+from ..safety.measures import MeasureValue, empty_value
 from ..storage import (
     AuditWindowUsage,
     TokenCounts,
@@ -98,6 +98,11 @@ class PendingStorage(StorageBackend):
         # cursors: two threads on the one reader reset it under each other and `fetchone()`
         # returns None. Reentrant: `_read` holds it across `_ready` and the call.
         self._reader_lock = threading.RLock()
+
+    @property
+    def path(self) -> Path:
+        """The store file this wrapper reads and writes: the same one `SqliteStorageBackend.path` names."""
+        return self._path
 
     def _ready(self) -> SqliteStorageBackend | None:
         """The read-only connection once the store is readable, else `None`:
@@ -301,7 +306,7 @@ class PendingStorage(StorageBackend):
         # is its own declared `default` or `NO_DATA` -- never duplicated SQL,
         # just this one already-public rule, applied with nothing to query.
         fallback = {
-            name: ({} if spec.group_by is not None else (spec.default if spec.default is not None else NO_DATA))
+            name: ({} if spec.group_by is not None else empty_value(spec))
             for name, spec in measures.items()
         }
         return self._read(fallback, lambda real: real.compute_measures(measures, now=now))

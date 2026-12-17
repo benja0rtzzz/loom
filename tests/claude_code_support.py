@@ -92,7 +92,7 @@ class Loom:
         )
         served = {}
         patch = pytest.MonkeyPatch()
-        patch.setattr(api_main_module.uvicorn, "run", lambda app, host, port: served.update(app=app))
+        patch.setattr(api_main_module, "_serve", lambda app, *, host, port, stopping: served.update(app=app))
         try:
             assert api_main([str(write_json(tmp / "bundle.json", data)), "--port", "8000"]) == 0
         finally:

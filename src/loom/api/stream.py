@@ -1,9 +1,9 @@
-"""``WS /stream`` — a live tail over stored-state changes: six event kinds
+"""``WS /stream`` — a live tail over stored-state changes: seven event kinds
 — new observation rows, objective-status changes, three more read off
-the audit ledger (model-call, proposal, gate), and each conversation turn off
-the turn journal — all read
-verbatim off the same read-only ``StorageBackend`` this process polls.
-Never recompute, never a model, never a delivery channel.
+the audit ledger (model-call, proposal, gate), each conversation turn off
+the turn journal, and each delegated lease change off the lease table — all
+read verbatim off the read-only ``StorageBackend`` this process polls (leases through
+`LeaseStore`). Never recompute, never a model, never a delivery channel.
 
 ``select``/``filter`` reuse ``GET /observations``'s own validator; poll
 interval is a module constant, injectable via `build_router`. ``cycle`` —
@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import sqlite3
 from dataclasses import dataclass
 from typing import Any
 
@@ -34,7 +35,9 @@ from ..core.history import audit_event as _assemble_audit_event
 from ..core.history import observation_event as _assemble_observation_event
 from ..core.history import status_event as _assemble_status_event
 from ..core.history import turn_event as _assemble_turn_event
+from ..delegated.leases import Lease, LeaseStore
 from ..storage.backend import GENESIS_CURSOR, ObservationCursor, ObservationQueryError, StorageBackend
+from ..util.time import to_utc_iso
 from .tokens import SUBPROTOCOL, TokenCheck, websocket_token
 
 __all__ = ["build_router", "DEFAULT_POLL_INTERVAL"]
@@ -62,6 +65,10 @@ _CYCLE_COLUMN = "cycle_id"
 
 # A turn is tailed by its turn-journal id (`StorageBackend.turns_after`), genesis before any turn exists.
 _TURN_GENESIS = 0
+
+# A lease is tailed by the store-wide `change_seq` its last write stamped (`LeaseStore.changes_after`),
+# genesis before any write. Expiry is no event: a client reads it off `expires_at`.
+_LEASE_GENESIS = 0
 
 
 class _ActiveStreams:
@@ -113,7 +120,7 @@ _Event = tuple[str, dict[str, Any]]
 
 @dataclass(frozen=True)
 class _Tick:
-    """What one poll tick found: ``events`` in wire order, plus the three
+    """What one poll tick found: ``events`` in wire order, plus the four
     watermarks the next tick resumes from -- passed back explicitly, never
     kept as state on an instance."""
 
@@ -122,6 +129,39 @@ class _Tick:
     status_seen: dict[str, tuple[str, str]]
     audit_cursor: int
     turn_cursor: int
+    lease_cursor: int
+
+
+def _lease_event(lease: Lease) -> dict[str, Any]:
+    """One stored lease -> its wire shape. ``cycle`` is always null: a lease belongs to no cycle, and the
+    uniform key every kind carries is kept so a client reads one shape across kinds."""
+    return {
+        "lease_id": lease.id,
+        "epoch": lease.epoch,
+        "expires_at": to_utc_iso(lease.expires_at),
+        "revoked": lease.revoked,
+        "cycle": None,
+    }
+
+
+def _read_leases(leases: LeaseStore | None, cursor: int) -> tuple[list[_Event], int]:
+    """Repeatedly pages `LeaseStore.changes_after` (oldest write first) until a short page comes back, the
+    same drain-to-exhaustion as `_read_audit`: one ``lease`` event per lease row changed, at the state it
+    holds when read (two writes between two ticks read as one event). A store with no lease table yet has
+    never issued a lease, so there is nothing to tail."""
+    if leases is None:
+        return [], cursor
+    events: list[_Event] = []
+    while True:
+        try:
+            page = leases.changes_after(cursor, limit=_DRAIN_BATCH)
+        except sqlite3.OperationalError:
+            return events, cursor
+        events.extend(("lease", _lease_event(lease)) for _, lease in page)
+        if page:
+            cursor = page[-1][0]
+        if len(page) < _DRAIN_BATCH:
+            return events, cursor
 
 
 def _read_turns(storage: StorageBackend, cursor: int) -> tuple[list[_Event], int]:
@@ -203,6 +243,8 @@ def _read_tick(
     status_seen: dict[str, tuple[str, str]],
     audit_cursor: int,
     turn_cursor: int = _TURN_GENESIS,
+    leases: LeaseStore | None = None,
+    lease_cursor: int = _LEASE_GENESIS,
 ) -> _Tick:
     """One poll tick's reads -- sync, so the route runs them in ONE worker-
     thread call -- turns first, then ledger, then statuses, then observations,
@@ -242,12 +284,16 @@ def _read_tick(
     audit_events, audit_cursor = _read_audit(storage, audit_cursor)
     status_events, status_seen = _read_status(storage, status_seen)
     observation_events, cursor = _read_observations(storage, select, filter_, cursor)
+    # Lease writes share no commit with the other tables (`delegated/leases.py` runs its own short
+    # transactions), so they are outside that order: read here, emitted last, tailed by their own counter.
+    lease_events, lease_cursor = _read_leases(leases, lease_cursor)
     return _Tick(
-        events=[*observation_events, *status_events, *audit_events, *turn_events],
+        events=[*observation_events, *status_events, *audit_events, *turn_events, *lease_events],
         cursor=cursor,
         status_seen=status_seen,
         audit_cursor=audit_cursor,
         turn_cursor=turn_cursor,
+        lease_cursor=lease_cursor,
     )
 
 
@@ -263,6 +309,8 @@ async def _poll_loop(
     poll_interval: float,
     signin: TokenCheck,
     token: str | None,
+    leases: LeaseStore | None,
+    lease_cursor: int,
 ) -> None:
     # Boundary tolerance (CLAUDE.md): a send can fail mid-poll for reasons
     # entirely outside this code's control (the client went away between
@@ -272,10 +320,12 @@ async def _poll_loop(
     with contextlib.suppress(WebSocketDisconnect, RuntimeError):
         while True:
             tick = await asyncio.to_thread(
-                _read_tick, storage, select, filter_, cursor, status_seen, audit_cursor, turn_cursor
+                _read_tick, storage, select, filter_, cursor, status_seen, audit_cursor, turn_cursor,
+                leases, lease_cursor,
             )
             cursor, status_seen = tick.cursor, tick.status_seen
             audit_cursor, turn_cursor = tick.audit_cursor, tick.turn_cursor
+            lease_cursor = tick.lease_cursor
             for kind, data in tick.events:
                 # The token is checked against the store before each event (never cached), so a revoke
                 # closes an open stream at its next event rather than living on until the client leaves.
@@ -286,13 +336,29 @@ async def _poll_loop(
             await asyncio.sleep(poll_interval)
 
 
+def _lease_watermark(leases: LeaseStore | None) -> int:
+    """The connect-time lease watermark: the store's counter now, so only writes after connecting are tailed.
+    A store with no lease table yet reads as genesis, the same as an empty one (see `_read_leases`)."""
+    if leases is None:
+        return _LEASE_GENESIS
+    try:
+        return leases.latest_change()
+    except sqlite3.OperationalError:
+        return _LEASE_GENESIS
+
+
 def build_router(
-    storage: StorageBackend, signin: TokenCheck, *, poll_interval: float = DEFAULT_POLL_INTERVAL
+    storage: StorageBackend,
+    signin: TokenCheck,
+    *,
+    poll_interval: float = DEFAULT_POLL_INTERVAL,
+    leases: LeaseStore | None = None,
 ) -> APIRouter:
     """One route, closed over ``storage`` -- the same caller-owned instance
     ``create_app`` already holds (mirrors `observations.build_router`/
     `reports.create_reports_router`'s own convention). ``signin`` refuses a stream whose
-    offered subprotocols carry no valid token (close 1008 before accepting; `tokens.py`)."""
+    offered subprotocols carry no valid token (close 1008 before accepting; `tokens.py`).
+    ``leases`` is the store's own lease table (`delegated/leases.py`); `None` tails no lease changes."""
     router = APIRouter()
     active = _ActiveStreams()
     router.active_streams = active  # test hook (no leaked poll task)
@@ -323,6 +389,7 @@ def build_router(
         if audit_cursor is None:
             audit_cursor = _AUDIT_GENESIS
         status_seen = await asyncio.to_thread(_status_snapshot, storage)
+        lease_cursor = await asyncio.to_thread(_lease_watermark, leases)
         try:
             cursor = await asyncio.to_thread(_bootstrap_cursor, storage, select, filter_)
         except (ObservationQueryError, CELParseError) as exc:
@@ -338,7 +405,7 @@ def build_router(
         poll_task = asyncio.create_task(
             _poll_loop(
                 websocket, storage, select, filter_, cursor, status_seen, audit_cursor, turn_cursor, poll_interval,
-                signin, token,
+                signin, token, leases, lease_cursor,
             )
         )
         try:

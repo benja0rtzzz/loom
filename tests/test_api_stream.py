@@ -58,6 +58,7 @@ from loom.contracts import (
     TriggerSpec,
 )
 from loom.core.loop import run_cycle
+from loom.delegated.leases import LeaseStore
 from loom.inference import ChatTransport, Completion
 from loom.safety.executor import Executor
 from loom.safety.registry import Registry
@@ -66,6 +67,7 @@ from loom.storage import (
     SqliteStorageBackend,
     workspace_dir,
 )
+from loom.util.time import to_utc_iso
 
 from .support import SignedInClient, envelope as _envelope, make_bundle, read_only_storage, signin, status
 from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
@@ -97,12 +99,12 @@ def _receive_n(ws, n: int, *, timeout: float = 5.0) -> list[dict]:
 def client(bundle, read_only_storage):
     writer, tmp_path = read_only_storage
 
-    def _make_client(*, poll_interval: float = _POLL):
+    def _make_client(*, poll_interval: float = _POLL, leases: LeaseStore | None = None):
         reader = SqliteStorageBackend(
             bundle, base_dir=tmp_path, read_only=True, shared_across_threads=True
         )
         check, headers = signin(bundle)
-        router = build_router(reader, check, poll_interval=poll_interval)
+        router = build_router(reader, check, poll_interval=poll_interval, leases=leases)
         app = FastAPI()
         app.include_router(router)
         test_client = SignedInClient(app, headers=headers)
@@ -281,6 +283,54 @@ def test_stream_read_only_backend(client, read_only_storage):
         writer.write_envelope(_envelope("ro1"), OnConflict.update)
         event = ws.receive_json()
     assert event == {"kind": "observation", "data": {"id": "ro1", "cycle": None}}
+
+
+# --- lease events: a lease row written after connecting (ADR 0016) -----------------------------
+
+
+def test_lease_issue_streams(client, read_only_storage):
+    writer, _ = read_only_storage
+    store = LeaseStore(writer.path)
+    with client(leases=store).websocket_connect("/stream") as ws:
+        issued = store.issue_lease("code", timedelta(hours=1))
+        event = ws.receive_json()
+    assert event["kind"] == "lease"
+    assert event["data"] == {
+        "lease_id": issued.id,
+        "epoch": 1,
+        "expires_at": to_utc_iso(store.read(issued.id).expires_at),
+        "revoked": False,
+        "cycle": None,
+    }
+
+
+def test_lease_revoke_streams_after_connect(client, read_only_storage):
+    """A lease issued before connecting is history: its revoke is the first event, at the epoch it reaches."""
+    writer, _ = read_only_storage
+    store = LeaseStore(writer.path)
+    issued = store.issue_lease("code", timedelta(hours=1))
+    with client(leases=store).websocket_connect("/stream") as ws:
+        store.revoke(issued.id)
+        event = ws.receive_json()
+    assert event["kind"] == "lease"
+    assert (event["data"]["lease_id"], event["data"]["epoch"], event["data"]["revoked"]) == (issued.id, 2, True)
+
+
+def test_no_lease_replay_on_connect(client, read_only_storage):
+    writer, _ = read_only_storage
+    store = LeaseStore(writer.path)
+    store.issue_lease("code", timedelta(hours=1))
+    with client(leases=store).websocket_connect("/stream") as ws:
+        newer = store.issue_lease("code", timedelta(hours=1))
+        event = ws.receive_json()
+    assert event["data"]["lease_id"] == newer.id
+
+
+def test_no_lease_events_without_store(client, read_only_storage):
+    writer, _ = read_only_storage
+    with client().websocket_connect("/stream") as ws:
+        writer.write_audit(AuditEntry(proposal_id="prop-lease", checkpoint_stage=CheckpointStage.proposed))
+        assert ws.receive_json()["kind"] == "proposal"
 
 
 # --- audit-ledger-derived events: model_call / proposal / gate ---------------------------------

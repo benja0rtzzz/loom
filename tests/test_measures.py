@@ -258,6 +258,19 @@ def test_empty_scalar_takes_default_when_set(tmp_path):
     assert b.compute_measures(measures, now=NOW)["n"] == 0
 
 
+def test_empty_count_default_is_int(tmp_path):
+    # A count's default read as 0.0 made `m.tasks <= m.ran + m.dropped` fail in CEL until something ran.
+    from loom.safety.evaluator import ObjectiveStatus, evaluate_condition
+
+    spec = MeasureSpec(aggregation=Aggregation.count, filter="type == 'never'", default=0)
+    measures = {"ran": spec, "dropped": spec, "tasks": MeasureSpec(aggregation=Aggregation.count, default=0)}
+    b = _backend(tmp_path, measures)
+    _fill(b, [_env("o1")])
+    values = b.compute_measures(measures, now=NOW)
+    assert type(values["ran"]) is int
+    assert evaluate_condition("m.tasks <= m.ran + m.dropped", values) is ObjectiveStatus.failed
+
+
 def test_unfiltered_empty_count_no_data(tmp_path):
     # ADR 0004: an empty window is "nothing happened", not "the count is 0".
     measures = {"n": MeasureSpec(aggregation=Aggregation.count)}

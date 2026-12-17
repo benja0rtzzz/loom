@@ -132,7 +132,9 @@ _TOMBSTONE_MIN_FLOOR = timedelta(days=1)
 # 16 = `conversations` gain channel/customer/state/operator/last_turn_at/closed_at/deleted_at (ALTERs), and
 # `turns.role` also admits `operator`: a CHECK cannot be altered, so the table is rebuilt (the migration's one DROP).
 # 17 = the audit ledger gains the cache-read, cache-creation and reasoning token counts (ALTERs, like 10).
-_STORE_VERSION = 17
+# 18 = `delegated_leases` gains `change_seq`, the store-wide counter every lease write stamps: the
+# cursor `WS /stream` tails lease changes by. An ALTER on an existing table, so it needs a step.
+_STORE_VERSION = 18
 
 # The closed `select` vocabulary: the envelope's own
 # columns (including the raw `fields` JSON blob, selectable whole) plus any
@@ -475,6 +477,21 @@ CREATE TABLE IF NOT EXISTS conversation_session (
 ) WITHOUT ROWID;
 """
 
+# The delegated-execution leases (`loom.delegated.leases`): one row per lease Loom issued to a delegated
+# agent. `epoch` starts at 1 and a revoke bumps it, so a policy IR stamped with an older epoch is refused;
+# `revoked` says the lease was taken back. Written by its own short transactions, never inside a turn.
+_DELEGATED_LEASES_DDL = """
+CREATE TABLE IF NOT EXISTS delegated_leases (
+    id TEXT PRIMARY KEY,
+    capability TEXT NOT NULL,
+    epoch INTEGER NOT NULL CHECK (epoch >= 1),
+    issued_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0, 1)),
+    change_seq INTEGER NOT NULL DEFAULT 0
+);
+"""
+
 # The children a parent spawned (`core.children`), one row per spawn, in the parent's own
 # store. `instance` is the per-spawn identity and `alias` the one restrictions attach to.
 # A row is open until `reaped_at` and `exit_state` are set together (the CHECK), once;
@@ -796,6 +813,7 @@ class SqliteStorageBackend(StorageBackend):
         self._conn.executescript(_TURNS_DDL)
         self._conn.executescript(_TURN_JOURNAL_DDL)
         self._conn.executescript(_CHILD_LINEAGE_DDL)
+        self._conn.executescript(_DELEGATED_LEASES_DDL)
         self._conn.executescript(_GENERATED_COLUMNS_META_DDL)
         self._conn.executescript(_ROLLUP_STATE_DDL)
         self._conn.executescript(_ROLLED_UP_KEYS_DDL)
@@ -930,6 +948,10 @@ class SqliteStorageBackend(StorageBackend):
                     audit_ledger.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS,
                 ):
                     self._add_column_if_absent("audit_ledger", column, "INTEGER")
+            if version == 17:
+                # change_seq: only a store at 17 can hold `delegated_leases` without it (the table came after 17;
+                # an older store's bootstrap creates it whole). Rows written before it read 0, never tailed.
+                self._add_column_if_absent("delegated_leases", "change_seq", "INTEGER NOT NULL DEFAULT 0")
             if version < _STORE_VERSION:
                 self._conn.execute(f"PRAGMA user_version = {_STORE_VERSION}")
             self._conn.commit()

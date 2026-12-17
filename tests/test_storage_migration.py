@@ -922,7 +922,7 @@ def test_v16_gains_token_columns_no_rebuild(tmp_path, monkeypatch):
     monkeypatch.setattr(audit_ledger, "rebuild_table", _boom)
     storage = SqliteStorageBackend(_bundle(), base_dir=tmp_path)
 
-    assert storage._conn.execute("PRAGMA user_version").fetchone()[0] == sqlite_backend._STORE_VERSION == 17
+    assert storage._conn.execute("PRAGMA user_version").fetchone()[0] == sqlite_backend._STORE_VERSION == 18
     columns = {r[1] for r in storage._conn.execute("PRAGMA table_info(audit_ledger)")}
     assert set(_V17_COLUMNS) <= columns
     # the old row reads its existing counts, and the new ones as NULL -- never backfilled

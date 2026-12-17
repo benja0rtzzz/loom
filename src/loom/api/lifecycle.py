@@ -30,6 +30,7 @@ from pydantic import BaseModel, ConfigDict
 from ..audit.ledger import CheckpointStage, LedgerOutcome
 from ..contracts.action import ActionProposal, Principal
 from ..contracts.bundle import Bundle
+from ..delegated.escalation import escalation_lease_id
 from ..safety import release
 from ..safety.executor import Executor
 from ..safety.registry import Registry
@@ -53,6 +54,8 @@ class PendingProposalView(BaseModel):
     rationale: str
     parked_at: datetime
     reason: str | None = None
+    # A delegated run's held call names its lease, so a client shows it on that run (ADR 0016).
+    lease_id: str | None = None
 
 
 class ReleaseRequest(BaseModel):
@@ -171,6 +174,7 @@ def build_router(
                 rationale=p.rationale,
                 parked_at=p.parked_at,
                 reason=p.reason,
+                lease_id=escalation_lease_id(storage, p.proposal_id),
             )
             for p in release.list_pending(storage)
         ]

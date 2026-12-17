@@ -138,20 +138,6 @@ def test_the_tests_see_nothing_of_loom(tmp_path, monkeypatch):
     assert not {"GH_TOKEN", "GITHUB_TOKEN", "VIRTUAL_ENV"} & set(env) and env["TMPDIR"] == str(tmp_path) and env["PATH"] == os.environ["PATH"]
 
 
-def test_sealed_env_is_an_allowlist(tmp_path, monkeypatch):
-    for name, value in (("OPENROUTER_API_KEY", "k"), ("ANTHROPIC_API_KEY", "k"), ("GH_TOKEN", "t"), ("SSH_AUTH_SOCK", "/s"), ("LOOM_URL", "u"),
-                        ("DB_PASSWORD", "p"), ("VIRTUAL_ENV", "/v"), ("PYTHONPATH", "/loom/src"), ("TMPDIR", "/not/this"),
-                        ("LOOM_SUITE_LOCK", "/l"), ("LOOM_SUITE_LOCK_HELD", "7"), ("LOOM_SUITE_REPORT", "1"), ("LC_ALL", "C"), ("UV_CACHE_DIR", "/c")):
-        monkeypatch.setenv(name, value)
-    for name in [name for name in os.environ if name.startswith("LC_") and name != "LC_ALL"]:
-        monkeypatch.delenv(name)  # (the host's own locale names are no part of the test)
-    env = proc.sealed_env(tmp_path)
-    assert set(env) <= {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "TZ", "LANG", "UV_CACHE_DIR", "HYPOTHESIS_PROFILE",
-                        "LOOM_SUITE_LOCK", "LOOM_SUITE_LOCK_HELD", "LOOM_SUITE_REPORT", "LC_ALL", "TMPDIR"}  # a name outside the list is not carried
-    assert {"PATH", "HOME", "LOOM_SUITE_LOCK", "LOOM_SUITE_LOCK_HELD", "LOOM_SUITE_REPORT", "LC_ALL", "UV_CACHE_DIR"} <= set(env)
-    assert env["TMPDIR"] == str(tmp_path) and env["PATH"] == os.environ["PATH"]
-
-
 @pytest.mark.skipif(not applies(), reason="the OS sandbox cannot be applied in this process (it is inside one, or not on macOS): run from a terminal")
 async def test_real_sealed_holds_secrets_and_git(tmp_path):
     """The real OS, not a stand-in: under the profile a sealed run gets, code cannot read a file of an unreadable place, nor write the
@@ -181,7 +167,7 @@ print(json.dumps(out))
 """
     argv = await sandbox.confine([sys.executable, "-c", script], writable=[work, tmp], read_only=[work / ".git"], unreadable=[secrets],
                                  private_processes=True)
-    done = await proc.run(argv, cwd=work, env=proc.sealed_env(tmp), timeout=120.0)
+    done = await proc.run(argv, cwd=work, env=proc.tests_env(tmp), timeout=120.0)
     assert done.code == 0, done.err
     out = json.loads(done.out)
     assert out == {"secret": "PermissionError", "git": "PermissionError", "worktree": "done"}
@@ -210,7 +196,7 @@ tests = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cachepro
 print(json.dumps({{"environment": seen, "pytest": tests.returncode}}))
 """
     argv = await sandbox.confine([sys.executable, "-c", script], writable=[work, tmp], private_processes=True)
-    done = await proc.run(argv, cwd=work, env=proc.sealed_env(tmp), timeout=300.0)
+    done = await proc.run(argv, cwd=work, env=proc.tests_env(tmp), timeout=300.0)
     assert done.code == 0, done.err
     assert json.loads(done.out) == {"environment": False, "pytest": 0}
 

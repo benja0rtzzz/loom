@@ -24,11 +24,14 @@ from fastapi import FastAPI
 from loom.api.lazy_storage import PendingStorage
 from loom.api.stream import build_router as build_stream_router
 from loom.contracts import (
+    Aggregation,
     Bundle,
+    MeasureSpec,
     OnConflict,
     StorageConfig,
 )
 from loom.contracts.envelope import Envelope
+from loom.safety.measures import NO_DATA
 from loom.core.history import DEFAULT_SELECT
 from loom.storage import SkipRecord, SqliteStorageBackend, TokenCounts, sqlite_backend
 
@@ -82,6 +85,22 @@ def test_no_store_reads_empty(tmp_path):
     assert not db_path.exists()
     _exercise_every_read(storage)
     assert not db_path.exists()  # still -- no read ever creates the file
+
+
+def test_empty_measures_typed_default(tmp_path):
+    """With no store yet, a count's default reads as an int (as `safety.measures` types it), a scalar without one is
+    `NO_DATA`, and a grouped measure reads `{}`: the same three answers an empty real store gives."""
+    storage = PendingStorage(_bundle(tmp_path / "never-ran.sqlite3"))
+
+    values = storage.compute_measures({
+        "counted": MeasureSpec(aggregation=Aggregation.count, default=0.0),
+        "silent": MeasureSpec(aggregation=Aggregation.count),
+        "grouped": MeasureSpec(aggregation=Aggregation.count, group_by="source", default=0.0),
+    })
+
+    assert values["counted"] == 0 and type(values["counted"]) is int
+    assert values["silent"] is NO_DATA
+    assert values["grouped"] == {}
 
 
 def test_bare_file_reads_empty_no_ddl(tmp_path):

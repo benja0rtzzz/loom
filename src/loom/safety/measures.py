@@ -161,15 +161,28 @@ def compute_measure(
             if value is _UNSET:  # empty per-group aggregate (e.g. 0-denominator ratio)
                 if spec.default is None:
                     continue
-                value = spec.default
+                value = _default(spec)
             out[_display_key(spec, key)] = value
         return out
 
     partial = buckets.get("")
     value = _finalize(spec, partial) if partial is not None else _UNSET
     if value is _UNSET:
-        return spec.default if spec.default is not None else NO_DATA
+        return empty_value(spec)
     return value
+
+
+def empty_value(spec: MeasureSpec) -> MeasureValue:
+    """A scalar measure's value over an empty window, the one rule every reader shares (`api.lazy_storage` answers an
+    unopened store with it): its declared default typed as its aggregate, else `NO_DATA`."""
+    return _default(spec) if spec.default is not None else NO_DATA
+
+
+def _default(spec: MeasureSpec) -> Any:
+    """The measure's default, typed as its aggregate: a count's is an int, so `m.a + m.b` holds whether or not the window is empty."""
+    if spec.aggregation is Aggregation.count and spec.default is not None and spec.default.is_integer():
+        return int(spec.default)
+    return spec.default
 
 
 # --- window -----------------------------------------------------------------
