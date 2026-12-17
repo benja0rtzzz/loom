@@ -44,6 +44,7 @@ from ..storage import (
     KeptSession,
     LimitTripRecord,
     LineageRecord,
+    NotificationRow,
     MeasureSample,
     ObjectiveStatus,
     ObservationCursor,
@@ -436,11 +437,19 @@ class PendingStorage(StorageBackend):
 
     # --- notifications (append-only) --------------------------------------------
 
-    def write_notification(self, notification: Notification, *, cycle_id: str | None = None) -> int:
-        return self._require().write_notification(notification, cycle_id=cycle_id)
+    def write_notification(
+        self, notification: Notification, *, cycle_id: str | None = None, suppressed: bool = False
+    ) -> int:
+        return self._require().write_notification(notification, cycle_id=cycle_id, suppressed=suppressed)
 
     def query_notifications(self, rule: str | None = None, limit: int | None = None) -> list[Notification]:
         return self._read([], lambda real: real.query_notifications(rule, limit))
+
+    def notifications_after(self, after_id: int, limit: int) -> list[NotificationRow]:
+        return self._read([], lambda real: real.notifications_after(after_id, limit))
+
+    def count_notifications_since(self, rule: str, since: datetime) -> int:
+        return self._read(0, lambda real: real.count_notifications_since(rule, since))
 
     def last_notification_times(self) -> dict[str, datetime]:
         return self._read({}, lambda real: real.last_notification_times())

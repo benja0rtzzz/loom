@@ -92,6 +92,7 @@ PROOFS: dict[str, str] = {
     "NotificationChannel.transport": "tests/test_deliver.py::test_rule_webhook_posts_skips_stdout",
     "NotificationRule.channels": "tests/test_deliver.py::test_rule_one_of_two_channels",
     "NotificationRule.cooldown": "tests/test_bundle_proofs.py::test_cooldown_boundary_and_restart",
+    "NotificationRule.max_per_day": "tests/test_core_loop.py::test_cycle_caps_a_rule_at_three",
     "NotificationRule.message": "tests/test_notify.py::test_template_interpolates_out",
     "NotificationRule.severity": "tests/test_bundle_proofs.py::test_severity_is_stored_printed_sent",
     "NotificationRule.when": "tests/test_notify.py::test_condition_false_does_not_fire",

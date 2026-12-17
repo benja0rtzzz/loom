@@ -34,6 +34,7 @@ from .records import (
     DeliveryRecord,
     LimitTripRecord,
     LineageRecord,
+    NotificationRow,
     MeasureSample,
     ObjectiveStatus,
     RevisionRecord,
@@ -605,10 +606,13 @@ class StorageBackend(ABC):
 
     # --- notifications (append-only) --------------------------------------------
     @abstractmethod
-    def write_notification(self, notification: Notification, *, cycle_id: str | None = None) -> int:
-        """Append one fired-and-kept row; returns its rowid. Called post-cooldown
-        (`core.loop._apply_cooldown`'s ``kept`` list) — a
-        suppressed rule never notified anyone, so it never reaches here. No new
+    def write_notification(
+        self, notification: Notification, *, cycle_id: str | None = None, suppressed: bool = False
+    ) -> int:
+        """Append one fired row; returns its rowid. Called post-cooldown
+        (`core.loop._apply_cooldown`'s ``kept`` list). A ``suppressed`` row is one a
+        ``max_per_day`` cap held back: stored for the record, delivered to no channel, and
+        it seeds no cooldown and counts toward no cap (ADR 0010 §1). No new
         emission shape: ``notification`` is exactly `contracts.runtime.Notification`,
         the same ``{rule, severity, text, ts, context}`` `safety.notify.FiredNotification`
         already defines. ``cycle_id`` sits on this method's own signature,
@@ -619,7 +623,20 @@ class StorageBackend(ABC):
     def query_notifications(
         self, rule: str | None = None, limit: int | None = None
     ) -> list[Notification]:
-        """Every fired-and-kept row, oldest first, optionally narrowed to one ``rule``."""
+        """Every fired row, suppressed ones included, oldest first, optionally narrowed to one
+        ``rule``. ``Notification`` carries no suppressed flag, so a caller that must tell them
+        apart reads ``notifications_after`` instead."""
+
+    @abstractmethod
+    def notifications_after(self, after_id: int, limit: int) -> list[NotificationRow]:
+        """The next page of the `notifications` queue: rows with ``id > after_id``, in id order,
+        at most ``limit``. A suppressed row is returned too, flagged. The caller keeps its own
+        cursor (the last id it saw); the store keeps none."""
+
+    @abstractmethod
+    def count_notifications_since(self, rule: str, since: datetime) -> int:
+        """How many of ``rule``'s delivered (non-suppressed) rows are dated after ``since``:
+        the ``max_per_day`` count, read per cycle (`core.loop.run_cycle`)."""
 
     @abstractmethod
     def last_notification_times(self) -> dict[str, datetime]:

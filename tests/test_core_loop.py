@@ -23,6 +23,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 from loom.adapters import FilesystemPollAdapter
 from loom.contracts import (
@@ -70,14 +71,17 @@ from loom.contracts import (
 )
 from loom.core.loop import (
     CycleResult,
+    _apply_cap,
     _apply_cooldown,
     _build_messages,
     _consume,
     run_cycle,
 )
+from loom.util.time import now_utc
 from loom.core.value_check import check_extracted_value as _check_extracted_value
 from loom.inference import ChatTransport, Completion, Role, TokenUsage, TransportError
 from loom.inference.embeddings import Embedder
+from loom.contracts.runtime import Notification
 from loom.safety.executor import Executor
 from loom.safety.notify import FiredNotification
 from loom.safety.registry import Registry
@@ -2569,3 +2573,183 @@ async def test_no_skips_no_skip_rows(tmp_path):
     assert result.skips == []
     [record] = storage.query_cycle_records()
     assert storage.query_skips(record.cycle_id) == []
+
+
+# --- max_per_day: the daily cap (`_apply_cap`, pure) and run_cycle over it (ADR 0010 §1) ----
+
+
+def _fired(rule: str, *, ts: datetime = _NOW) -> FiredNotification:
+    return FiredNotification(rule=rule, severity=Severity.info, text="t", ts=ts, context={})
+
+
+def test_max_per_day_absent_is_no_cap():
+    assert NotificationRule(when="true", severity=Severity.info).max_per_day is None
+
+
+@pytest.mark.parametrize("bad", [0, -1])
+def test_max_per_day_refused_unless_positive(bad):
+    with pytest.raises(ValidationError):
+        NotificationRule(when="true", severity=Severity.info, max_per_day=bad)
+
+
+def test_apply_cap_keeps_under_the_cap():
+    rules = {"r": NotificationRule(when="true", severity=Severity.info, max_per_day=3)}
+    kept, held = _apply_cap([_fired("r")], rules, {"r": 2})
+    assert [f.rule for f in kept] == ["r"]
+    assert held == []
+
+
+def test_apply_cap_holds_a_firing_at_the_cap():
+    rules = {"r": NotificationRule(when="true", severity=Severity.info, max_per_day=3)}
+    kept, held = _apply_cap([_fired("r")], rules, {"r": 3})
+    assert kept == []
+    assert [f.rule for f in held] == ["r"]
+
+
+def test_cap_counts_same_cycle_firings():
+    # Two firings of one rule in one cycle, with 2 already delivered in the day, cap 3:
+    # the first is kept and the second is held -- the cap is reached mid-cycle.
+    rules = {"r": NotificationRule(when="true", severity=Severity.info, max_per_day=3)}
+    kept, held = _apply_cap([_fired("r"), _fired("r")], rules, {"r": 2})
+    assert len(kept) == 1
+    assert len(held) == 1
+
+
+def test_cap_is_per_rule():
+    rules = {
+        "a": NotificationRule(when="true", severity=Severity.info, max_per_day=1),
+        "b": NotificationRule(when="true", severity=Severity.info, max_per_day=2),
+        "c": NotificationRule(when="true", severity=Severity.info),
+    }
+    kept, held = _apply_cap([_fired("a"), _fired("b"), _fired("c")], rules, {"a": 1, "b": 1, "c": 99})
+    assert [f.rule for f in kept] == ["b", "c"]
+    assert [f.rule for f in held] == ["a"]
+
+
+def _capped_bundle(**rules) -> Bundle:
+    rule = dict(
+        when="out.recommendation == 'flag'", severity=Severity.warning, message="flagged!", max_per_day=3
+    )
+    if not rules:
+        rules = {"flagged": {}}
+    return _bundle(notifications={label: NotificationRule(**{**rule, **over}) for label, over in rules.items()})
+
+
+def _stored_suppressed(storage) -> list[int]:
+    return [r[0] for r in storage._conn.execute("SELECT suppressed FROM notifications ORDER BY id")]
+
+
+async def test_cycle_caps_a_rule_at_three(tmp_path):
+    bundle = _capped_bundle()
+    storage, registry, executor = wire(tmp_path / "db", bundle)
+    transport = _ScriptedTransport([json.dumps(_FLAG_EMISSION)] * 4)
+    base = now_utc()  # a firing is stamped with the wall clock (safety.notify), so the cycles are too
+    results = [
+        await run_cycle(
+            bundle, storage, registry, executor, actor=_ACTOR, transport=transport, now=base + timedelta(hours=i)
+        )
+        for i in range(4)
+    ]
+    assert [len(r.notifications) for r in results] == [1, 1, 1, 0]
+    assert results[3].deliveries == []  # the fourth is stored suppressed and delivered to no channel
+    assert _stored_suppressed(storage) == [0, 0, 0, 1]
+
+
+async def test_cycle_cap_holds_across_restart(tmp_path):
+    bundle = _capped_bundle()
+    storage, registry, executor = wire(tmp_path / "db", bundle)
+    transport = _ScriptedTransport([json.dumps(_FLAG_EMISSION)] * 4)
+    base = now_utc()  # a firing is stamped with the wall clock (safety.notify), so the cycles are too
+    for i in range(3):
+        await run_cycle(
+            bundle, storage, registry, executor, actor=_ACTOR, transport=transport, now=base + timedelta(hours=i)
+        )
+    storage2, registry2, executor2 = wire(tmp_path / "db", bundle)  # a fresh store open, as a new process
+    fourth = await run_cycle(
+        bundle, storage2, registry2, executor2, actor=_ACTOR, transport=transport, now=base + timedelta(hours=3)
+    )
+    assert fourth.notifications == []
+    assert _stored_suppressed(storage2) == [0, 0, 0, 1]
+
+
+async def test_run_cycle_caps_two_rules_separately(tmp_path):
+    bundle = _capped_bundle(flagged={"max_per_day": 1}, watch={"max_per_day": 2})
+    storage, registry, executor = wire(tmp_path / "db", bundle)
+    transport = _ScriptedTransport([json.dumps(_FLAG_EMISSION)] * 3)
+    base = now_utc()  # a firing is stamped with the wall clock (safety.notify), so the cycles are too
+    results = [
+        await run_cycle(
+            bundle, storage, registry, executor, actor=_ACTOR, transport=transport, now=base + timedelta(hours=i)
+        )
+        for i in range(3)
+    ]
+    assert [sorted(n.rule for n in r.notifications) for r in results] == [
+        ["flagged", "watch"],
+        ["watch"],
+        [],
+    ]
+
+
+async def test_cycle_cooldown_and_cap_one_rule(tmp_path):
+    bundle = _capped_bundle(flagged={"cooldown": "1h", "max_per_day": 2})
+    storage, registry, executor = wire(tmp_path / "db", bundle)
+    transport = _ScriptedTransport([json.dumps(_FLAG_EMISSION)] * 4)
+    base = now_utc()  # a firing is stamped with the wall clock (safety.notify), so the cycles are too
+    offsets = [timedelta(0), timedelta(minutes=30), timedelta(hours=2), timedelta(hours=3)]
+    results = [
+        await run_cycle(
+            bundle, storage, registry, executor, actor=_ACTOR, transport=transport, now=base + offset
+        )
+        for offset in offsets
+    ]
+    assert [len(r.notifications) for r in results] == [1, 0, 1, 0]
+    # The cooldown-dropped firing is never stored; the capped one is stored, suppressed.
+    assert _stored_suppressed(storage) == [0, 0, 1]
+
+
+
+def _delivered_row(rule: str, *, ts: datetime) -> Notification:
+    return Notification(rule=rule, severity=Severity.warning, text="earlier", ts=ts, context={})
+
+
+async def test_cap_window_holds_just_inside_24h(tmp_path):
+    # The window is the 24 hours before the cycle: a delivery 23h59m back still counts against the cap.
+    bundle = _capped_bundle(flagged={"max_per_day": 1})
+    storage, registry, executor = wire(tmp_path / "db", bundle)
+    base = now_utc()  # a firing is stamped with the wall clock (safety.notify), so the cycle is too
+    storage.write_notification(_delivered_row("flagged", ts=base - timedelta(hours=23, minutes=59)))
+    transport = _ScriptedTransport([json.dumps(_FLAG_EMISSION)])
+    result = await run_cycle(
+        bundle, storage, registry, executor, actor=_ACTOR, transport=transport, now=base
+    )
+    assert result.notifications == []
+    assert _stored_suppressed(storage) == [0, 1]
+
+
+async def test_cap_window_frees_just_past_24h(tmp_path):
+    # A delivery 24h01m back has left the window, so the rule's one slot is free again.
+    bundle = _capped_bundle(flagged={"max_per_day": 1})
+    storage, registry, executor = wire(tmp_path / "db", bundle)
+    base = now_utc()  # a firing is stamped with the wall clock (safety.notify), so the cycle is too
+    storage.write_notification(_delivered_row("flagged", ts=base - timedelta(hours=24, minutes=1)))
+    transport = _ScriptedTransport([json.dumps(_FLAG_EMISSION)])
+    result = await run_cycle(
+        bundle, storage, registry, executor, actor=_ACTOR, transport=transport, now=base
+    )
+    assert [n.rule for n in result.notifications] == ["flagged"]
+    assert _stored_suppressed(storage) == [0, 0]
+
+
+async def test_held_firing_does_not_seed_cooldown(tmp_path):
+    # ADR 0010 §1: only a kept firing starts a cooldown. A held one leaves the rule's time as it was.
+    bundle = _capped_bundle(flagged={"max_per_day": 1})
+    storage, registry, executor = wire(tmp_path / "db", bundle)
+    base = now_utc()  # a firing is stamped with the wall clock (safety.notify), so the cycle is too
+    earlier = base - timedelta(hours=1)
+    storage.write_notification(_delivered_row("flagged", ts=earlier))
+    transport = _ScriptedTransport([json.dumps(_FLAG_EMISSION)])
+    result = await run_cycle(
+        bundle, storage, registry, executor, actor=_ACTOR, transport=transport, now=base
+    )
+    assert result.notifications == []
+    assert result.last_notified == {"flagged": earlier}

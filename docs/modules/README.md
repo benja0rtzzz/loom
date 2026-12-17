@@ -1,15 +1,15 @@
 # Module lanes
 
 One goal file per lane, run by `docs/protocols/module-routine.md`: what the lane is FOR
-(goal, scope, restriction). Work state lives on the tracker, never here.
+(goal, scope, restriction). Work state lives on the tracker.
 
 ## Milestones
 
-A milestone's description on GitHub holds its theme; this is the index. One line each:
-name, state, goal issues as `#N (open)` or `#N (done)`. The open caps are the routine's (Goals and units).
+A milestone's theme lives on GitHub; this is the index, one line each:
+name, state, goal issues as `#N (open)` or `#N (done)`. Open caps: the routine's Goals and units.
 
-- **Loom builds Loom** — open — #2 (done), #4 (done), #6 (done)
-- **Release, Loom for a few people** — open — #1 (done), #9 (done), #12 (done), #15 (done)
+- **Loom builds Loom** — open — #2 (done), #4 (done), #6 (done), #16 (open), #17 (done)
+- **Release, Loom for a few people** — open — #1 (done), #9 (done), #12 (done), #15 (done), #18 (done)
 
 ## Lanes
 

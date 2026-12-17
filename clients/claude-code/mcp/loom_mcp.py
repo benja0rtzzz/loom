@@ -35,6 +35,9 @@ TOOLS = {
     "loom_signals": (
         "GET", "/signals", "Signals addressed to one reader, with whether each was acked.",
         {"to": TEXT, "kind": TEXT, "correlation_id": TEXT, "acked": {"type": "boolean"}, **LIMIT}, ("to",)),
+    "loom_notifications": (
+        "GET", "/notifications", "Notifications fired since the id given as `after`, in id order; suppressed ones are flagged.",
+        {"after": {"type": "integer", "description": "the last id seen; 0 reads from the start"}, **LIMIT}, ()),
     "loom_cycles": ("GET", "/cycles", "Recent cycles, newest first.", PAGE, ()),
     "loom_cycle": ("GET", "/cycles/{cycle_id}", "One cycle in detail, by its id.", {"cycle_id": TEXT}, ("cycle_id",)),
     "loom_observations": (

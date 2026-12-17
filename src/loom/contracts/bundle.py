@@ -27,6 +27,7 @@ from pydantic import (
     ByteSize,
     ConfigDict,
     Field,
+    PositiveInt,
     StringConstraints,
     field_validator,
     model_validator,
@@ -1760,6 +1761,13 @@ class NotificationRule(BaseModel):
         "of the rule's last stored firing is dropped, whether or not the condition lapsed "
         "in between. A firing is stored before it is delivered (ADR 0010 §1), so the count "
         "holds across restarts. None -> may fire each cycle it holds.",
+    )
+    max_per_day: PositiveInt | None = Field(
+        default=None,
+        description="Most firings of this rule in any rolling 24 hours. Counts the rule's stored, "
+        "non-suppressed firings in the 24 hours before this cycle; a firing over the cap is stored "
+        "as suppressed and delivered to no channel. The count holds across restarts, as `cooldown` "
+        "does (ADR 0010 §1). None -> no cap.",
     )
     channels: list[str] | None = Field(
         default=None,

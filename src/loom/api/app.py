@@ -55,6 +55,7 @@ from .cycles import build_router as build_cycles_router
 from .definition import build_router as build_definition_router
 from .lazy_storage import PendingStorage
 from .lifecycle import build_router as build_lifecycle_router
+from .notifications import build_router as build_notifications_router
 from .reports import create_reports_router
 from .signals import build_router as build_signals_router
 from .stream import build_router as build_stream_router
@@ -299,6 +300,7 @@ def create_app(
     app.include_router(observations.build_router(storage), dependencies=guard)
     app.include_router(create_reports_router(bundle, storage), dependencies=guard)
     app.include_router(build_signals_router(storage), dependencies=guard)
+    app.include_router(build_notifications_router(storage), dependencies=guard)
     # The stream checks its own token: a WebSocket carries it as a subprotocol, and refuses before accepting.
     # It tails lease changes too (a delegated run learns of them there, ADR 0016).
     app.include_router(build_stream_router(storage, signin, leases=leases))

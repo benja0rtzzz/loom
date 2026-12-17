@@ -19,14 +19,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from ..contracts.action import ApprovalMode, RiskTier
 from ..contracts.adapter import AdapterConfig, AuthType, Transport, TriggerMode
-from ..contracts.bundle import Aggregation, Bundle, Period
+from ..contracts.bundle import Aggregation, Bundle, Period, Severity
 from ..contracts.duration import Duration
 
-__all__ = ["BundleDefinitionView", "definition_view", "fetch_transport"]
+__all__ = ["BundleDefinitionView", "NotificationView", "definition_view", "fetch_transport"]
 
 
 class ObjectiveView(BaseModel):
@@ -94,6 +94,20 @@ class CapabilityView(BaseModel):
     workspace: bool = False
 
 
+class NotificationView(BaseModel):
+    """One notification rule's condition and the bounds on it: ``cooldown`` and
+    ``max_per_day`` as the bundle spells them, ``None`` when unset. ``channels``,
+    ``message`` and the rule's output reads stay server-side (a delivery detail)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    when: str
+    severity: Severity
+    cooldown: Duration | None = None
+    max_per_day: int | None = None
+
+
 class InferenceView(BaseModel):
     """Provider + model only (DESIGN.md §12: inference
     provider and model). No secret to redact here — the API key is never a
@@ -127,6 +141,9 @@ class BundleDefinitionView(BaseModel):
     sources: list[DataSourceView]
     capabilities: list[CapabilityView]
     inference: InferenceView
+    # Defaults to none so a `bundle_revisions` row stored before this field
+    # existed still validates: the stored revision is this same view.
+    notifications: list[NotificationView] = Field(default_factory=list)
 
 
 def fetch_transport(adapter: AdapterConfig) -> Transport | None:
@@ -179,4 +196,14 @@ def definition_view(bundle: Bundle) -> BundleDefinitionView:
             for c in bundle.capabilities
         ],
         inference=InferenceView(provider=bundle.inference.provider, model=bundle.inference.model),
+        notifications=[
+            NotificationView(
+                name=name,
+                when=rule.when,
+                severity=rule.severity,
+                cooldown=rule.cooldown,
+                max_per_day=rule.max_per_day,
+            )
+            for name, rule in bundle.notifications.items()
+        ],
     )

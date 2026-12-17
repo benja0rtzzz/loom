@@ -36,6 +36,7 @@ SCHEMAS = {
     "loom_report": (("name",), {"name": "string"}),
     "loom_signals": (
         ("to",), {"to": "string", "kind": "string", "correlation_id": "string", "acked": "boolean", "limit": "integer"}),
+    "loom_notifications": ((), {"after": "integer", "limit": "integer"}),
     "loom_cycles": ((), {"cursor": "string", "limit": "integer"}),
     "loom_cycle": (("cycle_id",), {"cycle_id": "string"}),
     "loom_observations": (

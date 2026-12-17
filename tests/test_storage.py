@@ -46,7 +46,7 @@ from loom.contracts import (
     TriggerMode,
     TriggerSpec,
 )
-from loom.core.definition import definition_view
+from loom.core.definition import BundleDefinitionView, definition_view
 from loom.storage import (
     GENESIS_CURSOR,
     DeliveryRecord,
@@ -1121,6 +1121,53 @@ def test_query_notifications_order(backend):
 
 def test_last_notification_times_empty(backend):
     assert backend.last_notification_times() == {}
+
+
+def test_after_pages_in_id_order(backend):
+    ts = datetime(2026, 8, 6, 12, 0, 0, tzinfo=timezone.utc)
+    ids = [backend.write_notification(_notification(r, ts=ts), cycle_id="c1") for r in ("a", "b", "c")]
+    first = backend.notifications_after(0, 2)
+    assert [row.id for row in first] == ids[:2]
+    assert [row.rule for row in first] == ["a", "b"]
+    assert [row.cycle_id for row in first] == ["c1", "c1"]
+    # The cursor is the last id seen: the next page starts strictly after it, never at it.
+    assert [row.id for row in backend.notifications_after(ids[1], 10)] == [ids[2]]
+
+
+def test_after_flags_suppressed(backend):
+    ts = datetime(2026, 8, 6, 12, 0, 0, tzinfo=timezone.utc)
+    backend.write_notification(_notification("r", ts=ts), cycle_id="c1", suppressed=True)
+    [row] = backend.notifications_after(0, 10)
+    assert row.suppressed is True
+    assert row.severity is Severity.warning
+    assert row.ts == ts
+
+
+def test_after_past_last_is_empty(backend):
+    assert backend.notifications_after(0, 10) == []
+    backend.write_notification(_notification("r", ts=datetime(2026, 8, 6, tzinfo=timezone.utc)))
+    assert backend.notifications_after(999, 10) == []
+
+
+def test_suppressed_row_seeds_no_cooldown(backend):
+    # ADR 0010 §1: a capped firing notified nobody, so it neither starts a cooldown nor counts as delivered.
+    ts = datetime(2026, 8, 6, 12, 0, 0, tzinfo=timezone.utc)
+    backend.write_notification(_notification("r", ts=ts))
+    backend.write_notification(_notification("r", ts=ts + timedelta(hours=1)), suppressed=True)
+    backend.write_notification(_notification("only_held", ts=ts + timedelta(hours=1)), suppressed=True)
+    assert backend.last_notification_times() == {"r": ts}
+
+
+def test_count_since_counts_delivered_rows(backend):
+    now = datetime(2026, 8, 6, 12, 0, 0, tzinfo=timezone.utc)
+    since = now - timedelta(hours=24)
+    backend.write_notification(_notification("r", ts=since))  # exactly 24h back: outside the window
+    backend.write_notification(_notification("r", ts=now - timedelta(hours=23)))
+    backend.write_notification(_notification("r", ts=now - timedelta(hours=1)))
+    backend.write_notification(_notification("r", ts=now - timedelta(hours=1)), suppressed=True)
+    backend.write_notification(_notification("other", ts=now - timedelta(hours=1)))
+    assert backend.count_notifications_since("r", since) == 2
+    assert backend.count_notifications_since("nobody", since) == 0
 
 
 def test_last_notification_times_latest(backend):
@@ -2372,3 +2419,31 @@ def test_store_refuses_skip_below_one(backend):
             "INSERT INTO cycle_skips (cycle_id, adapter, stream, count, first_record_id) "
             "VALUES ('c', 'anki', 'leeches', 0, 'r1')"
         )
+
+
+def test_old_revision_reads_empty(backend):
+    # A revision stored before `notifications` existed: its definition has no such key.
+    bundle = _cycle_bundle()
+    definition = _definition(bundle)
+    del definition["notifications"]
+    backend.write_cycle_record(
+        bundle,
+        cycle_id="cycle-old",
+        started_at=datetime(2026, 9, 30, tzinfo=timezone.utc),
+        ended_at=datetime(2026, 9, 30, tzinfo=timezone.utc),
+        measures={"spend": MeasureSample(value=1)},
+        objective_status={"within_budget": ObjectiveStatus.passed},
+        definition=definition,
+    )
+    rev = backend.get_revision(bundle.revision)
+    assert rev is not None
+    assert "notifications" not in rev.definition
+    assert BundleDefinitionView.model_validate(rev.definition).notifications == []
+
+
+def test_query_includes_suppressed_rows(backend):
+    # The table holds suppressed rows too, and `query_notifications` returns them with no flag to tell them apart.
+    ts = datetime(2026, 8, 6, 12, 0, 0, tzinfo=timezone.utc)
+    backend.write_notification(_notification("r", ts=ts))
+    backend.write_notification(_notification("r", ts=ts + timedelta(hours=1)), suppressed=True)
+    assert [n.ts for n in backend.query_notifications()] == [ts, ts + timedelta(hours=1)]

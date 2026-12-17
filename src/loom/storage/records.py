@@ -23,7 +23,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from ..contracts.bundle import NotificationTransport
+from ..contracts.bundle import NotificationTransport, Severity
 from ..util.time import now_utc, require_utc
 
 
@@ -185,6 +185,21 @@ class LimitTripRecord(BaseModel):
     @classmethod
     def _require_utc(cls, dt: datetime) -> datetime:
         return require_utc(dt)  # type: ignore[return-value]
+
+
+class NotificationRow(BaseModel):
+    """One persisted `notifications` row as a reader sees it: the id a client's cursor
+    keeps, the rule, severity, text, time, the cycle that fired it, and whether a
+    `max_per_day` cap held it back (`suppressed`, ADR 0010 §1). Storage-owned, not the
+    contract `Notification`: a read needs the id and the flag, which that shape lacks."""
+
+    id: int
+    rule: str
+    severity: Severity
+    text: str
+    ts: datetime
+    cycle_id: str | None = None
+    suppressed: bool = False
 
 
 class DeliveryRecord(BaseModel):

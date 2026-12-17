@@ -1140,6 +1140,31 @@ def _apply_cooldown(
     return kept, updated
 
 
+def _apply_cap(
+    fired: Sequence[FiredNotification],
+    rules: Mapping[str, NotificationRule],
+    delivered_in_day: Mapping[str, int],
+) -> tuple[list[FiredNotification], list[FiredNotification]]:
+    """Daily cap (`max_per_day`), applied after `_apply_cooldown`. Pure, like it: `run_cycle`
+    passes each capped rule's count of delivered firings in the 24 hours before `now`
+    (`storage.count_notifications_since`). A firing over its rule's cap is held back: returned
+    apart, to be stored as suppressed and delivered to no channel (ADR 0010 §1). Each kept
+    firing counts toward the rest of this cycle's firings too.
+
+    Returns ``(kept, held)``."""
+    kept: list[FiredNotification] = []
+    held: list[FiredNotification] = []
+    counted = dict(delivered_in_day)
+    for f in fired:
+        cap = rules[f.rule].max_per_day
+        if cap is not None and counted.get(f.rule, 0) >= cap:
+            held.append(f)
+            continue
+        kept.append(f)
+        counted[f.rule] = counted.get(f.rule, 0) + 1
+    return kept, held
+
+
 def _proxy_text(output: Mapping[str, Any]) -> str:
     """One deterministic string from the cycle's validated `output` fields —
     stable (sorted) key order so the same emission always embeds to the same
@@ -1412,9 +1437,15 @@ async def run_cycle(
             }
             notify_output = {}
         raw_fired = evaluate_notifications(notify_rules, notify_output, measures)
-        survived, updated_last_notified = _apply_cooldown(
-            raw_fired, bundle.notifications, updated_last_notified, now
-        )
+        cooled, _ = _apply_cooldown(raw_fired, bundle.notifications, updated_last_notified, now)
+        delivered_in_day = {
+            f.rule: storage.count_notifications_since(f.rule, now - timedelta(hours=24))
+            for f in cooled
+            if bundle.notifications[f.rule].max_per_day is not None
+        }
+        survived, held = _apply_cap(cooled, bundle.notifications, delivered_in_day)
+        # A capped firing never starts a cooldown: only what is kept seeds it (ADR 0010 §1).
+        updated_last_notified = {**updated_last_notified, **{f.rule: now for f in survived}}
         # Post-cooldown only (ADR 0005 §7): a suppressed rule
         # didn't notify anyone, so recording it would make the table lie
         # the same way the missing table used to. `notifications` is the
@@ -1431,6 +1462,12 @@ async def run_cycle(
         notification_ids = [
             storage.write_notification(notification, cycle_id=context_ref) for notification in notifications
         ]
+        for f in held:
+            storage.write_notification(
+                Notification(rule=f.rule, severity=f.severity, text=f.text, ts=f.ts, context=dict(f.context)),
+                cycle_id=context_ref,
+                suppressed=True,
+            )
         if survived:
             deliveries = await deliver_fired(
                 survived, bundle, secrets=secrets, http_client=http_client

@@ -14,10 +14,11 @@ from fastapi.testclient import TestClient
 
 from loom.api.definition import build_router
 from loom.config.loader import load_bundle
+from loom.contracts import NotificationRule, Severity
 
 from .parse_cache import parsed_once  # noqa: F401  (a fixture)
 
-from .support import SignedInClient
+from .support import SignedInClient, make_bundle
 
 FLEET_BUNDLE = "tests/bundles/bundle.fleet.yaml"
 
@@ -77,6 +78,29 @@ def test_definition_is_stable_json_shape():
     body = _client().get("/definition").json()
     assert set(body) == {
         "name", "revision", "objectives", "measures", "timezone", "sources", "capabilities",
-        "inference",
+        "inference", "notifications",
     }
     json.dumps(body)  # round-trips as plain JSON, no exotic types leaking through
+
+
+def _notify_client(notifications: dict[str, NotificationRule]) -> TestClient:
+    bundle = make_bundle("notify-def", notifications=notifications)
+    app = FastAPI()
+    app.include_router(build_router(bundle))
+    return SignedInClient(app)
+
+
+def test_definition_rule_cooldown_and_cap():
+    rule = NotificationRule(when="true", severity=Severity.warning, cooldown="1h", max_per_day=3)
+    body = _notify_client({"hot": rule}).get("/definition").json()
+    assert body["notifications"] == [
+        {"name": "hot", "when": "true", "severity": "warning", "cooldown": "1h", "max_per_day": 3},
+    ]
+
+
+def test_definition_rule_bare_nulls():
+    rule = NotificationRule(when="true", severity=Severity.info)
+    body = _notify_client({"quiet": rule}).get("/definition").json()
+    assert body["notifications"] == [
+        {"name": "quiet", "when": "true", "severity": "info", "cooldown": None, "max_per_day": None},
+    ]

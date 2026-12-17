@@ -69,6 +69,7 @@ from .records import (
     LimitsCap,
     LimitTripRecord,
     LineageRecord,
+    NotificationRow,
     MeasureSample,
     ObjectiveOutcome,
     ObjectiveStatus,
@@ -134,7 +135,9 @@ _TOMBSTONE_MIN_FLOOR = timedelta(days=1)
 # 17 = the audit ledger gains the cache-read, cache-creation and reasoning token counts (ALTERs, like 10).
 # 18 = `delegated_leases` gains `change_seq`, the store-wide counter every lease write stamps: the
 # cursor `WS /stream` tails lease changes by. An ALTER on an existing table, so it needs a step.
-_STORE_VERSION = 18
+# 19 = `notifications` gain `suppressed`: a firing a rule's `max_per_day` capped is stored (ADR 0010 §1)
+# and delivered to no channel. An ALTER on an existing table, so it needs a step.
+_STORE_VERSION = 19
 
 # The closed `select` vocabulary: the envelope's own
 # columns (including the raw `fields` JSON blob, selectable whole) plus any
@@ -235,7 +238,8 @@ CREATE TABLE IF NOT EXISTS notifications (
     text TEXT NOT NULL,
     ts TEXT NOT NULL,
     context TEXT NOT NULL DEFAULT '{}',
-    cycle_id TEXT
+    cycle_id TEXT,
+    suppressed INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_notifications_rule_ts ON notifications(rule, ts);
 """
@@ -952,6 +956,10 @@ class SqliteStorageBackend(StorageBackend):
                 # change_seq: only a store at 17 can hold `delegated_leases` without it (the table came after 17;
                 # an older store's bootstrap creates it whole). Rows written before it read 0, never tailed.
                 self._add_column_if_absent("delegated_leases", "change_seq", "INTEGER NOT NULL DEFAULT 0")
+            if version < 19:
+                # suppressed: a firing capped by `max_per_day`, stored for the record and never delivered.
+                # Old rows read 0 -- every one of them was delivered.
+                self._add_column_if_absent("notifications", "suppressed", "INTEGER NOT NULL DEFAULT 0")
             if version < _STORE_VERSION:
                 self._conn.execute(f"PRAGMA user_version = {_STORE_VERSION}")
             self._conn.commit()
@@ -2198,7 +2206,9 @@ class SqliteStorageBackend(StorageBackend):
 
     # --- notifications (append-only) ---------------------------------------------
 
-    def write_notification(self, notification: Notification, *, cycle_id: str | None = None) -> int:
+    def write_notification(
+        self, notification: Notification, *, cycle_id: str | None = None, suppressed: bool = False
+    ) -> int:
         # `Notification` (contracts/runtime.py) carries no `cycle_id` field of
         # its own -- unlike `AuditEntry`/`StatusRecord`/`StatsRow` (all
         # storage-owned, non-contract shapes), it is out of this issue's
@@ -2206,7 +2216,8 @@ class SqliteStorageBackend(StorageBackend):
         # signature instead (`core.loop.run_cycle` passes it
         # explicitly, same as every other write it makes).
         cur = self._conn.execute(
-            "INSERT INTO notifications (rule, severity, text, ts, context, cycle_id) VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO notifications (rule, severity, text, ts, context, cycle_id, suppressed) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
                 notification.rule,
                 notification.severity.value,
@@ -2214,6 +2225,7 @@ class SqliteStorageBackend(StorageBackend):
                 to_utc_iso(notification.ts),
                 json.dumps(notification.context, sort_keys=True),
                 cycle_id,
+                int(suppressed),
             ),
         )
         self._conn.commit()
@@ -2239,8 +2251,39 @@ class SqliteStorageBackend(StorageBackend):
         # `ts` sorts lexicographically the same as chronologically (ISO-8601 UTC,
         # same convention `query_observations`'s own `timestamp` comparisons rely
         # on) -- MAX(ts) is a plain string aggregate, no datetime parsing per row.
-        rows = self._conn.execute("SELECT rule, MAX(ts) AS ts FROM notifications GROUP BY rule").fetchall()
+        # A suppressed row notified nobody, so it seeds no cooldown (ADR 0010 §1).
+        rows = self._conn.execute(
+            "SELECT rule, MAX(ts) AS ts FROM notifications WHERE suppressed = 0 GROUP BY rule"
+        ).fetchall()
         return {row["rule"]: from_utc_iso(row["ts"]) for row in rows}
+
+    def notifications_after(self, after_id: int, limit: int) -> list[NotificationRow]:
+        # `id` is AUTOINCREMENT and notifications are never compacted, so the cursor never re-reads a row.
+        rows = self._conn.execute(
+            "SELECT id, rule, severity, text, ts, cycle_id, suppressed FROM notifications "
+            "WHERE id > ? ORDER BY id LIMIT ?",
+            (after_id, limit),
+        ).fetchall()
+        return [
+            NotificationRow(
+                id=row["id"],
+                rule=row["rule"],
+                severity=Severity(row["severity"]),
+                text=row["text"],
+                ts=from_utc_iso(row["ts"]),
+                cycle_id=row["cycle_id"],
+                suppressed=bool(row["suppressed"]),
+            )
+            for row in rows
+        ]
+
+    def count_notifications_since(self, rule: str, since: datetime) -> int:
+        # The `max_per_day` count: delivered firings only, strictly after `since` (a rolling window).
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS n FROM notifications WHERE rule = ? AND suppressed = 0 AND ts > ?",
+            (rule, to_utc_iso(since)),
+        ).fetchone()
+        return int(row["n"])
 
     @staticmethod
     def _row_to_notification(row: sqlite3.Row) -> Notification:

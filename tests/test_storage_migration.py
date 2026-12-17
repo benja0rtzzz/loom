@@ -23,7 +23,7 @@ import pytest
 
 from loom.audit import AuditEntry, CheckpointStage, LedgerOutcome
 from loom.audit import ledger as audit_ledger
-from loom.contracts import Bundle
+from loom.contracts import Bundle, Notification, Severity
 from loom.storage import ObjectiveStatus, SkipRecord, SqliteStorageBackend, StatusRecord
 from loom.storage import sqlite_backend
 
@@ -804,8 +804,8 @@ def test_v6_cycle_skips_no_rebuild_alter(tmp_path, monkeypatch):
             *_V17_COLUMNS,
         ) or (table == "conversations" and column in (
             "channel", "customer", "state", "operator", "last_turn_at", "closed_at", "deleted_at",
-        )):
-            return  # v10's, v11's, v12's and v16's own steps: a store made from today's schema already has the column
+        )) or (table == "notifications" and column == "suppressed"):
+            return  # v10's, v11's, v12's, v16's and v19's own steps: a store made from today's schema already has the column
         raise AssertionError(
             f"_add_column_if_absent ran for {table}.{column} -- cycle_skips is a new table "
             "(bootstrap's own CREATE TABLE IF NOT EXISTS), never an ALTER TABLE"
@@ -922,7 +922,7 @@ def test_v16_gains_token_columns_no_rebuild(tmp_path, monkeypatch):
     monkeypatch.setattr(audit_ledger, "rebuild_table", _boom)
     storage = SqliteStorageBackend(_bundle(), base_dir=tmp_path)
 
-    assert storage._conn.execute("PRAGMA user_version").fetchone()[0] == sqlite_backend._STORE_VERSION == 18
+    assert storage._conn.execute("PRAGMA user_version").fetchone()[0] == sqlite_backend._STORE_VERSION == 19
     columns = {r[1] for r in storage._conn.execute("PRAGMA table_info(audit_ledger)")}
     assert set(_V17_COLUMNS) <= columns
     # the old row reads its existing counts, and the new ones as NULL -- never backfilled
@@ -948,3 +948,21 @@ def test_v16_gains_token_columns_no_rebuild(tmp_path, monkeypatch):
         new.gen_ai_usage_reasoning_output_tokens,
     ) == (4, 2, 3)
     storage.close()
+
+
+def test_v18_store_gains_suppressed_column(tmp_path):
+    # A store written before `notifications.suppressed` (user_version 18): the v19 step adds the column,
+    # and its rows read as delivered (suppressed = 0), so they still seed cooldown.
+    ts = datetime(2026, 8, 6, 12, 0, 0, tzinfo=timezone.utc)
+    storage = SqliteStorageBackend(_bundle(), base_dir=tmp_path)
+    storage.write_notification(Notification(rule="r", severity=Severity.warning, text="t", ts=ts, context={}))
+    storage._conn.execute("ALTER TABLE notifications DROP COLUMN suppressed")
+    storage._conn.execute("PRAGMA user_version = 18")
+    storage._conn.commit()
+    storage.close()
+
+    reopened = SqliteStorageBackend(_bundle(), base_dir=tmp_path)
+    assert reopened._conn.execute("PRAGMA user_version").fetchone()[0] == sqlite_backend._STORE_VERSION == 19
+    columns = {r[1] for r in reopened._conn.execute("PRAGMA table_info(notifications)")}
+    assert "suppressed" in columns
+    assert reopened.last_notification_times() == {"r": ts}
