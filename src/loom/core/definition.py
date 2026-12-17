@@ -108,6 +108,27 @@ class NotificationView(BaseModel):
     max_per_day: int | None = None
 
 
+class ChoiceOptionView(BaseModel):
+    """One declared chat option: its id (what the model answers with), the label a client shows, and what a pick runs."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    label: str
+    capability: str | None = None
+    params: dict[str, Any] = Field(default_factory=dict)
+    expires_after: Duration | None = None
+
+
+class ChoicesView(BaseModel):
+    """A chat bundle's declared options and the most one turn may choose (`Bundle.choices`)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_per_turn: int
+    options: list[ChoiceOptionView]
+
+
 class InferenceView(BaseModel):
     """Provider + model only (DESIGN.md §12: inference
     provider and model). No secret to redact here — the API key is never a
@@ -144,6 +165,8 @@ class BundleDefinitionView(BaseModel):
     # Defaults to none so a `bundle_revisions` row stored before this field
     # existed still validates: the stored revision is this same view.
     notifications: list[NotificationView] = Field(default_factory=list)
+    # Same reasoning: a stored row from before chat choices existed reads as none declared.
+    choices: ChoicesView | None = None
 
 
 def fetch_transport(adapter: AdapterConfig) -> Transport | None:
@@ -196,6 +219,19 @@ def definition_view(bundle: Bundle) -> BundleDefinitionView:
             for c in bundle.capabilities
         ],
         inference=InferenceView(provider=bundle.inference.provider, model=bundle.inference.model),
+        choices=(
+            ChoicesView(
+                max_per_turn=bundle.choices.max_per_turn,
+                options=[
+                    ChoiceOptionView(
+                        id=o.id, label=o.label, capability=o.capability, params=o.params, expires_after=o.expires_after
+                    )
+                    for o in bundle.choices.options
+                ],
+            )
+            if bundle.choices is not None
+            else None
+        ),
         notifications=[
             NotificationView(
                 name=name,

@@ -1369,6 +1369,13 @@ class ToolRule(BaseModel):
         return v
 
 
+class CapabilityAfter(str, Enum):
+    """When a chat turn that picked an option running this capability ends (goal 19)."""
+
+    answer = "answer"  # the model reads the result and answers the person; the default
+    final = "final"  # the turn ends with the result and no model call follows; chat-only
+
+
 class Capability(BaseModel):
     """A registered action — the agent-specific method surface. The model may
     *propose* it and a consumer may *invoke* it on-demand; either way it goes
@@ -1467,6 +1474,12 @@ class Capability(BaseModel):
         description="The name of the one property of `params_schema` that holds the customer "
         "the action is for; Loom, not the model, supplies it from the turn. Refused at load "
         "when it names no property, and on a bundle whose `kind` is 'goal'.",
+    )
+    after: CapabilityAfter = Field(
+        default=CapabilityAfter.answer,
+        description="When a chat turn that picked an option running this method ends: `answer` (the "
+        "default) hands the result to the model, which then answers; `final` ends the turn with the "
+        "result and no model call follows. Refused at load on a bundle whose `kind` is 'goal'.",
     )
     approvers: list[_Role] = Field(
         default_factory=list,
@@ -2182,6 +2195,88 @@ class Handoff(BaseModel):
     )
 
 
+class ChoiceOption(BaseModel):
+    """One option a chat turn may offer the person: a bare identifier the model chooses by, and the
+    label a client shows. The model never writes a label (ADR 0007 §1: it chooses among declared ids)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(
+        description="The option's bare identifier (letters, digits, '_'), unique within `choices`. The model "
+        "answers with this id and nothing else."
+    )
+    label: Annotated[str, StringConstraints(min_length=1)] = Field(
+        description="What a client shows for the option: a non-empty string."
+    )
+    capability: str | None = Field(
+        default=None,
+        description="The method a pick of this option runs: a method the bundle declares in "
+        "`capabilities`, or `request_human` (Loom's own: it hands the conversation to a person, "
+        "and needs `handoff.operators`). Loom fills `request_human`'s reason with the option's "
+        "label, so it takes no `params`. Unset, a pick only records the id.",
+    )
+    params: dict[str, Any] = Field(
+        default_factory=dict,
+        description="The fixed parameters the pick's capability runs with. Refused at load unless "
+        "they validate against that capability's `params_schema` (its `customer` property is Loom's "
+        "to fill, so it is left out of `required` and may not be set here). Needs `capability`; "
+        "empty for `request_human`.",
+    )
+    expires_after: Duration | None = Field(
+        default=None,
+        description="How long after the option was offered a pick still runs its capability, as a "
+        "Duration counted from the turn that offered it. Unset, a pick never expires. Counts only "
+        "for an option with `capability`.",
+    )
+
+    @model_validator(mode="after")
+    def _params_need_a_capability(self) -> ChoiceOption:
+        if self.params and self.capability is None:
+            raise ValueError(f"choice option {self.id!r}: `params` need a `capability`")
+        if self.params and self.capability == "request_human":
+            raise ValueError(
+                f"choice option {self.id!r}: capability 'request_human' takes no `params` "
+                "(Loom fills its reason with the label)"
+            )
+        return self
+
+    @field_validator("id")
+    @classmethod
+    def _id_is_identifier(cls, v: str) -> str:
+        if not _IDENT_RE.match(v):
+            raise ValueError(f"choice id {v!r} must be a bare identifier (letters, digits, '_')")
+        return v
+
+    @field_validator("label")
+    @classmethod
+    def _label_has_text(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("choice label must not be blank")
+        return v
+
+
+class Choices(BaseModel):
+    """The options a chat turn may offer, declared once; the model chooses among them per turn."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_per_turn: int = Field(
+        ge=1,
+        description="The most option ids one turn may choose; a positive integer.",
+    )
+    options: list[ChoiceOption] = Field(
+        min_length=1,
+        description="The declared options, in the order a client offers them; at least one. Ids are unique.",
+    )
+
+    @model_validator(mode="after")
+    def _ids_are_unique(self) -> Choices:
+        repeated = _dupes([o.id for o in self.options])
+        if repeated:
+            raise ValueError(f"`choices.options` repeats the id(s) {repeated}")
+        return self
+
+
 class Secrets(BaseModel):
     """The vault namespaces a bundle may read."""
 
@@ -2215,13 +2310,18 @@ class Bundle(BaseModel):
         default=BundleKind.goal,
         description="'goal' reasons toward `goal` and needs one; 'chat' serves customers turn "
         "by turn on its `channels`, needs at least one, and refuses `goal` and every field "
-        "only a goal reads. The chat-only fields (`channels`, `conversations`, "
+        "only a goal reads. The chat-only fields (`channels`, `choices`, `conversations`, "
         "`limits.per_customer`, `handoff`, a capability's `customer`) are refused on 'goal'.",
     )
     channels: list[ChatChannel] = Field(
         default_factory=list,
         description="The ways customers reach a 'chat' bundle; names are unique and there is "
         "at least one. Refused at load on a bundle whose `kind` is 'goal'.",
+    )
+    choices: Choices | None = Field(
+        default=None,
+        description="The options a chat turn may offer the person, declared once: `max_per_turn` ids at most "
+        "per turn, chosen among `options`. Unset offers none. Refused at load on a bundle whose `kind` is 'goal'.",
     )
     conversations: Conversations = Field(
         default_factory=Conversations,
@@ -2370,9 +2470,11 @@ class Bundle(BaseModel):
                 "conversations.delete_after": self.conversations.delete_after is not None,
                 "limits.per_customer": self.limits.per_customer is not None,
                 "handoff.operators": bool(self.handoff.operators),
+                "choices": self.choices is not None,
             }
             for cap in self.capabilities:
                 chat_only[f"capability {cap.method!r} customer"] = cap.customer is not None
+                chat_only[f"capability {cap.method!r} after 'final'"] = cap.after is CapabilityAfter.final
             set_here = [name for name, is_set in chat_only.items() if is_set]
             if set_here:
                 raise ValueError(
@@ -2404,6 +2506,44 @@ class Bundle(BaseModel):
         # bundle's capability of that name would shadow it, so the name is not the bundle's to declare.
         if any(c.method == "request_human" for c in self.capabilities):
             raise ValueError("capability 'request_human' is Loom's own built-in name: choose another method name")
+        return self
+
+    @model_validator(mode="after")
+    def _choice_options_fit_their_capabilities(self) -> Bundle:
+        # A pick runs its option's capability before any model call (goal 19), so the name and the fixed
+        # params must hold at load: a declared method (or `request_human`, which needs `handoff.operators`),
+        # and params that validate against its params_schema, with the customer property left to Loom.
+        if self.choices is None:
+            return self
+        declared = {c.method: c for c in self.capabilities}
+        for opt in self.choices.options:
+            if opt.capability is None:
+                continue
+            if opt.capability == "request_human":
+                if not self.handoff.operators:
+                    raise ValueError(
+                        f"choice option {opt.id!r}: capability 'request_human' needs `handoff.operators`"
+                    )
+                continue
+            cap = declared.get(opt.capability)
+            if cap is None:
+                raise ValueError(
+                    f"choice option {opt.id!r}: capability {opt.capability!r} is not declared in `capabilities`"
+                )
+            schema = cap.params_schema
+            if cap.customer is not None:
+                if cap.customer in opt.params:
+                    raise ValueError(
+                        f"choice option {opt.id!r}: params set {cap.customer!r}, the customer property "
+                        "Loom fills from the turn"
+                    )
+                schema = {**schema, "required": [n for n in schema.get("required", []) if n != cap.customer]}
+            error = next(iter(jsonschema.Draft202012Validator(schema).iter_errors(opt.params)), None)
+            if error is not None:
+                raise ValueError(
+                    f"choice option {opt.id!r}: params do not validate against capability {cap.method!r}: "
+                    f"{error.message}"
+                )
         return self
 
     @model_validator(mode="after")

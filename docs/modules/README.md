@@ -9,7 +9,7 @@ A milestone's theme lives on GitHub; this is the index, one line each:
 name, state, goal issues as `#N (open)` or `#N (done)`. Open caps: the routine's Goals and units.
 
 - **Loom builds Loom** — open — #2 (done), #4 (done), #6 (done), #16 (open), #17 (done)
-- **Release, Loom for a few people** — open — #1 (done), #9 (done), #12 (done), #15 (done), #18 (done)
+- **Release, Loom for a few people** — open — #1 (done), #9 (done), #12 (done), #15 (done), #18 (done), #19 (done)
 
 ## Lanes
 

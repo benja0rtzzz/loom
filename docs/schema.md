@@ -245,12 +245,13 @@ small on-device model's context budget. See DESIGN.md §11.
 | `behavior` | `BehaviorSpec` | required | The system message's soft steering: a directive, optional principles and a personality, each length-capped. |
 | `capabilities` | `list[Capability]` | `[]` | The actions the model may propose, each gated and executed through validate -> approve -> execute; methods are unique. |
 | `channels` | `list[ChatChannel]` | `[]` | The ways customers reach a 'chat' bundle; names are unique and there is at least one. Refused at load on a bundle whose `kind` is 'goal'. |
+| `choices` | `Choices \| None` | `null` | The options a chat turn may offer the person, declared once: `max_per_turn` ids at most per turn, chosen among `options`. Unset offers none. Refused at load on a bundle whose `kind` is 'goal'. |
 | `conversations` | `Conversations` | all defaults | How long a chat conversation lives: `idle_close` and `delete_after`, both off by default. |
 | `export` | `dict[str, ExportProjection]` | `{}` | name -> ExportProjection over the audit ledger (ADR 0009); dict-keyed so a duplicate projection name is unspellable (same idiom as child aliases). Declaring one here runs nothing -- the exporter engine (`src/loom/export/engine.py`) reads it by name. |
 | `goal` | `ObjectiveSpec \| None` | `null` | The named conditions the agent reasons toward, and how often they are re-evaluated. Required when `kind` is 'goal'; refused when it is 'chat', whose agent has no heartbeat unless it declares `schedule`, whose timer runs a cycle that pulls and notifies and never asks the model. Otherwise it runs only when a consumer drives it, by a chat turn or on demand. |
 | `handoff` | `Handoff` | all defaults | Who may take a chat conversation over from the model. |
 | `inference` | `InferenceConfig` | required | Which model answers each cycle and how it is reached. |
-| `kind` | `BundleKind` | `"goal"` | 'goal' reasons toward `goal` and needs one; 'chat' serves customers turn by turn on its `channels`, needs at least one, and refuses `goal` and every field only a goal reads. The chat-only fields (`channels`, `conversations`, `limits.per_customer`, `handoff`, a capability's `customer`) are refused on 'goal'. |
+| `kind` | `BundleKind` | `"goal"` | 'goal' reasons toward `goal` and needs one; 'chat' serves customers turn by turn on its `channels`, needs at least one, and refuses `goal` and every field only a goal reads. The chat-only fields (`channels`, `choices`, `conversations`, `limits.per_customer`, `handoff`, a capability's `customer`) are refused on 'goal'. |
 | `limits` | `Limits` | all defaults | The safety circuit breaker on model calls and tokens per rolling window. |
 | `measures` | `dict[str, MeasureSpec]` | `{}` | name -> aggregate over Loom's own logs; the name keys m.<name> and is a bare identifier. Every m.* referenced by an objective, capability condition or notification trigger must resolve here; a measure nothing reads is computed anyway and warned about. |
 | `memory` | `TieredMemory \| RollingWindowMemory \| SummaryBufferMemory \| RetrievalMemory \| EntityMemory` | all defaults | How recent observations are assembled into the model's context each cycle, chosen by `policy` (default 'tiered'). |
@@ -285,6 +286,7 @@ through validate -> approve -> execute (see DESIGN.md §6). Capabilities are
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
+| `after` | `CapabilityAfter` | `"answer"` | When a chat turn that picked an option running this method ends: `answer` (the default) hands the result to the model, which then answers; `final` ends the turn with the result and no model call follows. Refused at load on a bundle whose `kind` is 'goal'. |
 | `approval` | `ApprovalMode` | required | The floor the gate starts from: only `auto` runs without a person, `parent` and `human` park the proposal until someone releases it, `deny` refuses it. A false `condition` denies, and a measure with no data raises the mode to at least `human`, never below the floor. `human` and `parent` are refused at load where `audit.payloads` keeps no `model_output` (nothing could release it). |
 | `approvers` | `list[str]` | `[]` | The roles that may approve a proposal of this method that is held. Empty keeps the rule without it. Refused at load unless `approval` is 'human', since no other mode holds a proposal for a person. |
 | `condition` | `str \| None` | `null` | Optional CEL over {m, actor, action}: the measures, the engine-supplied `Principal` (`actor.id`, `.kind`, `.roles`, `.authenticated`) and the proposal being gated (`action.method`, `.params`, `.rationale`). True leaves the `approval` floor, false denies, a measure with no data raises the mode to at least `human`. Refused at load: any other name (`now`, `state`), an undeclared measure, an `actor` field `Principal` lacks, and an `action.params.<x>` the `params_schema` does not list under `required` (the proposal may omit it, and the condition would halt the cycle). `action.params.*` is the model's own report, not authenticated. See docs/decisions/0003-cel-policy-conditions.md. |
@@ -298,6 +300,15 @@ through validate -> approve -> execute (see DESIGN.md §6). Capabilities are
 | `secret_ref` | `str \| None` | `null` | Vault pointer for the handler's OWN outbound credential; never inline. Resolved on every call and given to the handler as the keyword `secret`; the handler must accept it, and `secret` is not a param. |
 | `tools` | `dict[str, list[ToolRule]] \| None` | `null` | Tightening rules for the runtime tools a delegated coding capability runs through: tool name -> rules. List only the tools a rule tightens: an unlisted tool follows the capability. Absent changes nothing. A child's rules are the parent's plus its own, and it may drop none. |
 | `workspace` | `bool` | `false` | True: Loom calls the handler with `workspace=<Path>`, a folder it creates for this method inside the store's own data folder (`<store folder>/workspaces/<bundle name>/<method>/`). The bundle names no path and the model never sees it, so it is not a param: a `workspace` key in `params_schema` is refused, and so is a method name that is not a plain name (the bundle's own name must always be one). The handler must accept `workspace=`, checked when the registry is built (ADR 0008 §1). In a run a harness drives over a folder it was given (a harness over a worker's worktree), every workspace method gets that one folder instead, and the model, which works in it, may see its path. |
+
+## CapabilityAfter
+
+**Enum:** When a chat turn that picked an option running this capability ends (goal 19).
+
+**Values:**
+
+- `answer` = `answer` — the model reads the result and answers the person; the default
+- `final` = `final` — the turn ends with the result and no model call follows; chat-only
 
 ## ChatChannel
 
@@ -392,6 +403,32 @@ condition (AND can only tighten), all by construction, not by a runtime check.
 | `persistence` | `ChildPersistence` | `"ephemeral"` | Whether the child's own working state survives a reap: `ephemeral` deletes it after the audit record is archived, `persistent` keeps it, and a spawn that names the same `tag` reopens it. The audit record is archived on reap either way, never deleted. |
 | `revision` | `str \| None` | `null` | Optional pin: must equal the child bundle's derived `revision`, checked when the parent loads and at each spawn. A child whose file changed since is refused. |
 | `ttl` | `Duration \| None` | `null` | How long after its spawn the child may live. A child past it is stopped at the next cycle boundary or spawn attempt, not by a timer. None sets no limit. |
+
+## ChoiceOption
+
+One option a chat turn may offer the person: a bare identifier the model chooses by, and the
+label a client shows. The model never writes a label (ADR 0007 §1: it chooses among declared ids).
+
+**Fields:** (named as a bundle spells them)
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `capability` | `str \| None` | `null` | The method a pick of this option runs: a method the bundle declares in `capabilities`, or `request_human` (Loom's own: it hands the conversation to a person, and needs `handoff.operators`). Loom fills `request_human`'s reason with the option's label, so it takes no `params`. Unset, a pick only records the id. |
+| `expires_after` | `Duration \| None` | `null` | How long after the option was offered a pick still runs its capability, as a Duration counted from the turn that offered it. Unset, a pick never expires. Counts only for an option with `capability`. |
+| `id` | `str` | required | The option's bare identifier (letters, digits, '_'), unique within `choices`. The model answers with this id and nothing else. |
+| `label` | `str` | required | What a client shows for the option: a non-empty string. |
+| `params` | `dict[str, Any]` | `{}` | The fixed parameters the pick's capability runs with. Refused at load unless they validate against that capability's `params_schema` (its `customer` property is Loom's to fill, so it is left out of `required` and may not be set here). Needs `capability`; empty for `request_human`. |
+
+## Choices
+
+The options a chat turn may offer, declared once; the model chooses among them per turn.
+
+**Fields:** (named as a bundle spells them)
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `max_per_turn` | `int` | required | The most option ids one turn may choose; a positive integer. |
+| `options` | `list[ChoiceOption]` | required | The declared options, in the order a client offers them; at least one. Ids are unique. |
 
 ## Conversations
 

@@ -274,8 +274,8 @@ class Commands:
         return self._result(ended, failure)
 
     async def take_turn(
-        self, conversation_id: str, text: str, *, actor: Principal, locks: TurnLocks, refresh: bool = False,
-        channel: str | None = None, customer: str | None = None,
+        self, conversation_id: str, text: str | None = None, *, actor: Principal, locks: TurnLocks,
+        refresh: bool = False, channel: str | None = None, customer: str | None = None, choice: str | None = None,
     ) -> TurnResult:
         """Answer one customer message in `conversation_id` (`core.chat.take_turn`) with this host's own
         model transport, registry and executor: the turn's actions run through the same gate a cycle's do.
@@ -288,7 +288,7 @@ class Commands:
             raise CommandsUnavailable("no model transport is wired: a conversation turn needs one")
         return await take_turn(
             self._bundle, self._storage, self._registry, self._executor,
-            conversation_id=conversation_id, text=text, actor=actor, transport=transport, locks=locks,
+            conversation_id=conversation_id, text=text, choice=choice, actor=actor, transport=transport, locks=locks,
             refresh=refresh, channel=channel, customer=customer, supervisor=self._wiring["supervisor"],
             adapters=self._wiring["adapters"], secrets=self._wiring["secrets"],
             embedder=self._wiring["embedder"], http_client=self._wiring["http_client"],
@@ -411,9 +411,10 @@ class LazyCommands:
         return await self._built().add_observations(adapter, records)
 
     async def take_turn(
-        self, conversation_id: str, text: str, *, actor: Principal, locks: TurnLocks, refresh: bool = False,
-        channel: str | None = None, customer: str | None = None,
+        self, conversation_id: str, text: str | None = None, *, actor: Principal, locks: TurnLocks,
+        refresh: bool = False, channel: str | None = None, customer: str | None = None, choice: str | None = None,
     ) -> TurnResult:
         return await self._built().take_turn(
             conversation_id, text, actor=actor, locks=locks, refresh=refresh, channel=channel, customer=customer,
+            choice=choice,
         )

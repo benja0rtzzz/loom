@@ -19,6 +19,7 @@ from .tmp_dirs import tmp_path  # noqa: F401  (a fixture)
 _INFERENCE = {"provider": "native", "model": "echo", "endpoint": "http://127.0.0.1:8080/v1"}
 _CHANNEL = {"name": "web", "identity": "web-widget"}
 _GOAL = {"objectives": {"stay_on": "true"}}
+_CHOICES = {"max_per_turn": 2, "options": [{"id": "prices", "label": "Precios"}, {"id": "hours", "label": "Horarios"}]}
 
 
 def _chat(**over: Any) -> dict[str, Any]:
@@ -101,6 +102,7 @@ def test_chat_schedule_is_allowed(tmp_path: Path) -> None:
         ("conversations.delete_after", {"conversations": {"delete_after": "30d"}}),
         ("limits.per_customer", {"limits": {"per_customer": {"max_turns": 5}}}),
         ("handoff.operators", {"handoff": {"operators": ["staff"]}}),
+        ("choices", {"choices": _CHOICES}),
         ("capability 'book' customer", {"capabilities": [_cap(customer="who")]}),
     ],
 )
@@ -188,6 +190,36 @@ def test_handoff_operators(tmp_path: Path) -> None:
     assert _load(tmp_path, _chat(handoff={"operators": ["staff", "owner"]})).handoff.operators == ["staff", "owner"]
     _refused(tmp_path, _chat(handoff={"operators": ["staff", "staff"]}), "`handoff.operators`")
     _refused(tmp_path, _chat(handoff={"operators": [""]}))
+
+
+def test_choices_declared_load(tmp_path: Path) -> None:
+    assert _load(tmp_path, _chat()).choices is None
+    block = _load(tmp_path, _chat(choices=_CHOICES)).choices
+    assert block is not None and block.max_per_turn == 2
+    assert [(o.id, o.label) for o in block.options] == [("prices", "Precios"), ("hours", "Horarios")]
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        {"max_per_turn": 2, "options": [{"id": "a", "label": "A"}, {"id": "a", "label": "B"}]},
+        {"max_per_turn": 2, "options": [{"id": "a", "label": ""}]},
+        {"max_per_turn": 2, "options": [{"id": "a", "label": "   "}]},
+        {"max_per_turn": 0, "options": [{"id": "a", "label": "A"}]},
+        {"max_per_turn": 1, "options": [{"id": "we b", "label": "A"}]},
+        {"max_per_turn": 1, "options": [{"id": "a", "label": "A"}], "extra": 1},
+        {"max_per_turn": 1, "options": []},
+        {"max_per_turn": 1},
+        {"options": [{"id": "a", "label": "A"}]},
+        {"max_per_turn": 1, "options": [{"id": "a"}]},
+    ],
+    ids=[
+        "dup_id", "empty_label", "blank_label", "max_zero", "bad_id", "unknown_key",
+        "no_options", "no_max", "no_options_key", "no_label",
+    ],
+)
+def test_choices_shape_refused(tmp_path: Path, block: dict[str, Any]) -> None:
+    _refused(tmp_path, _chat(choices=block))
 
 
 _HOOK = {"transport": "webhook", "target": "https://example.com/hook", "secret_ref": "vault://hooks/token"}

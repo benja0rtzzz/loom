@@ -233,15 +233,17 @@ def _version_15_store(tmp_path):
 
 def test_version_15_migration_keeps_turns(tmp_path):
     db_path = _version_15_store(tmp_path)
-    before = sqlite3.connect(str(db_path)).execute("SELECT * FROM turns ORDER BY seq").fetchall()
+    # the nine columns a version-15 store has: `choice` (version 20) is a new column, NULL on these rows
+    columns = "conversation_id, seq, turn_id, role, text, output, actions, error, ts"
+    before = sqlite3.connect(str(db_path)).execute(f"SELECT {columns} FROM turns ORDER BY seq").fetchall()
 
     storage = SqliteStorageBackend(_bundle(db_path))
-    assert [tuple(r) for r in storage._conn.execute("SELECT * FROM turns ORDER BY seq")] == before
+    assert [tuple(r) for r in storage._conn.execute(f"SELECT {columns} FROM turns ORDER BY seq")] == before
     assert storage.conversation_state("old").state == "agent"
     assert storage.append_turn("old", turn_id="t4", role="operator", text="taking over", ts=_T0) == 4
     storage.open_conversation("new", opened_at=_T0, opened_by="c", channel="web", customer="cust-9")
     assert storage.find_open_conversation("web", "cust-9") == "new"
-    assert storage._conn.execute("PRAGMA user_version").fetchone()[0] == sqlite_backend._STORE_VERSION == 19
+    assert storage._conn.execute("PRAGMA user_version").fetchone()[0] == sqlite_backend._STORE_VERSION == 20
     assert storage._conn.execute("SELECT name FROM sqlite_master WHERE name = 'turns_v16'").fetchone() is None
     pk = [r[1] for r in storage._conn.execute("PRAGMA table_info(turns)") if r[5]]
     assert pk == ["conversation_id", "seq"]

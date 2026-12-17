@@ -22,7 +22,7 @@ import unicodedata
 import uuid
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
 
@@ -30,7 +30,7 @@ import httpx
 
 from ..contracts.action import ActionProposal, Principal
 from ..contracts.adapter import Adapter
-from ..contracts.bundle import Bundle, BundleKind, Conversations, SessionMode
+from ..contracts.bundle import Bundle, BundleKind, CapabilityAfter, ChoiceOption, Conversations, SessionMode
 from ..contracts.duration import parse_duration
 from ..errors import LoomError
 from ..audit.ledger import LedgerOutcome
@@ -99,6 +99,16 @@ class ConversationClosed(LoomError):
     def __init__(self, conversation_id: str) -> None:
         super().__init__(f"conversation {conversation_id} is closed; open a new one")
         self.conversation_id = conversation_id
+
+
+class ChoiceNotOffered(LoomError):
+    """A turn picks an option this conversation never offered: the bundle declares no `choices`, or no earlier
+    agent turn offered the id. Refused, nothing recorded, no model call."""
+
+    def __init__(self, conversation_id: str, choice: str) -> None:
+        super().__init__(f"choice {choice!r} was never offered in conversation {conversation_id}")
+        self.conversation_id = conversation_id
+        self.choice = choice
 
 
 class ConversationNotTheirs(LoomError):
@@ -233,7 +243,8 @@ class TurnResult:
     is set, with the closed kind of `core.commands.ErrorKind`). `cycle_ran` says whether this turn ran the
     conversation's cycle; `left_out` counts earlier turns the context budget kept out of the prompt;
     `seq` is the agent turn's position in the conversation (a failed turn too), `actions` are the turn's proposals
-    of every round in the order the model gave them, each with its 1-based `round`, `method`, `params`,
+    of every round in the order the model gave them, each with its `round` (1-based; a pick's capability is round 0,
+    before any model round), `method`, `params`,
     `proposal_id` (its ledger correlator), `outcome` (the ledger's own name: `success`, `pending`,
     `rejected`, `invalid`, `handler_error`, `invalid_result`), `result` and `errors`, taken from what the
     executor returned. A failed turn keeps the actions that ran before the failure. `cause` is the failure
@@ -252,6 +263,9 @@ class TurnResult:
     cause: str | None = None
     state: str = "agent"  # who holds the conversation after the turn; outside `agent` the model said nothing
     usage: TokenCounts = TokenCounts()
+    # The options the turn offered, each `{id, label}` in the model's order (`_offered`); `[]` on a failed turn,
+    # a turn a person holds, and a turn that offered none.
+    choices: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _reply_of(output: dict[str, Any]) -> str | None:
@@ -260,12 +274,68 @@ def _reply_of(output: dict[str, Any]) -> str | None:
     return reply if isinstance(reply, str) else None
 
 
+def _offered(output: dict[str, Any], bundle: Bundle) -> dict[str, Any]:
+    """The validated output as the turn stores it: a bundle that declares `choices` turns the model's option ids
+    into `{id, label}` pairs, labels read from the bundle now, in the model's order. The only place ids become
+    labels; the stored turn keeps them, so a later label edit does not rewrite history. No block, no change."""
+    if bundle.choices is None:
+        return output
+    labels = {option.id: option.label for option in bundle.choices.options}
+    return {**output, "choices": [{"id": i, "label": labels[i]} for i in output.get("choices", [])]}
+
+
+def _resolve_pick(
+    bundle: Bundle, turns: Sequence[TurnRecord], conversation_id: str, choice: str,
+) -> tuple[dict[str, str], datetime]:
+    """The `{id, label}` a pick stores, and when the offer it resolved to was made: the label of the newest earlier
+    offer of `choice` in this conversation, the label as that turn stored it, the turn's `ts` (an option's
+    `expires_after` counts from it). Raises `ChoiceNotOffered` when the bundle declares no `choices` or no agent
+    turn offered the id, so nothing is recorded and no model call is made."""
+    if bundle.choices is not None:
+        for turn in reversed(turns):
+            if turn.role != "agent" or turn.output is None:
+                continue
+            for offer in reversed(turn.output.get("choices", [])):
+                if offer["id"] == choice:
+                    return {"id": choice, "label": offer["label"]}, turn.ts
+    raise ChoiceNotOffered(conversation_id, choice)
+
+
+def _pick_option(bundle: Bundle, pick: dict[str, str] | None) -> ChoiceOption | None:
+    """The declared option a pick names, or `None`: no pick, or an option the bundle no longer declares (it records the id only)."""
+    if pick is None or bundle.choices is None:
+        return None
+    return next((o for o in bundle.choices.options if o.id == pick["id"]), None)
+
+
+def _customer_words(text: str, choice: dict[str, str] | None, *, expired: bool = False) -> str:
+    """What the model reads for a customer turn: its text, or for a pick the line saying which option was picked,
+    and that it expired when it did (nothing ran)."""
+    if choice is None:
+        return text
+    if expired:
+        return f"(The customer picked the option {choice['id']}: {choice['label']}, but it expired: nothing ran)"
+    return f"(The customer picked the option {choice['id']}: {choice['label']})"
+
+
 def _turn_message(turn: TurnRecord) -> Message | None:
-    """One earlier turn as a model message; an agent turn that gave no reply says nothing to the model. A release
+    """One earlier turn as a model message; an agent turn that gave no reply says nothing to the model. An agent
+    turn that offered options says so after its reply, and a customer's pick says which option it was. A release
     event (`api.lifecycle`) is a person's act on a held action, not the customer's words: it replays as a user
     message saying so. A system message would not survive a resumed session (`inference.codex` keeps none)."""
     if turn.role == "agent":
-        return None if turn.error is not None else Message(role=Role.assistant, content=turn.text)
+        if turn.error is not None:
+            return None
+        if not turn.text and turn.actions:  # a turn that ended on its action: say what ran, not an empty answer
+            ran = "; ".join(
+                f"{a['method']} {json.dumps(a['params'], sort_keys=True)}: {_outcome_line(a)}" for a in turn.actions
+            )
+            return Message(role=Role.assistant, content=f"(No reply. This turn's action ran: {ran})")
+        offered = (turn.output or {}).get("choices", [])
+        if not offered:
+            return Message(role=Role.assistant, content=turn.text)
+        options = "; ".join(f"{o['id']}: {o['label']}" for o in offered)
+        return Message(role=Role.assistant, content=f"{turn.text}\n(Options offered: {options})")
     if turn.role == "operator":  # a person's words the customer has read: labelled, so the model never takes them as its own
         return Message(
             role=Role.user,
@@ -276,7 +346,8 @@ def _turn_message(turn: TurnRecord) -> Message | None:
             role=Role.user,
             content=f"(Not a customer message. A release event on this conversation: {turn.text})",
         )
-    return Message(role=Role.user, content=turn.text)
+    expired = bool(turn.choice and turn.choice.get("expired"))
+    return Message(role=Role.user, content=_customer_words(turn.text, turn.choice, expired=expired))
 
 
 def _unseen_turns(turns: Sequence[TurnRecord], replied_at: datetime) -> list[Message]:
@@ -405,8 +476,17 @@ def _outcome_line(action: dict[str, Any]) -> str:
 
 
 def _outcomes_message(actions: Sequence[dict[str, Any]], *, final: bool) -> str:
-    lines = ["The actions you proposed this turn have run. Their recorded outcomes:"]
-    lines += [f"- {a['method']} {json.dumps(a['params'], sort_keys=True)}: {_outcome_line(a)}" for a in actions]
+    """The recorded outcomes a round replies from. A pick's action (round 0) ran because the customer picked it, not
+    because the model proposed it, so it is stated apart from the model's own actions."""
+    lines = [
+        f"The customer's pick ran this action (you did not propose it): {a['method']} "
+        f"{json.dumps(a['params'], sort_keys=True)}: {_outcome_line(a)}"
+        for a in actions if a.get("round") == 0
+    ]
+    proposed = [a for a in actions if a.get("round") != 0]
+    if proposed:
+        lines.append("The actions you proposed this turn have run. Their recorded outcomes:")
+        lines += [f"- {a['method']} {json.dumps(a['params'], sort_keys=True)}: {_outcome_line(a)}" for a in proposed]
     lines.append(
         "Reply to the customer from these outcomes only: say a failed action failed and why, and that a "
         'held action waits for a person. Propose no actions: use "proposals": [].' if final else
@@ -419,7 +499,9 @@ def _outcomes_message(actions: Sequence[dict[str, Any]], *, final: bool) -> str:
 def _check_reply(text: str, bundle: Bundle, *, final: bool) -> CycleEmission:
     """A round's answer: validated like any emission, and in the final round refused if it proposes anything,
     since the turn's rounds are spent. Raises `ValueError`, which the round re-asks on."""
-    emission = parse_emission(text, bundle.output_schema, bundle.capabilities, turn=True)
+    emission = parse_emission(
+        text, bundle.output_schema, bundle.capabilities, turn=True, choices=bundle.choices,
+    )
     if final and emission.proposals:
         raise ValueError(
             "a proposal in the reply is refused: this turn's action rounds are spent; "
@@ -452,7 +534,10 @@ async def _round_after(
     the session its last call ended in. `bundle` is what the model is shown, `checked` what its answers are
     validated against. A model call it raises is left to the caller, which keeps the actions."""
     schema = bundle.output_schema
-    system = Message(role=Role.system, content=format_instruction(schema, bundle.capabilities, turn=True))
+    system = Message(
+        role=Role.system,
+        content=format_instruction(schema, bundle.capabilities, turn=True, choices=bundle.choices),
+    )
     every = Message(role=Role.user, content=_outcomes_message(actions, final=final))
     whole = [system, *messages, every]
     conversation = whole if session is None else [
@@ -490,6 +575,51 @@ async def _round_after(
     raise EmissionInvalid(errors, attempts=1 + schema.max_retries)
 
 
+async def _run_pick(
+    registry: Registry,
+    executor: Executor,
+    storage: StorageBackend,
+    actor: Principal,
+    measures: Mapping[str, MeasureValue],
+    option: ChoiceOption,
+    conversation_id: str,
+    turn_id: str,
+    handler_timeout: float,
+    customer: str | None,
+) -> tuple[dict[str, Any], bool]:
+    """A pick's option's capability, run before any model call: `request_human` through `mark_waiting` (its reason is
+    the option's label), any other through the same gate and executor a proposal takes. Recorded as round 0, since
+    no model round precedes it. Returns the action and whether the turn ends on it: `request_human` always does
+    (`handoff`), a capability with `after: final` when it succeeded. Anything else hands the outcome to the model."""
+    if option.capability == REQUEST_HUMAN:
+        proposal = ActionProposal(method=REQUEST_HUMAN, params={"reason": option.label}, rationale=option.label)
+        action = mark_waiting(storage, executor, conversation_id, proposal, turn_id)
+        ends = True
+    else:
+        proposal = ActionProposal(method=option.capability, params=dict(option.params), rationale=option.label)
+        (action,) = await _run_proposals(
+            registry, executor, actor, measures, [proposal], turn_id, handler_timeout, customer,
+        )
+        cap = registry.capability(option.capability)
+        ends = cap is not None and cap.after is CapabilityAfter.final and action["outcome"] == LedgerOutcome.success.value
+    action["round"] = 0
+    return action, ends
+
+
+def _settled_turn(
+    storage: StorageBackend, conversation_id: str, turn_id: str, now: datetime,
+    cycle_ran: bool, left_out: int, actions: list[dict[str, Any]],
+) -> TurnResult:
+    """The turn that ends on a handover or a pick's action, with no model call after it: no reply, no offered
+    choices, the agent turn stored with its actions and empty text (`_turn_message` replays what ran)."""
+    seq = storage.append_turn(conversation_id, turn_id=turn_id, role="agent", text="", ts=now, actions=actions)
+    after = storage.conversation_state(conversation_id)
+    return TurnResult(
+        conversation_id, turn_id, seq, None, None, cycle_ran, left_out, actions,
+        state=after.state if after is not None else "agent",
+    )
+
+
 def _with_usage(turn: Callable[..., Awaitable[TurnResult]]) -> Callable[..., Awaitable[TurnResult]]:
     """Every way a turn ends reports its tokens, read from the ledger after its last call."""
     @functools.wraps(turn)
@@ -508,7 +638,8 @@ async def take_turn(
     executor: Executor,
     *,
     conversation_id: str,
-    text: str,
+    text: str | None = None,
+    choice: str | None = None,
     actor: Principal,
     transport: ChatTransport,
     locks: TurnLocks,
@@ -533,7 +664,14 @@ async def take_turn(
     that declares one, and for a `kind: chat` bundle's turn without a valid `channel` it declares and `customer`
     (a `goal` bundle's turn takes neither). `CustomerLimitTripped` refuses a customer over `limits.per_customer`
     before any model call. Model failures come back in `TurnResult`, the opening cycle's too. Each action's handler
-    is bounded by `handler_timeout`."""
+    is bounded by `handler_timeout`. A turn takes exactly one of `text` or `choice` (an option id), else `ValueError`;
+    a pick names an id an earlier agent turn of this conversation offered, else `ChoiceNotOffered` before anything
+    is recorded. The pick is stored with its label as the customer's text. A pick whose option names a capability
+    runs it before any model call, unless it expired (then nothing runs): a `request_human` or a `after: final`
+    capability that succeeds ends the turn with no reply; any other outcome goes to the model. A model's answer that
+    proposes `request_human` ends the turn the same way: its other proposals do not run and no reply is sent."""
+    if (text is None) == (choice is None):
+        raise ValueError("a turn takes exactly one of `text` or `choice`")
     _validate_session_wiring(bundle, transport)
     chat = bundle.kind is BundleKind.chat
     if chat:
@@ -565,6 +703,18 @@ async def take_turn(
             ):
                 storage.close_conversation(conversation_id, now)  # same lock as the turn: never both answered and closed
                 raise ConversationClosed(conversation_id)
+        # A pick resolves only once the conversation is known to be this customer's and open: a stranger or a closed
+        # conversation gets the same answer whether or not the id was offered. Expired is stored with the pick, so a
+        # later turn replays it as expired (`_turn_message`).
+        pick, offered_at = _resolve_pick(bundle, turns, conversation_id, choice) if choice is not None else (None, None)
+        option = _pick_option(bundle, pick)
+        expired = (
+            option is not None and option.capability is not None and option.expires_after is not None
+            and now - offered_at > parse_duration(option.expires_after)
+        )
+        if pick is not None:
+            text = pick["label"]
+        picked = {"choice": {**pick, "expired": True} if expired else pick} if pick is not None else {}  # passed only for a pick
         limit = bundle.limits.per_customer
         if chat and limit is not None and storage.count_customer_turns(
             channel, customer, now - parse_duration(limit.window),
@@ -576,7 +726,7 @@ async def take_turn(
             )
         held = storage.conversation_state(conversation_id) if chat else None
         if held is not None and held.state != "agent":  # a person holds it or was asked for: recorded, never answered
-            seq = storage.append_turn(conversation_id, turn_id=turn_id, role="customer", text=text, ts=now)
+            seq = storage.append_turn(conversation_id, turn_id=turn_id, role="customer", text=text, ts=now, **picked)
             return TurnResult(conversation_id, turn_id, seq, None, None, False, 0, [], state=held.state)
         cycle_ran = False
         if not chat and (opening or refresh or not turns):  # a chat turn never runs a cycle
@@ -591,7 +741,7 @@ async def take_turn(
                 pass  # a cycle is running on the store: its fresh information serves this turn
             except _MODEL_FAILURES as exc:  # the opening cycle's model failed: the turn fails, with its cause
                 kind, cause = _failure_of(exc)
-                storage.append_turn(conversation_id, turn_id=turn_id, role="customer", text=text, ts=now)
+                storage.append_turn(conversation_id, turn_id=turn_id, role="customer", text=text, ts=now, **picked)
                 seq = _error_turn(storage, conversation_id, turn_id, now, kind, cause, [])
                 return TurnResult(conversation_id, turn_id, seq, None, kind, False, 0, [], cause)
 
@@ -600,23 +750,44 @@ async def take_turn(
         measures = storage.compute_measures(bundle.measures, now=now)
         objective_status = evaluate_objectives(bundle.goal, measures) if bundle.goal is not None else {}
         earlier, left_out = _earlier_messages(turns, bundle.memory.token_budget)
+        owner = SessionOwner(conversation_id, bundle.revision) if keeps else None
+        kept = storage.conversation_session(conversation_id) if keeps else None
+        storage.append_turn(conversation_id, turn_id=turn_id, role="customer", text=text, ts=now, **picked)
+
+        actions: list[dict[str, Any]] = []
+        words = _customer_words(text, pick, expired=expired)  # what the model reads for this turn's customer words
+        held_pick: dict[str, Any] | None = None  # a pick whose action is held: the answer that follows is reply-only
+        if option is not None and option.capability is not None and not expired:  # runs before any model call
+            run, ends = await _run_pick(
+                registry, executor, storage, actor, measures, option, conversation_id, turn_id,
+                handler_timeout, customer,
+            )
+            actions.append(run)
+            if chat and (taken := _taken_over_turn(storage, conversation_id, turn_id, now, actions, cycle_ran, left_out)):
+                return taken  # a person took the conversation over while the action ran: no model call follows
+            if ends:  # a final capability succeeded, or a person was asked for: no model call follows
+                return _settled_turn(storage, conversation_id, turn_id, now, cycle_ran, left_out, actions)
+            words += (
+                f"\nThe option's action {run['method']} {json.dumps(run['params'], sort_keys=True)}: "
+                f"{_outcome_line(run)}"
+            )
+            if run["outcome"] == LedgerOutcome.pending.value:
+                held_pick = run
+                words += '\nIts action waits for a person: propose no actions, use "proposals": [].'
         messages = [
             *_build_messages(shown, measures, objective_status, storage),
             *earlier,
-            Message(role=Role.user, content=text),
+            Message(role=Role.user, content=words),
         ]
-        owner = SessionOwner(conversation_id, bundle.revision) if keeps else None
-        kept = storage.conversation_session(conversation_id) if keeps else None
-        storage.append_turn(conversation_id, turn_id=turn_id, role="customer", text=text, ts=now)
-
-        actions: list[dict[str, Any]] = []
         emission: CycleEmission | None = None
+        handed_over = False  # the model asked for a person: its answer's reply is not sent
         try:
             if keeps:
                 first = await request_kept(
                     shown, storage, transport, now, turn_id, kept=kept, messages=messages,
                     resume=lambda since: [
-                        *_unseen_turns(turns, since.replied_at), Message(role=Role.user, content=text),
+                        *_unseen_turns(turns, since.replied_at),
+                        Message(role=Role.user, content=words),
                     ],
                     owner=owner, turn=True, checked=checked,
                 )
@@ -628,20 +799,27 @@ async def take_turn(
                     ),
                     messages, shown.output_schema,
                     capabilities=shown.capabilities, mode=bundle.inference.structured_output, turn=True,
-                    checked=checked.capabilities,
+                    checked=checked.capabilities, choices=shown.choices,
                 )
             emission, last = first.emission, first.completions[-1].session
+            if held_pick is not None and emission.proposals:  # a held action ends the rounds: its answer is reply-only
+                emission, last = await _round_after(
+                    transport, storage, shown, now, turn_id, messages, [held_pick], [held_pick], final=True,
+                    checked=checked, session=SessionRef(id=last) if keeps and last is not None else None, owner=owner,
+                )
             for round_no in range(1, TURN_MAX_ROUNDS + 1):
                 if chat and _held_by_person(storage, conversation_id):
                     break  # a person took over since the model began: nothing more runs for it
                 human = [p for p in emission.proposals if p.method == REQUEST_HUMAN]
-                rest = [p for p in emission.proposals if p.method != REQUEST_HUMAN]
-                ran = [mark_waiting(storage, executor, conversation_id, p, turn_id) for p in human[:1]]
-                if not rest:
-                    actions += [{**a, "round": round_no} for a in ran]
+                if human:  # a person is asked for: nothing else in this answer runs, and no reply is sent
+                    handover = mark_waiting(storage, executor, conversation_id, human[0], turn_id)
+                    actions.append({**handover, "round": round_no})
+                    handed_over = True
+                    break
+                if not emission.proposals:
                     break  # its reply is the turn's: nothing ran after it was written
-                ran += await _run_proposals(
-                    registry, executor, actor, measures, rest, turn_id, handler_timeout, customer,
+                ran = await _run_proposals(
+                    registry, executor, actor, measures, emission.proposals, turn_id, handler_timeout, customer,
                 )
                 for action in ran:
                     action["round"] = round_no
@@ -659,7 +837,9 @@ async def take_turn(
         else:
             if chat and (taken := _taken_over_turn(storage, conversation_id, turn_id, now, actions, cycle_ran, left_out)):
                 return taken  # taken over mid-call: the reply is never sent
-            output = emission.output
+            if handed_over:
+                return _settled_turn(storage, conversation_id, turn_id, now, cycle_ran, left_out, actions)
+            output = _offered(emission.output, bundle)
             reply = _reply_of(output)
             seq = storage.append_turn(
                 conversation_id, turn_id=turn_id, role="agent",
@@ -669,7 +849,7 @@ async def take_turn(
             after = storage.conversation_state(conversation_id) if chat else None
             return TurnResult(
                 conversation_id, turn_id, seq, reply, None, cycle_ran, left_out, actions,
-                state=after.state if after is not None else "agent",
+                state=after.state if after is not None else "agent", choices=output.get("choices", []),
             )
 
         seq = _error_turn(storage, conversation_id, turn_id, now, kind, cause, actions)

@@ -47,8 +47,8 @@ SCHEMAS = {
     "loom_add_observations": (("adapter", "records"), {"adapter": "string", "records": "array"}),
     "loom_open_conversation": ((), {"channel": "string", "customer": "string"}),
     "loom_take_turn": (
-        ("conversation_id", "text"),
-        {"conversation_id": "string", "text": "string", "refresh": "boolean", "channel": "string", "customer": "string"}),
+        ("conversation_id",),
+        {"conversation_id": "string", "text": "string", "choice": "string", "refresh": "boolean", "channel": "string", "customer": "string"}),
     "loom_read_turns": (("conversation_id",), {"conversation_id": "string", "after": "integer", "limit": "integer"}),
 }
 WRITES = {"loom_run_cycle", "loom_add_observations", "loom_open_conversation", "loom_take_turn"}

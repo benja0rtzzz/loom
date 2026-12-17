@@ -413,7 +413,8 @@ class TurnRecord(BaseModel):
     or its whole validated output as JSON when the output carries no reply); `output` and `actions`
     are the agent turn's validated output and its proposals, `None` otherwise; `error` is set on an agent
     turn that gave no reply, as `"<kind>: <cause>"`: the closed kind of a failed turn (`core.commands.ErrorKind`),
-    then the cause `core.loop.failure_text` states."""
+    then the cause `core.loop.failure_text` states. `choice` is set on a customer turn that picked an option the
+    conversation offered: `{id, label}`, the label as the offering turn stored it (`text` is that label too)."""
 
     conversation_id: str
     seq: int
@@ -423,6 +424,7 @@ class TurnRecord(BaseModel):
     output: dict[str, Any] | None = None
     actions: list[dict[str, Any]] | None = None
     error: str | None = None
+    choice: dict[str, Any] | None = None
     ts: datetime
 
 

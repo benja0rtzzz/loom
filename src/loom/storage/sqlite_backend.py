@@ -137,7 +137,9 @@ _TOMBSTONE_MIN_FLOOR = timedelta(days=1)
 # cursor `WS /stream` tails lease changes by. An ALTER on an existing table, so it needs a step.
 # 19 = `notifications` gain `suppressed`: a firing a rule's `max_per_day` capped is stored (ADR 0010 §1)
 # and delivered to no channel. An ALTER on an existing table, so it needs a step.
-_STORE_VERSION = 19
+# 20 = `turns` gain `choice`: the option a customer picked, `{id, label}` as JSON (`core.chat`). An ALTER on
+# an existing table, so it needs a step; old turns read NULL, no pick.
+_STORE_VERSION = 20
 
 # The closed `select` vocabulary: the envelope's own
 # columns (including the raw `fields` JSON blob, selectable whole) plus any
@@ -446,6 +448,7 @@ CREATE TABLE IF NOT EXISTS turns (
     output TEXT,
     actions TEXT,
     error TEXT,
+    choice TEXT,
     ts TEXT NOT NULL,
     PRIMARY KEY (conversation_id, seq)
 ) WITHOUT ROWID;
@@ -684,7 +687,9 @@ def _turn_of(r: sqlite3.Row) -> TurnRecord:
         text=r["text"],
         output=json.loads(r["output"]) if r["output"] is not None else None,
         actions=json.loads(r["actions"]) if r["actions"] is not None else None,
-        error=r["error"], ts=from_utc_iso(r["ts"]),
+        error=r["error"],
+        choice=json.loads(r["choice"]) if r["choice"] is not None else None,
+        ts=from_utc_iso(r["ts"]),
     )
 
 
@@ -960,6 +965,9 @@ class SqliteStorageBackend(StorageBackend):
                 # suppressed: a firing capped by `max_per_day`, stored for the record and never delivered.
                 # Old rows read 0 -- every one of them was delivered.
                 self._add_column_if_absent("notifications", "suppressed", "INTEGER NOT NULL DEFAULT 0")
+            if version < 20:
+                # choice: a customer's pick, NULL on every turn written before it (no pick).
+                self._add_column_if_absent("turns", "choice", "TEXT")
             if version < _STORE_VERSION:
                 self._conn.execute(f"PRAGMA user_version = {_STORE_VERSION}")
             self._conn.commit()
@@ -1769,19 +1777,22 @@ class SqliteStorageBackend(StorageBackend):
         output: dict[str, Any] | None = None,
         actions: list[dict[str, Any]] | None = None,
         error: str | None = None,
+        choice: dict[str, Any] | None = None,
     ) -> int:
         # One statement: the seq is the conversation's next, read and written in the same
         # transaction, and a missing conversation selects no row (the rowcount says so).
         cur = self._conn.execute(
-            "INSERT INTO turns (conversation_id, seq, turn_id, role, text, output, actions, error, ts) "
+            "INSERT INTO turns (conversation_id, seq, turn_id, role, text, output, actions, error, choice, ts) "
             "SELECT c.id, COALESCE((SELECT MAX(seq) FROM turns WHERE conversation_id = c.id), 0) + 1, "
-            "?, ?, ?, ?, ?, ?, ? FROM conversations c WHERE c.id = ? "
+            "?, ?, ?, ?, ?, ?, ?, ? FROM conversations c WHERE c.id = ? "
             "RETURNING seq",
             (
                 turn_id, role, text,
                 json.dumps(output, sort_keys=True) if output is not None else None,
                 json.dumps(actions, sort_keys=True) if actions is not None else None,
-                error, to_utc_iso(ts), conversation_id,
+                error,
+                json.dumps(choice, sort_keys=True) if choice is not None else None,
+                to_utc_iso(ts), conversation_id,
             ),
         )
         row = cur.fetchone()
@@ -1830,7 +1841,7 @@ class SqliteStorageBackend(StorageBackend):
 
     def read_turns(self, conversation_id: str, *, after_seq: int = 0, limit: int | None = None) -> list[TurnRecord]:
         sql = (
-            "SELECT conversation_id, seq, turn_id, role, text, output, actions, error, ts FROM turns "
+            "SELECT conversation_id, seq, turn_id, role, text, output, actions, error, choice, ts FROM turns "
             "WHERE conversation_id = ? AND seq > ? ORDER BY seq"
         )
         params: list[Any] = [conversation_id, after_seq]
@@ -1846,7 +1857,7 @@ class SqliteStorageBackend(StorageBackend):
 
     def turns_after(self, cursor: int, *, limit: int) -> list[tuple[int, TurnRecord]]:
         rows = self._conn.execute(
-            "SELECT j.id, t.conversation_id, t.seq, t.turn_id, t.role, t.text, t.output, t.actions, t.error, t.ts "
+            "SELECT j.id, t.conversation_id, t.seq, t.turn_id, t.role, t.text, t.output, t.actions, t.error, t.choice, t.ts "
             "FROM turn_journal j JOIN turns t ON t.conversation_id = j.conversation_id AND t.seq = j.seq "
             "WHERE j.id > ? ORDER BY j.id LIMIT ?",
             (cursor, limit),

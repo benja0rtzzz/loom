@@ -169,7 +169,7 @@ def test_request_human_waits_for_a_person(tmp_path):
     later = world.say(conversation, "hello?")
 
     body = first.json()
-    assert first.status_code == 200 and body["reply"] == "fetching someone" and body["state"] == "waiting"
+    assert first.status_code == 200 and body["reply"] is None and body["state"] == "waiting"
     assert body["actions"][0]["method"] == "request_human" and body["actions"][0]["outcome"] == "success"
     assert later.json()["reply"] is None and later.json()["state"] == "waiting"
     assert len(world.transport.calls) == 1 and world.roles(conversation) == ["customer", "agent", "customer"]
@@ -270,9 +270,9 @@ def test_reply_in_flight_is_not_sent(tmp_path):
     assert turns[1].error.startswith("taken_over: operator op-a") and turns[1].text == ""
 
 
-def test_request_human_reply_still_sent(tmp_path):
+def test_request_human_reply_not_sent(tmp_path):
     world = _World(tmp_path, _Queue(_emission("fetching someone", [_HELP])))
 
     said = world.say(world.open(), "a person please")
 
-    assert said.json()["reply"] == "fetching someone" and said.json()["state"] == "waiting"
+    assert said.json()["reply"] is None and said.json()["state"] == "waiting"

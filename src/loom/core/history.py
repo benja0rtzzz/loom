@@ -98,15 +98,25 @@ def status_event(record: StatusRecord) -> dict[str, Any]:
     return data
 
 
+def turn_choices(turn: TurnRecord) -> list[dict[str, Any]]:
+    """The options an agent turn offered, `{id, label}` each as `core.chat` stored them (labels resolved at
+    write time); `[]` when the turn offered none, or is not an agent turn. Read by the turn route and the stream."""
+    if turn.role != "agent" or turn.output is None:
+        return []
+    return list(turn.output.get("choices", []))
+
+
 def turn_event(turn: TurnRecord) -> dict[str, Any]:
     """One turn of a conversation (`core.chat`) -> the `turn` event the stream tails: who it is in, its
-    place there, who said it, what it says, the actions an agent turn proposed with their outcomes, and a
-    failed turn's `error` kind and `cause` (both `None` otherwise). The stored `error` is `"<kind>: <cause>"`
-    (`storage.records.TurnRecord`), so the kind is what precedes the first colon-space."""
+    place there, who said it, what it says, the actions an agent turn proposed with their outcomes, the options
+    it offered (`turn_choices`), the option a customer picked (`choice`, `None` otherwise), and a failed turn's
+    `error` kind and `cause` (both `None` otherwise). The stored
+    `error` is `"<kind>: <cause>"` (`storage.records.TurnRecord`), so the kind is what precedes the first colon-space."""
     kind, _, cause = turn.error.partition(": ") if turn.error is not None else (None, None, None)
     return {
         "conversation": turn.conversation_id, "seq": turn.seq, "turn_id": turn.turn_id, "role": turn.role,
-        "text": turn.text, "actions": turn.actions, "error": kind, "cause": cause,
+        "text": turn.text, "actions": turn.actions, "choices": turn_choices(turn), "choice": turn.choice,
+        "error": kind, "cause": cause,
     }
 
 

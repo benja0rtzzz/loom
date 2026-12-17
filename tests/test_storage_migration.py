@@ -804,8 +804,8 @@ def test_v6_cycle_skips_no_rebuild_alter(tmp_path, monkeypatch):
             *_V17_COLUMNS,
         ) or (table == "conversations" and column in (
             "channel", "customer", "state", "operator", "last_turn_at", "closed_at", "deleted_at",
-        )) or (table == "notifications" and column == "suppressed"):
-            return  # v10's, v11's, v12's, v16's and v19's own steps: a store made from today's schema already has the column
+        )) or (table == "notifications" and column == "suppressed") or (table == "turns" and column == "choice"):
+            return  # v10's, v11's, v12's, v16's, v19's and v20's own steps: a store made from today's schema already has the column
         raise AssertionError(
             f"_add_column_if_absent ran for {table}.{column} -- cycle_skips is a new table "
             "(bootstrap's own CREATE TABLE IF NOT EXISTS), never an ALTER TABLE"
@@ -922,7 +922,7 @@ def test_v16_gains_token_columns_no_rebuild(tmp_path, monkeypatch):
     monkeypatch.setattr(audit_ledger, "rebuild_table", _boom)
     storage = SqliteStorageBackend(_bundle(), base_dir=tmp_path)
 
-    assert storage._conn.execute("PRAGMA user_version").fetchone()[0] == sqlite_backend._STORE_VERSION == 19
+    assert storage._conn.execute("PRAGMA user_version").fetchone()[0] == sqlite_backend._STORE_VERSION == 20
     columns = {r[1] for r in storage._conn.execute("PRAGMA table_info(audit_ledger)")}
     assert set(_V17_COLUMNS) <= columns
     # the old row reads its existing counts, and the new ones as NULL -- never backfilled
@@ -962,7 +962,7 @@ def test_v18_store_gains_suppressed_column(tmp_path):
     storage.close()
 
     reopened = SqliteStorageBackend(_bundle(), base_dir=tmp_path)
-    assert reopened._conn.execute("PRAGMA user_version").fetchone()[0] == sqlite_backend._STORE_VERSION == 19
+    assert reopened._conn.execute("PRAGMA user_version").fetchone()[0] == sqlite_backend._STORE_VERSION == 20
     columns = {r[1] for r in reopened._conn.execute("PRAGMA table_info(notifications)")}
     assert "suppressed" in columns
     assert reopened.last_notification_times() == {"r": ts}

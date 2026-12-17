@@ -802,10 +802,11 @@ class StorageBackend(ABC):
         output: dict[str, Any] | None = None,
         actions: list[dict[str, Any]] | None = None,
         error: str | None = None,
+        choice: dict[str, Any] | None = None,
     ) -> int:
         """Append one turn to an open conversation and return its ``seq``. The seq is assigned in the
         same transaction that writes the row, so two appends never share one. An unopened conversation
-        raises ``ValueError`` and writes nothing."""
+        raises ``ValueError`` and writes nothing. ``choice`` is a customer's pick, ``{id, label}``."""
 
     @abstractmethod
     def read_turns(self, conversation_id: str, *, after_seq: int = 0, limit: int | None = None) -> list[TurnRecord]:

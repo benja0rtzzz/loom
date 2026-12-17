@@ -26,15 +26,16 @@ from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from ..contracts.action import Principal
 from ..contracts.bundle import Bundle, BundleKind
 from ..core.chat import (
-    ConversationClosed, ConversationNotTheirs, CustomerLimitTripped, TurnLocks, TurnRunning, TurnResult,
-    SweepResult, customer_identity, sweep_conversations,
+    ChoiceNotOffered, ConversationClosed, ConversationNotTheirs, CustomerLimitTripped, TurnLocks, TurnRunning,
+    TurnResult, SweepResult, customer_identity, sweep_conversations,
 )
 from ..core import handoff
+from ..core.history import turn_choices
 from ..core.commands import Commands, CommandsUnavailable, ErrorKind, LazyCommands
 from ..storage.backend import CycleLockUnavailable, StorageBackend, StorageFull, TokenCounts
 from ..util.time import now_utc
@@ -109,14 +110,24 @@ class OperatorTurnRequest(BaseModel):
 
 
 class TurnRequest(BaseModel):
+    """A customer's turn: a `text` they typed, or a `choice` (the bare id of an option offered earlier in the
+    conversation), exactly one. Neither or both is a 422 (`core.chat.take_turn` refuses the same)."""
+
     model_config = ConfigDict(extra="forbid")
 
-    text: str = Field(min_length=1, max_length=MAX_TEXT_LENGTH)
+    text: str | None = Field(default=None, min_length=1, max_length=MAX_TEXT_LENGTH)
+    choice: str | None = Field(default=None, min_length=1)
     refresh: bool = False
     channel: str | None = None
     customer: str | None = None
 
     _customer = field_validator("customer")(_checked_customer)
+
+    @model_validator(mode="after")
+    def _exactly_one(self) -> TurnRequest:
+        if (self.text is None) == (self.choice is None):
+            raise ValueError("a turn takes exactly one of `text` or `choice`")
+        return self
 
 
 def _require_store(storage: StorageBackend) -> None:
@@ -133,7 +144,7 @@ def _require_conversation(storage: StorageBackend, conversation_id: str) -> None
 
 def _turn_wire(conversation_id: str, result: TurnResult, total: TokenCounts) -> dict[str, Any]:
     """The turn as the API names it: its seq, the reply, each action of every round (with its 1-based `round`)
-    and its recorded outcome, and the closed error kind of a failed turn (`None` when it answered) and its `cause` (`core.chat.TurnResult`). `usage` is the turn's
+    and its recorded outcome, the options it offered (`choices`, `{id, label}`), and the closed error kind of a failed turn (`None` when it answered) and its `cause` (`core.chat.TurnResult`). `usage` is the turn's
     tokens, `conversation_usage` the conversation's running total; a count no model call reported is `None`."""
     return {
         "conversation_id": conversation_id,
@@ -145,6 +156,7 @@ def _turn_wire(conversation_id: str, result: TurnResult, total: TokenCounts) -> 
         "cycle_ran": result.cycle_ran,
         "left_out": result.left_out,
         "actions": result.actions,
+        "choices": result.choices,
         "state": result.state,
         "usage": asdict(result.usage),
         "conversation_usage": asdict(total),
@@ -209,13 +221,15 @@ def build_router(
         _require_conversation(storage, conversation_id)
         try:
             result = await commands.take_turn(
-                conversation_id, body.text, actor=actor, locks=locks, refresh=body.refresh,
+                conversation_id, body.text, choice=body.choice, actor=actor, locks=locks, refresh=body.refresh,
                 channel=body.channel, customer=body.customer,
             )
         except TurnRunning as exc:
             raise HTTPException(status_code=409, detail=f"TurnRunning: {exc}") from exc
         except ConversationClosed as exc:
             raise HTTPException(status_code=409, detail=f"ConversationClosed: {exc}") from exc
+        except ChoiceNotOffered as exc:  # a body value the conversation never offered: refused as `channel` is
+            raise HTTPException(status_code=422, detail=f"ChoiceNotOffered: {exc}") from exc
         except ConversationNotTheirs as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except CustomerLimitTripped as exc:
@@ -271,6 +285,8 @@ def build_router(
         after: int = Query(default=0, ge=0),
         limit: int = Query(default=50, ge=1, le=MAX_PAGE),
     ) -> dict[str, Any]:
+        """A page of the conversation's turns, oldest first. Each turn carries `choices` (the options an agent turn
+        offered, `{id, label}`) and `choice` (the option a customer turn picked, `{id, label}`, else null)."""
         _require_store(storage)
         _require_conversation(storage, conversation_id)
         # One row past the page says whether another follows, so `next_after` is set only when it does.
@@ -279,7 +295,7 @@ def build_router(
         more = len(turns) > limit
         return {
             "conversation_id": conversation_id,
-            "turns": [t.model_dump(mode="json") for t in page],
+            "turns": [{**t.model_dump(mode="json"), "choices": turn_choices(t)} for t in page],
             "next_after": page[-1].seq if more else None,
             # The whole conversation's, whatever page is read.
             "conversation_usage": asdict(storage.conversation_tokens(conversation_id)),

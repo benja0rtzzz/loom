@@ -553,10 +553,11 @@ class PendingStorage(StorageBackend):
         output: dict[str, Any] | None = None,
         actions: list[dict[str, Any]] | None = None,
         error: str | None = None,
+        choice: dict[str, Any] | None = None,
     ) -> int:
         return self._require().append_turn(
             conversation_id, turn_id=turn_id, role=role, text=text, ts=ts,
-            output=output, actions=actions, error=error,
+            output=output, actions=actions, error=error, choice=choice,
         )
 
     def read_turns(self, conversation_id: str, *, after_seq: int = 0, limit: int | None = None) -> list[TurnRecord]:

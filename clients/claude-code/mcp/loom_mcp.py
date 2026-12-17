@@ -57,10 +57,11 @@ TOOLS = {
         {"channel": {**TEXT, "description": "a chat agent's declared channel"},
          "customer": {**TEXT, "description": "the customer on that channel (a chat agent needs both)"}}, ()),
     "loom_take_turn": (
-        "POST", "/conversations/{conversation_id}/turns", "Say one thing to the agent in a conversation and get its reply.",
-        {"conversation_id": TEXT, "text": TEXT, "refresh": {"type": "boolean", "description": "start the turn's model thread afresh"},
+        "POST", "/conversations/{conversation_id}/turns", "Say one thing to the agent in a conversation and get its reply. Give `text`, or `choice` (an option the agent offered), not both.",
+        {"conversation_id": TEXT, "text": TEXT, "choice": {**TEXT, "description": "the id of an option the agent offered earlier"},
+         "refresh": {"type": "boolean", "description": "start the turn's model thread afresh"},
          "channel": TEXT, "customer": TEXT},
-        ("conversation_id", "text")),
+        ("conversation_id",)),
     "loom_read_turns": (
         "GET", "/conversations/{conversation_id}/turns", "The turns of a conversation, oldest first, a page at a time.",
         {"conversation_id": TEXT, "after": {"type": "integer", "description": "the next_after of the page before"}, **LIMIT},
