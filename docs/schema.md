@@ -245,12 +245,13 @@ small on-device model's context budget. See DESIGN.md §11.
 | `behavior` | `BehaviorSpec` | required | The system message's soft steering: a directive, optional principles and a personality, each length-capped. |
 | `capabilities` | `list[Capability]` | `[]` | The actions the model may propose, each gated and executed through validate -> approve -> execute; methods are unique. |
 | `channels` | `list[ChatChannel]` | `[]` | The ways customers reach a 'chat' bundle; names are unique and there is at least one. Refused at load on a bundle whose `kind` is 'goal'. |
+| `choices` | `Choices \| None` | `null` | The options a chat turn may offer the person, declared once: `max_per_turn` ids at most per turn, chosen among `options`. Unset offers none. Refused at load on a bundle whose `kind` is 'goal'. |
 | `conversations` | `Conversations` | all defaults | How long a chat conversation lives: `idle_close` and `delete_after`, both off by default. |
 | `export` | `dict[str, ExportProjection]` | `{}` | name -> ExportProjection over the audit ledger (ADR 0009); dict-keyed so a duplicate projection name is unspellable (same idiom as child aliases). Declaring one here runs nothing -- the exporter engine (`src/loom/export/engine.py`) reads it by name. |
 | `goal` | `ObjectiveSpec \| None` | `null` | The named conditions the agent reasons toward, and how often they are re-evaluated. Required when `kind` is 'goal'; refused when it is 'chat', whose agent has no heartbeat unless it declares `schedule`, whose timer runs a cycle that pulls and notifies and never asks the model. Otherwise it runs only when a consumer drives it, by a chat turn or on demand. |
 | `handoff` | `Handoff` | all defaults | Who may take a chat conversation over from the model. |
 | `inference` | `InferenceConfig` | required | Which model answers each cycle and how it is reached. |
-| `kind` | `BundleKind` | `"goal"` | 'goal' reasons toward `goal` and needs one; 'chat' serves customers turn by turn on its `channels`, needs at least one, and refuses `goal` and every field only a goal reads. The chat-only fields (`channels`, `conversations`, `limits.per_customer`, `handoff`, a capability's `customer`) are refused on 'goal'. |
+| `kind` | `BundleKind` | `"goal"` | 'goal' reasons toward `goal` and needs one; 'chat' serves customers turn by turn on its `channels`, needs at least one, and refuses `goal` and every field only a goal reads. The chat-only fields (`channels`, `choices`, `conversations`, `limits.per_customer`, `handoff`, a capability's `customer`) are refused on 'goal'. |
 | `limits` | `Limits` | all defaults | The safety circuit breaker on model calls and tokens per rolling window. |
 | `measures` | `dict[str, MeasureSpec]` | `{}` | name -> aggregate over Loom's own logs; the name keys m.<name> and is a bare identifier. Every m.* referenced by an objective, capability condition or notification trigger must resolve here; a measure nothing reads is computed anyway and warned about. |
 | `memory` | `TieredMemory \| RollingWindowMemory \| SummaryBufferMemory \| RetrievalMemory \| EntityMemory` | all defaults | How recent observations are assembled into the model's context each cycle, chosen by `policy` (default 'tiered'). |
@@ -392,6 +393,29 @@ condition (AND can only tighten), all by construction, not by a runtime check.
 | `persistence` | `ChildPersistence` | `"ephemeral"` | Whether the child's own working state survives a reap: `ephemeral` deletes it after the audit record is archived, `persistent` keeps it, and a spawn that names the same `tag` reopens it. The audit record is archived on reap either way, never deleted. |
 | `revision` | `str \| None` | `null` | Optional pin: must equal the child bundle's derived `revision`, checked when the parent loads and at each spawn. A child whose file changed since is refused. |
 | `ttl` | `Duration \| None` | `null` | How long after its spawn the child may live. A child past it is stopped at the next cycle boundary or spawn attempt, not by a timer. None sets no limit. |
+
+## ChoiceOption
+
+One option a chat turn may offer the person: a bare identifier the model chooses by, and the
+label a client shows. The model never writes a label (ADR 0007 §1: it chooses among declared ids).
+
+**Fields:** (named as a bundle spells them)
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `id` | `str` | required | The option's bare identifier (letters, digits, '_'), unique within `choices`. The model answers with this id and nothing else. |
+| `label` | `str` | required | What a client shows for the option: a non-empty string. |
+
+## Choices
+
+The options a chat turn may offer, declared once; the model chooses among them per turn.
+
+**Fields:** (named as a bundle spells them)
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `max_per_turn` | `int` | required | The most option ids one turn may choose; a positive integer. |
+| `options` | `list[ChoiceOption]` | required | The declared options, in the order a client offers them; at least one. Ids are unique. |
 
 ## Conversations
 

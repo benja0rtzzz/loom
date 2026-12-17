@@ -14,7 +14,7 @@ import copy
 from typing import Any, Sequence
 
 from ..contracts.action import ActionProposal
-from ..contracts.bundle import Capability, OutputField, OutputFieldType, OutputSchema
+from ..contracts.bundle import Capability, Choices, OutputField, OutputFieldType, OutputSchema
 
 # Private on purpose in the contract; imported (not restated) so the builtin
 # field names cannot drift between contract and projection.
@@ -74,13 +74,26 @@ def output_json_schema(output_schema: OutputSchema) -> dict[str, Any]:
     }
 
 
-def turn_output_json_schema() -> dict[str, Any]:
+def turn_output_json_schema(choices: Choices | None = None) -> dict[str, Any]:
     """JSON Schema for the ``output`` half of a chat turn's emission: ``reply`` alone, required, closed
     world. A bundle's typed fields and ``rationale`` belong to cycles (notification templates read them
-    off a cycle's output), so a turn carries none."""
+    off a cycle's output), so a turn carries none. A bundle that declares ``choices`` adds an optional
+    ``choices`` list of its option ids, each named with its label; without the block the schema is
+    unchanged."""
+    properties: dict[str, Any] = {REPLY_FIELD: {"type": "string", "description": _REPLY_DESCRIPTION}}
+    if choices is not None:
+        listed = ", ".join(f"{o.id} ({o.label})" for o in choices.options)
+        properties["choices"] = {
+            "type": "array",
+            "items": {"type": "string", "enum": [o.id for o in choices.options]},
+            "maxItems": choices.max_per_turn,
+            "uniqueItems": True,
+            "description": f"Up to {choices.max_per_turn} of these option ids, in the order to offer them, "
+            f"or none: {listed}.",
+        }
     return {
         "type": "object",
-        "properties": {REPLY_FIELD: {"type": "string", "description": _REPLY_DESCRIPTION}},
+        "properties": properties,
         "required": [REPLY_FIELD],
         "additionalProperties": False,
     }
@@ -142,7 +155,11 @@ def _proposal_items(
 
 
 def emission_json_schema(
-    output_schema: OutputSchema, capabilities: Sequence[Capability] = (), *, turn: bool = False
+    output_schema: OutputSchema,
+    capabilities: Sequence[Capability] = (),
+    *,
+    turn: bool = False,
+    choices: Choices | None = None,
 ) -> dict[str, Any]:
     """JSON Schema for the whole per-cycle emission ``{proposals, output}``.
 
@@ -162,7 +179,8 @@ def emission_json_schema(
     format-instruction half only. Empty (the default) leaves the schema
     byte-identical to a bundle declaring no capabilities.
 
-    ``turn`` swaps the ``output`` half for a chat turn's (:func:`turn_output_json_schema`).
+    ``turn`` swaps the ``output`` half for a chat turn's (:func:`turn_output_json_schema`), which
+    offers the bundle's ``choices`` when it declares them.
     """
     proposal_schema = ActionProposal.model_json_schema()
     proposal_schema.pop("title", None)
@@ -175,7 +193,7 @@ def emission_json_schema(
                 "description": "Capability invocations you propose (may be empty). "
                 "Each travels a separate validate/approve/execute pipeline.",
             },
-            "output": turn_output_json_schema() if turn else output_json_schema(output_schema),
+            "output": turn_output_json_schema(choices) if turn else output_json_schema(output_schema),
         },
         "required": ["proposals", "output"],
         "additionalProperties": False,

@@ -22,7 +22,7 @@ import unicodedata
 import uuid
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
 
@@ -252,12 +252,25 @@ class TurnResult:
     cause: str | None = None
     state: str = "agent"  # who holds the conversation after the turn; outside `agent` the model said nothing
     usage: TokenCounts = TokenCounts()
+    # The options the turn offered, each `{id, label}` in the model's order (`_offered`); `[]` on a failed turn,
+    # a turn a person holds, and a turn that offered none.
+    choices: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _reply_of(output: dict[str, Any]) -> str | None:
     """The reply a customer reads: the turn emission's validated `reply`, read in this one place."""
     reply = output.get(REPLY_FIELD)
     return reply if isinstance(reply, str) else None
+
+
+def _offered(output: dict[str, Any], bundle: Bundle) -> dict[str, Any]:
+    """The validated output as the turn stores it: a bundle that declares `choices` turns the model's option ids
+    into `{id, label}` pairs, labels read from the bundle now, in the model's order. The only place ids become
+    labels; the stored turn keeps them, so a later label edit does not rewrite history. No block, no change."""
+    if bundle.choices is None:
+        return output
+    labels = {option.id: option.label for option in bundle.choices.options}
+    return {**output, "choices": [{"id": i, "label": labels[i]} for i in output.get("choices", [])]}
 
 
 def _turn_message(turn: TurnRecord) -> Message | None:
@@ -419,7 +432,9 @@ def _outcomes_message(actions: Sequence[dict[str, Any]], *, final: bool) -> str:
 def _check_reply(text: str, bundle: Bundle, *, final: bool) -> CycleEmission:
     """A round's answer: validated like any emission, and in the final round refused if it proposes anything,
     since the turn's rounds are spent. Raises `ValueError`, which the round re-asks on."""
-    emission = parse_emission(text, bundle.output_schema, bundle.capabilities, turn=True)
+    emission = parse_emission(
+        text, bundle.output_schema, bundle.capabilities, turn=True, choices=bundle.choices,
+    )
     if final and emission.proposals:
         raise ValueError(
             "a proposal in the reply is refused: this turn's action rounds are spent; "
@@ -452,7 +467,10 @@ async def _round_after(
     the session its last call ended in. `bundle` is what the model is shown, `checked` what its answers are
     validated against. A model call it raises is left to the caller, which keeps the actions."""
     schema = bundle.output_schema
-    system = Message(role=Role.system, content=format_instruction(schema, bundle.capabilities, turn=True))
+    system = Message(
+        role=Role.system,
+        content=format_instruction(schema, bundle.capabilities, turn=True, choices=bundle.choices),
+    )
     every = Message(role=Role.user, content=_outcomes_message(actions, final=final))
     whole = [system, *messages, every]
     conversation = whole if session is None else [
@@ -628,7 +646,7 @@ async def take_turn(
                     ),
                     messages, shown.output_schema,
                     capabilities=shown.capabilities, mode=bundle.inference.structured_output, turn=True,
-                    checked=checked.capabilities,
+                    checked=checked.capabilities, choices=shown.choices,
                 )
             emission, last = first.emission, first.completions[-1].session
             for round_no in range(1, TURN_MAX_ROUNDS + 1):
@@ -659,7 +677,7 @@ async def take_turn(
         else:
             if chat and (taken := _taken_over_turn(storage, conversation_id, turn_id, now, actions, cycle_ran, left_out)):
                 return taken  # taken over mid-call: the reply is never sent
-            output = emission.output
+            output = _offered(emission.output, bundle)
             reply = _reply_of(output)
             seq = storage.append_turn(
                 conversation_id, turn_id=turn_id, role="agent",
@@ -669,7 +687,7 @@ async def take_turn(
             after = storage.conversation_state(conversation_id) if chat else None
             return TurnResult(
                 conversation_id, turn_id, seq, reply, None, cycle_ran, left_out, actions,
-                state=after.state if after is not None else "agent",
+                state=after.state if after is not None else "agent", choices=output.get("choices", []),
             )
 
         seq = _error_turn(storage, conversation_id, turn_id, now, kind, cause, actions)

@@ -78,7 +78,7 @@ def test_definition_is_stable_json_shape():
     body = _client().get("/definition").json()
     assert set(body) == {
         "name", "revision", "objectives", "measures", "timezone", "sources", "capabilities",
-        "inference", "notifications",
+        "inference", "notifications", "choices",
     }
     json.dumps(body)  # round-trips as plain JSON, no exotic types leaking through
 

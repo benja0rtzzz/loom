@@ -2182,6 +2182,57 @@ class Handoff(BaseModel):
     )
 
 
+class ChoiceOption(BaseModel):
+    """One option a chat turn may offer the person: a bare identifier the model chooses by, and the
+    label a client shows. The model never writes a label (ADR 0007 §1: it chooses among declared ids)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(
+        description="The option's bare identifier (letters, digits, '_'), unique within `choices`. The model "
+        "answers with this id and nothing else."
+    )
+    label: Annotated[str, StringConstraints(min_length=1)] = Field(
+        description="What a client shows for the option: a non-empty string."
+    )
+
+    @field_validator("id")
+    @classmethod
+    def _id_is_identifier(cls, v: str) -> str:
+        if not _IDENT_RE.match(v):
+            raise ValueError(f"choice id {v!r} must be a bare identifier (letters, digits, '_')")
+        return v
+
+    @field_validator("label")
+    @classmethod
+    def _label_has_text(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("choice label must not be blank")
+        return v
+
+
+class Choices(BaseModel):
+    """The options a chat turn may offer, declared once; the model chooses among them per turn."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_per_turn: int = Field(
+        ge=1,
+        description="The most option ids one turn may choose; a positive integer.",
+    )
+    options: list[ChoiceOption] = Field(
+        min_length=1,
+        description="The declared options, in the order a client offers them; at least one. Ids are unique.",
+    )
+
+    @model_validator(mode="after")
+    def _ids_are_unique(self) -> Choices:
+        repeated = _dupes([o.id for o in self.options])
+        if repeated:
+            raise ValueError(f"`choices.options` repeats the id(s) {repeated}")
+        return self
+
+
 class Secrets(BaseModel):
     """The vault namespaces a bundle may read."""
 
@@ -2215,13 +2266,18 @@ class Bundle(BaseModel):
         default=BundleKind.goal,
         description="'goal' reasons toward `goal` and needs one; 'chat' serves customers turn "
         "by turn on its `channels`, needs at least one, and refuses `goal` and every field "
-        "only a goal reads. The chat-only fields (`channels`, `conversations`, "
+        "only a goal reads. The chat-only fields (`channels`, `choices`, `conversations`, "
         "`limits.per_customer`, `handoff`, a capability's `customer`) are refused on 'goal'.",
     )
     channels: list[ChatChannel] = Field(
         default_factory=list,
         description="The ways customers reach a 'chat' bundle; names are unique and there is "
         "at least one. Refused at load on a bundle whose `kind` is 'goal'.",
+    )
+    choices: Choices | None = Field(
+        default=None,
+        description="The options a chat turn may offer the person, declared once: `max_per_turn` ids at most "
+        "per turn, chosen among `options`. Unset offers none. Refused at load on a bundle whose `kind` is 'goal'.",
     )
     conversations: Conversations = Field(
         default_factory=Conversations,
@@ -2370,6 +2426,7 @@ class Bundle(BaseModel):
                 "conversations.delete_after": self.conversations.delete_after is not None,
                 "limits.per_customer": self.limits.per_customer is not None,
                 "handoff.operators": bool(self.handoff.operators),
+                "choices": self.choices is not None,
             }
             for cap in self.capabilities:
                 chat_only[f"capability {cap.method!r} customer"] = cap.customer is not None

@@ -35,6 +35,7 @@ from ..core.chat import (
     SweepResult, customer_identity, sweep_conversations,
 )
 from ..core import handoff
+from ..core.history import turn_choices
 from ..core.commands import Commands, CommandsUnavailable, ErrorKind, LazyCommands
 from ..storage.backend import CycleLockUnavailable, StorageBackend, StorageFull, TokenCounts
 from ..util.time import now_utc
@@ -133,7 +134,7 @@ def _require_conversation(storage: StorageBackend, conversation_id: str) -> None
 
 def _turn_wire(conversation_id: str, result: TurnResult, total: TokenCounts) -> dict[str, Any]:
     """The turn as the API names it: its seq, the reply, each action of every round (with its 1-based `round`)
-    and its recorded outcome, and the closed error kind of a failed turn (`None` when it answered) and its `cause` (`core.chat.TurnResult`). `usage` is the turn's
+    and its recorded outcome, the options it offered (`choices`, `{id, label}`), and the closed error kind of a failed turn (`None` when it answered) and its `cause` (`core.chat.TurnResult`). `usage` is the turn's
     tokens, `conversation_usage` the conversation's running total; a count no model call reported is `None`."""
     return {
         "conversation_id": conversation_id,
@@ -145,6 +146,7 @@ def _turn_wire(conversation_id: str, result: TurnResult, total: TokenCounts) -> 
         "cycle_ran": result.cycle_ran,
         "left_out": result.left_out,
         "actions": result.actions,
+        "choices": result.choices,
         "state": result.state,
         "usage": asdict(result.usage),
         "conversation_usage": asdict(total),
@@ -279,7 +281,7 @@ def build_router(
         more = len(turns) > limit
         return {
             "conversation_id": conversation_id,
-            "turns": [t.model_dump(mode="json") for t in page],
+            "turns": [{**t.model_dump(mode="json"), "choices": turn_choices(t)} for t in page],
             "next_after": page[-1].seq if more else None,
             # The whole conversation's, whatever page is read.
             "conversation_usage": asdict(storage.conversation_tokens(conversation_id)),

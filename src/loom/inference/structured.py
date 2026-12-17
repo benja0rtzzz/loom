@@ -24,7 +24,7 @@ from typing import Any, Sequence
 import jsonschema
 
 from ..contracts.action import ActionProposal
-from ..contracts.bundle import Capability, OutputSchema, StructuredOutputMode
+from ..contracts.bundle import Capability, Choices, OutputSchema, StructuredOutputMode
 from .params import capability_params_errors
 from .schema import emission_json_schema, output_json_schema, turn_output_json_schema
 from .transport import ChatTransport
@@ -88,24 +88,59 @@ _TURN_FRAMING = (
 
 
 def format_instruction(
-    output_schema: OutputSchema, capabilities: Sequence[Capability] = (), *, turn: bool = False
+    output_schema: OutputSchema,
+    capabilities: Sequence[Capability] = (),
+    *,
+    turn: bool = False,
+    choices: Choices | None = None,
 ) -> str:
     """The prompt_fallback contract, handed to the model as a system message.
     ``capabilities`` threads to :func:`emission_json_schema`'s own per-capability
     projection (method and typed params) — empty (the default) is byte-identical
     to today. ``turn`` (chosen by the caller, govlog 710) gives a chat turn's contract: ``reply``
-    plus ``proposals``, framed as answering a person."""
+    plus ``proposals``, framed as answering a person. ``choices`` is the bundle's declared options,
+    shown to a turn with each id and its label."""
     return (
         (_TURN_FRAMING if turn else "")
         + "Respond with a single JSON object and nothing else — no prose outside it. "
         "It must validate against this JSON Schema (`proposals` may be an empty list; "
         "`output` must not contain undeclared keys):\n"
-        + json.dumps(emission_json_schema(output_schema, capabilities, turn=turn), indent=2)
+        + json.dumps(
+            emission_json_schema(output_schema, capabilities, turn=turn, choices=choices), indent=2
+        )
     )
 
 
+def _choice_errors(value: Any, block: Choices | None) -> list[str]:
+    """What is wrong with a turn's ``output.choices``, in the words the model is re-asked with. The
+    schema dict only describes the list to the model: refusing it is this check's job (ADR 0007 §1)."""
+    if block is None:
+        return ["output.choices: this bundle declares no `choices`, so a turn offers none"]
+    if not isinstance(value, list):
+        return ["output.choices must be a list of option ids (use [] for none)"]
+    declared = [o.id for o in block.options]
+    errors = [
+        f"output.choices[{i}]: {item!r} is not a declared choice (allowed: {declared})"
+        for i, item in enumerate(value)
+        if item not in declared
+    ]
+    repeated = sorted({x for x in value if isinstance(x, str) and value.count(x) > 1})
+    if repeated:
+        errors.append(f"output.choices repeats {repeated}")
+    if len(value) > block.max_per_turn:
+        errors.append(
+            f"output.choices has {len(value)} ids; at most {block.max_per_turn} per turn"
+        )
+    return errors
+
+
 def parse_emission(
-    text: str, output_schema: OutputSchema, capabilities: Sequence[Capability] = (), *, turn: bool = False
+    text: str,
+    output_schema: OutputSchema,
+    capabilities: Sequence[Capability] = (),
+    *,
+    turn: bool = False,
+    choices: Choices | None = None,
 ) -> CycleEmission:
     """Parse + mandatorily validate one reply. Raises ``ValueError`` whose
     message enumerates every failure (it is fed back to the model verbatim).
@@ -118,7 +153,11 @@ def parse_emission(
     schema-dict-only enum is decoration, not rejection). The
     same goes for ``proposals[].params`` against the method's ``params_schema``:
     each error names the proposal, the param and the schema's own
-    message, so the re-ask can correct the one value it got wrong."""
+    message, so the re-ask can correct the one value it got wrong.
+
+    On a turn, ``output.choices`` is checked against the bundle's declared ``choices`` (``None`` when it
+    declares none): an undeclared id, a repeat, more than ``max_per_turn``, a value that is not a list,
+    or the key itself on a bundle with no block is refused here, in the same error list."""
     data = _extract_json(text)
     if not isinstance(data, dict):
         raise ValueError("top level must be a JSON object with 'proposals' and 'output'")
@@ -162,14 +201,17 @@ def parse_emission(
     if not isinstance(output, dict):
         errors.append("'output' must be a JSON object")
     else:
+        body = {k: v for k, v in output.items() if k != "choices"} if turn else output
         validator = jsonschema.Draft202012Validator(
             turn_output_json_schema() if turn else output_json_schema(output_schema),
             format_checker=jsonschema.FormatChecker()
         )
         errors.extend(
             f"output{'.' + '.'.join(str(p) for p in e.path) if e.path else ''}: {e.message}"
-            for e in sorted(validator.iter_errors(output), key=lambda e: list(e.path))
+            for e in sorted(validator.iter_errors(body), key=lambda e: list(e.path))
         )
+        if turn and "choices" in output:
+            errors.extend(_choice_errors(output["choices"], choices))
 
     if errors:
         raise ValueError("; ".join(errors))
@@ -199,6 +241,7 @@ async def request_emission(
     session: SessionRef | None = None,
     turn: bool = False,
     checked: Sequence[Capability] | None = None,
+    choices: Choices | None = None,
 ) -> EmissionResult:
     """Ask, validate, retry-with-errors; return only a validated emission.
 
@@ -219,7 +262,8 @@ async def request_emission(
     default) is byte-identical to today. ``turn`` is the caller's choice of a chat turn's contract
     (``reply``, not the bundle's output fields) for the instruction and the validation alike.
     ``checked`` are the capabilities the proposals are validated against when they differ from those shown
-    (a turn shows the model schemas without the parameters Loom fills in itself).
+    (a turn shows the model schemas without the parameters Loom fills in itself). ``choices`` is the
+    bundle's declared options for a turn, shown in the instruction and enforced on the reply.
     """
     if mode is not StructuredOutputMode.prompt_fallback:
         raise UnsupportedStructuredOutputMode(
@@ -228,7 +272,10 @@ async def request_emission(
         )
 
     conversation = [
-        Message(role=Role.system, content=format_instruction(output_schema, capabilities, turn=turn)),
+        Message(
+            role=Role.system,
+            content=format_instruction(output_schema, capabilities, turn=turn, choices=choices),
+        ),
         *messages,
     ]
     completions: list[Completion] = []
@@ -245,7 +292,8 @@ async def request_emission(
         completions.append(completion)
         try:
             emission = parse_emission(
-                completion.text, output_schema, capabilities if checked is None else checked, turn=turn,
+                completion.text, output_schema, capabilities if checked is None else checked,
+                turn=turn, choices=choices,
             )
         except ValueError as exc:
             errors = [str(exc)]

@@ -797,7 +797,7 @@ async def _request(
 
 
 def _check_turn_emission(text: str, bundle: Bundle) -> None:
-    parse_emission(text, bundle.output_schema, bundle.capabilities, turn=True)
+    parse_emission(text, bundle.output_schema, bundle.capabilities, turn=True, choices=bundle.choices)
 
 
 async def request_kept(
@@ -839,7 +839,7 @@ async def request_kept(
             ), first,
             bundle.output_schema, capabilities=bundle.capabilities,
             mode=bundle.inference.structured_output, session=resumed, turn=turn,
-            checked=against.capabilities,
+            checked=against.capabilities, choices=bundle.choices,
         )
     except SessionLost:
         if resumed.id is None:  # a session begun just now cannot be gone: a refusal to start one is not retried
@@ -850,7 +850,7 @@ async def request_kept(
             ), messages,
             bundle.output_schema, capabilities=bundle.capabilities,
             mode=bundle.inference.structured_output, session=SessionRef(), turn=turn,
-            checked=against.capabilities,
+            checked=against.capabilities, choices=bundle.choices,
         )
 
 

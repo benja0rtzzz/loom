@@ -3,6 +3,11 @@ effect, or its refusal, goes. Key: class name, a dot, the field or member as Pyt
 
 PROOFS: dict[str, str] = {
     "Bundle.channels": "tests/test_chat_kind.py::test_chat_needs_a_channel",
+    "Bundle.choices": "tests/test_chat_kind.py::test_choices_declared_load",
+    "ChoiceOption.id": "tests/test_chat_kind.py::test_choices_shape_refused",
+    "ChoiceOption.label": "tests/test_chat_kind.py::test_choices_shape_refused",
+    "Choices.max_per_turn": "tests/test_chat_kind.py::test_choices_shape_refused",
+    "Choices.options": "tests/test_chat_kind.py::test_choices_shape_refused",
     "Bundle.conversations": "tests/test_chat_kind.py::test_conversations_off_then_set",
     "Bundle.handoff": "tests/test_chat_kind.py::test_handoff_operators",
     "Bundle.kind": "tests/test_chat_kind.py::test_goal_kind_needs_a_goal",
